@@ -29,6 +29,7 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 - [x] Command-line redaction, on by default (heuristic; configurable patterns come in phase 5)
 - [x] Sampler: rates from consecutive readings, one interval; slow-changing process facts re-read every 12th reading
 - [x] `tmcore query` (one snapshot) and `tmcore run --jsonl` (stream)
+- [x] Snapshot cross-checked against `ps`, `/proc/meminfo` and `systemd-cgtop` (`scripts/crosscheck.sh`)
 - [x] Footprint measured with `scripts/footprint.sh` against htop and btop (T2, docs/spikes/T2-footprint.md): memory target met, CPU target not yet
 - [ ] Bring CPU at the 5s default under 0.5% of one core (options listed in the T2 write-up)
 - [ ] Footprint of `below` for comparison (not installed on the dev machine)

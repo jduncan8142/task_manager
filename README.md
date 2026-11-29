@@ -55,6 +55,7 @@ cargo-deny. It needs the `rustfmt` and `clippy` components and `cargo-deny`
 ./scripts/ci.sh
 ./scripts/install-hooks.sh   # once per clone: run CI before every push
 ./scripts/footprint.sh 60 target/release/tmcore run --jsonl   # CPU and memory used
+./scripts/crosscheck.sh      # compare a snapshot with ps and systemd-cgtop
 ```
 
 The hook refuses to push unless the working tree is clean and the commit

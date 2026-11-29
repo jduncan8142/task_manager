@@ -277,7 +277,9 @@ pub struct Process {
     pub cpu: Option<f64>,
     /// Total user and system CPU time consumed since the process started.
     pub cpu_time_us: u64,
-    /// Resident set size.
+    /// Resident set size, from `/proc/<pid>/stat`. The kernel keeps that
+    /// counter approximately, so it can differ from the exact `VmRSS` by a
+    /// megabyte or so.
     pub rss: u64,
     /// Path of the process's cgroup (v2), relative to the cgroup root.
     #[serde(skip_serializing_if = "Option::is_none")]
