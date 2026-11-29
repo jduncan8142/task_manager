@@ -1075,6 +1075,9 @@ fn a_snapshot_too_large_for_any_record_is_summarized_only() {
     store.record(huge).unwrap();
     store.record(snapshot(T0 + 6 * SECOND)).unwrap();
     store.flush().unwrap();
+    // The store says how many it could not keep, for its user to report.
+    let cut = store.snapshots_cut();
+    assert_eq!((cut.without_text, cut.not_kept), (0, 1));
 
     let reader = reader(&dir);
     let stats = reader.stats().unwrap();
@@ -1084,6 +1087,105 @@ fn a_snapshot_too_large_for_any_record_is_summarized_only() {
     assert_eq!(reader.events(0, T0 + HOUR).unwrap().events.len(), 1);
     let point = reader.at(T0 + 7 * SECOND).unwrap().unwrap();
     assert_eq!(point.snapshot.unwrap().taken_at_ms, T0 + 6 * SECOND);
+}
+
+#[test]
+fn a_snapshot_that_is_not_kept_does_not_end_the_record_in_progress() {
+    let dir = TempDir::new().unwrap();
+    let mut store = store(&dir, BackendKind::Segments);
+    store.record(snapshot(T0 + SECOND)).unwrap();
+    let mut huge = bulky(T0 + 6 * SECOND, 0);
+    huge.capabilities.collectors[0].reason = Some("x".repeat(MAX_CHUNK_BYTES as usize));
+    store.record(huge).unwrap();
+    store.record(snapshot(T0 + 11 * SECOND)).unwrap();
+    store.flush().unwrap();
+    assert_eq!(store.snapshots_cut().not_kept, 1);
+
+    // The minute is one record of each kind: the two snapshots that are
+    // kept are together, and there is one summary, not three.
+    let reader = reader(&dir);
+    let stats = reader.stats().unwrap();
+    assert_eq!(
+        (stats.full.records, stats.rollup.records),
+        (1, 1),
+        "{stats:?}"
+    );
+    let first = reader.at(T0 + 2 * SECOND).unwrap().unwrap();
+    assert_eq!(first.snapshot.unwrap().taken_at_ms, T0 + SECOND);
+    let last = reader.at(T0 + 12 * SECOND).unwrap().unwrap();
+    assert_eq!(last.snapshot.unwrap().taken_at_ms, T0 + 11 * SECOND);
+}
+
+#[test]
+fn a_snapshot_too_large_for_a_record_is_kept_without_its_text_and_says_so() {
+    let dir = TempDir::new().unwrap();
+    let mut store = store(&dir, BackendKind::Segments);
+    store.record(snapshot(T0 + SECOND)).unwrap();
+    // Sixteen thousand processes with command lines and cgroup names as
+    // long as they get: more than a record holds.
+    let mut large = snapshot(T0 + 6 * SECOND);
+    large.processes = (0..16_000u32)
+        .map(|pid| {
+            let mut process = process(10 + pid, Some(0.5), u64::from(pid));
+            process.cmdline = vec![format!("run-{pid}"), "x".repeat(4000)];
+            process.cgroup = Some(format!("/{}", "c".repeat(250)));
+            process
+        })
+        .collect();
+    // One of them is a kernel thread, which has no command line.
+    large.processes[0].cmdline = Vec::new();
+    large
+        .capabilities
+        .collectors
+        .push(tm_schema::CollectorStatus {
+            name: "proc".into(),
+            available: true,
+            reason: Some("incomplete: earlier reason".into()),
+        });
+    assert!(serde_json::to_vec(&large).unwrap().len() as u64 > MAX_CHUNK_BYTES);
+    store.record(large).unwrap();
+    store.flush().unwrap();
+    let cut = store.snapshots_cut();
+    assert_eq!((cut.without_text, cut.not_kept), (1, 0));
+
+    // It is there, with every process and its numbers, and says what it
+    // lacks, after what it said before.
+    let point = reader(&dir).at(T0 + 7 * SECOND).unwrap().unwrap();
+    let kept = point.snapshot.unwrap();
+    assert_eq!(kept.taken_at_ms, T0 + 6 * SECOND);
+    assert_eq!(kept.processes.len(), 16_000);
+    assert_eq!(kept.processes[5].rss, 5);
+    assert_eq!(kept.processes[5].cmdline, ["\u{2026}"]);
+    assert_eq!(kept.processes[5].cgroup, None);
+    assert!(kept.processes[0].cmdline.is_empty());
+    let status = kept
+        .capabilities
+        .collectors
+        .iter()
+        .find(|c| c.name == "proc");
+    let reason = status.unwrap().reason.clone().unwrap();
+    assert!(
+        reason.starts_with("incomplete: this snapshot was too large"),
+        "{reason}"
+    );
+    assert!(
+        reason.ends_with("before that, incomplete: earlier reason"),
+        "{reason}"
+    );
+    // The snapshot before it was not held back by it.
+    let before = reader(&dir).at(T0 + 2 * SECOND).unwrap().unwrap();
+    assert_eq!(before.snapshot.unwrap().taken_at_ms, T0 + SECOND);
+    // The summary of the minute was made from the whole of it.
+    let backend = open_backend(&dir.path().join("history"), BackendKind::Segments, false).unwrap();
+    let rollups = backend.range_all(Tier::Rollup, 0, u64::MAX / 2).unwrap();
+    let rollups: Vec<Rollup> = rollups
+        .iter()
+        .flat_map(|record| codec::decode::<Rollup>(&record.payload).unwrap())
+        .collect();
+    let mut listed = rollups.iter().flat_map(|rollup| &rollup.processes);
+    let largest = listed.find(|process| process.pid == 16_009).unwrap();
+    assert_eq!(largest.cmdline, ["run-15999".to_owned(), "x".repeat(4000)]);
+    assert_eq!(largest.cgroup, Some(format!("/{}", "c".repeat(250))));
 }
 
 #[test]

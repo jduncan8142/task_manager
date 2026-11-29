@@ -23,6 +23,7 @@ const MAX_CGROUP_PATH_BYTES: usize = 4 << 20;
 /// a name of 256 bytes for each of the 32,768 processes a snapshot holds
 /// by default. Names in container hosts run to about 200 bytes.
 const MAX_PROCESS_CGROUP_BYTES: usize = 8 << 20;
+const _: () = assert!(MAX_PROCESS_CGROUP_BYTES == 256 * DEFAULT_MAX_PROCESSES);
 /// Most bytes of processes' cgroup names read in one sample. A name can be
 /// 4,096 characters and whoever makes the cgroup chooses it, so the names
 /// of a crowd of processes are not all read and held before those that do
@@ -91,6 +92,9 @@ pub struct Options {
     pub max_processes: usize,
 }
 
+/// Most processes in a snapshot unless [`Options`] say otherwise.
+const DEFAULT_MAX_PROCESSES: usize = 32_768;
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -99,7 +103,7 @@ impl Default for Options {
             identity_refresh: 12,
             max_cgroups: 20_000,
             max_cmdline_bytes: 8 << 20,
-            max_processes: 32_768,
+            max_processes: DEFAULT_MAX_PROCESSES,
         }
     }
 }
@@ -630,11 +634,10 @@ fn read_processes(
     pids.truncate(most);
     // In pid order, except that processes whose command line or cgroup
     // name could not be read for lack of budget come first, the longest
-    // wait first. A
-    // process that is read leaves the line. One that makes itself new
-    // again (by renaming itself, say) while it waits is read at the place
-    // it had, once, and joins at the end after that, so nobody is starved
-    // by those who use the budget up.
+    // wait first. A process that is read leaves the line. One that makes
+    // itself new again (by renaming itself, say) while it waits is read at
+    // the place it had, once, and joins at the end after that, so nobody
+    // is starved by those who use the budget up.
     pids.sort_by_key(|pid| {
         identities
             .get(pid)
@@ -2410,7 +2413,7 @@ mod tests {
         assert_eq!(last(&first), None);
         let reason = collector(&first, "proc").reason.clone().unwrap();
         assert!(reason.starts_with("incomplete"), "{reason}");
-        // Then it was among the first. The long names are what gives way
+        // At the next sample it is read. The long names are what gives way
         // in a snapshot, not this one.
         assert_eq!(last(&second).as_deref(), Some("/user.slice/app.scope"));
     }
@@ -2594,7 +2597,11 @@ mod tests {
         // the higher pids that go.
         let equal = vec![(40, 7), (40, 3), (40, 9), (40, 5)];
         assert_eq!(names_to_drop(equal.clone(), 100), [7, 9]);
-        assert_eq!(names_to_drop(equal, 39), [3, 5, 7, 9]);
+        assert_eq!(names_to_drop(equal.clone(), 39), [3, 5, 7, 9]);
+        // Names that fit exactly all stay, and with no room at all a
+        // process without a cgroup still loses nothing.
+        assert_eq!(names_to_drop(equal, 160), [0u32; 0]);
+        assert_eq!(names_to_drop(vec![(0, 1), (5, 2)], 0), [2]);
     }
 
     #[test]
@@ -2635,6 +2642,40 @@ mod tests {
         let lowest: Vec<u32> = (10_000..10_000 + fit as u32).collect();
         assert_eq!(second, lowest);
         assert!(later.iter().all(|pids| *pids == lowest));
+    }
+
+    #[test]
+    fn as_many_processes_as_a_snapshot_holds_all_keep_cgroup_names_of_256_bytes() {
+        let mut source = host();
+        let mut sampler = Sampler::new(facts(), Options::default());
+        let before = sample(&mut sampler, &source, 0).map_or(0, |s| s.processes.len());
+        let before = before.max(sample(&mut sampler, &source, 1).unwrap().processes.len());
+        // With those the machine already has, as many as the default limit.
+        let crowd = (DEFAULT_MAX_PROCESSES - before) as u32;
+        let long = "x".repeat(250);
+        for pid in 10_000..10_000 + crowd {
+            set_process(
+                &mut source,
+                Proc {
+                    pid,
+                    ..Proc::default()
+                },
+            );
+            // 256 bytes with the slash and the five digits.
+            source.insert(&format!("proc/{pid}/cgroup"), format!("0::/{long}{pid}\n"));
+        }
+
+        // Reading them takes a little more than one sample's budget.
+        sample(&mut sampler, &source, 2);
+        sample(&mut sampler, &source, 3);
+        let snapshot = sample(&mut sampler, &source, 4).unwrap();
+
+        assert_eq!(snapshot.processes.len(), DEFAULT_MAX_PROCESSES);
+        let unnamed = snapshot.processes.iter().filter(|p| p.cgroup.is_none());
+        assert_eq!(unnamed.count(), 0);
+        let last = snapshot.processes.last().unwrap();
+        assert_eq!(last.cgroup.as_ref().map(String::len), Some(256));
+        assert_eq!(collector(&snapshot, "proc").reason, None);
     }
 
     #[test]

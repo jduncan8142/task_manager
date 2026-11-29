@@ -1,6 +1,6 @@
 # Task Manager — Development Plan
 
-Status: v6, 2026-11-28. Phases 0 and 1 merged; Phase 2 code in review, its 24-hour run still to do. Names: `tmcore` (core), `tm` (cli/tui), `tm-gui`, `tm-mcp`, `tm-helper`; crates prefixed `tm-`. They do not clash with binaries installed or packaged on Ubuntu 26.04. On crates.io, `tm` and `tm-store` belong to unrelated projects (see open questions).
+Status: v7, 2026-11-29. Phases 0 and 1 merged; Phase 2 code merged, its 24-hour run still to do. Names: `tmcore` (core), `tm` (cli/tui), `tm-gui`, `tm-mcp`, `tm-helper`; crates prefixed `tm-`. They do not clash with binaries installed or packaged on Ubuntu 26.04. On crates.io, `tm` and `tm-store` belong to unrelated projects (see open questions).
 
 ## 1. Goal
 

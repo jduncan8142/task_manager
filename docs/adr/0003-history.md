@@ -29,19 +29,38 @@ on-disk format to a spike.
    the same text, which is where the compression comes from (about 6 KB
    per snapshot on the dev workstation, against about 300 KB of JSON).
    Sizes are bounded on both sides. The writer adds no snapshot to a
-   record that holds 48 MiB of snapshots before compression, 16,384
-   events or 4 MiB of events, so a minute too large for one record
-   becomes several, and a single snapshot larger than 48 MiB is not kept
-   in full (its summary and events are). A reader takes one record into
-   memory at a time, and does not take what no writer here produces. It
-   passes over a record of more than 64 MiB of snapshots, 4 MiB of a
-   summary or 16 MiB of events as stored (without, so far, counting it
-   as damaged). It refuses one that decompresses to more than 64 MiB,
-   4 MiB and 32 MiB; a compression window over 16 MiB (this writer's is
-   2 MiB); a single event longer than 64 KiB; and a list longer than the
-   schema's types accept: in a snapshot 65,536 processes, 65,536
-   cgroups, 65,600 events, 8,192 CPUs, 64 collectors and 65 arguments
-   to a process, in a summary 64 processes and 64 cgroups. The
+   record that would then hold 60 MiB of snapshots before compression,
+   or that holds 16,384 events or 4 MiB of events, so a minute too large
+   for one record becomes several, each with a summary of its own: a
+   machine whose snapshots are over 30 MiB each gets a summary for every
+   snapshot, not one a minute. A single snapshot of 60 MiB or more is
+   stored without its command lines and its processes' cgroup names,
+   which is up to 16 MiB of it, and its `proc` collector's status says
+   so; its summary and events are made from the whole of it. One that is
+   too large even then is kept as summary and events only, without
+   ending the record in progress. `tmcore run` reports both on standard
+   error, at most once a minute and once more as it stops. How large a
+   snapshot gets at the collector's default limits depends on how long
+   every name and number on the machine is. The measurement in
+   `crates/tmcore/tests/footprint.rs` makes one of 51.6 MiB. Reviewers of
+   the change that set this limit built larger ones with sources of their
+   own: 59.4 and 59.5 MiB with the longest text and ids a kernel reports,
+   kept whole with about half a megabyte to spare (a recorder given the
+   first seven times over peaked at 218 MiB); 60.3 and 61.5 MiB with
+   numbers wider than a kernel prints; and 71.1 MiB with names as long as
+   the sampler itself allows. The last three are over the limit and were
+   built before snapshots were stored without their text. Their text is
+   about 16 MiB, so by arithmetic they are now stored without it; nobody
+   has built them again to see. A test in `tm-store` does it with a
+   snapshot made by hand. A reader takes one record into memory at a time,
+   and does not take what no writer here produces. It passes over a record
+   of more than 64 MiB of snapshots, 4 MiB of a summary or 16 MiB of events
+   as stored (without, so far, counting it as damaged). It refuses one that
+   decompresses to more than 64 MiB, 4 MiB and 32 MiB; a compression window
+   over 16 MiB (this writer's is 2 MiB); a single event longer than 64 KiB;
+   and a list longer than the schema's types accept: in a snapshot 65,536
+   processes, 65,536 cgroups, 65,600 events, 8,192 CPUs, 64 collectors and
+   65 arguments to a process, in a summary 64 processes and 64 cgroups. The
    published JSON Schema states the same limits (`maxItems`); it bounds
    nothing else. A snapshot record is first read only for when its
    snapshots were taken, and then the one asked for is read in full.
@@ -96,7 +115,9 @@ on-disk format to a spike.
    data dated later than what is being written, left by a clock that was
    ahead, is the first to go. The default cap is 512 MiB. The smallest
    `tmcore run` accepts is 64 MiB: below that the snapshots that must stay
-   (one record can be tens of megabytes on a machine made to look huge)
+   (one record can be tens of megabytes on a machine made to look huge:
+   the largest a reviewer made was 44.1 MiB as stored, which with the
+   8 MiB files being written for rollups and for events is 60 MiB)
    could use the whole cap and push out every rollup and event.
 8. **History is private to its owner.** The directory is mode 0700 and
    files 0600, because it holds command lines (redacted at collection, see
@@ -147,7 +168,7 @@ on-disk format to a spike.
   grow with the size of a snapshot, which ADR
   [0004](0004-collection-limits.md) bounds: on a machine made to look as
   large as is read at all, the recorder peaked between 127 and 211 MiB
-  here and at up to 287 MiB elsewhere (the figures, and what they do and
+  here and at up to 324 MiB elsewhere (the figures, and what they do and
   do not cover, are in that ADR). The shipped unit allows 512 MiB.
 - Up to a minute of history is lost if the recorder is killed without a
   chance to flush (SIGKILL, the OOM killer), or loses power.
@@ -175,14 +196,25 @@ on-disk format to a spike.
   error that says so; `--since` and `--until` choose a shorter one.
   Printing them takes about as much again.
 - A directory made to be expensive costs a reader more than its size.
-  Before the limits in item 2, a reviewer made `tmcore events` use
-  1.5 GiB with a directory of 112 KB and `tmcore query --at` 2.3 GiB
-  with one of 40 KB. With them, reviewers' worst were 335 MiB for
-  `tmcore query --at`, and 396 MiB with `--pretty` (a snapshot at every
-  list limit, 6 KB on disk), and 259 MiB for `tmcore events` (176 KB on
-  disk); nothing grew with what a file claimed to hold instead of what
-  it held. A record at the limit on decompressed size could cost more
-  than the first figure; that was not tried.
+  Before the limits in item 2, a reviewer made `tmcore events` use 1.5 GiB
+  with a directory of 112 KB and `tmcore query --at` 2.3 GiB with one of 40
+  KB. With them, reviewers' worst were 335 MiB for `tmcore query --at`, and
+  396 MiB with `--pretty` (a snapshot at every list limit, 6 KB on disk),
+  and 259 MiB for `tmcore events` (176 KB on disk); nothing grew with what
+  a file claimed to hold instead of what it held. A later review, of the
+  change that let a record hold 60 MiB, found more, with text that is
+  written six bytes to the character: 793 MiB for `tmcore query --at` and
+  912 MiB with `--pretty` for a snapshot at every list limit (4.1 KB on
+  disk), and 580 MiB for one that is a single string of 64 MiB. These are
+  the same with the limit at 48 MiB; nobody had made them before. A record
+  that the recorder itself wrote, at the 60 MiB limit, cost 352 MiB and 377
+  MiB with `--pretty`.
+- Under the size cap, events are the last to go, and they are what a
+  local user can make most of: someone who can cause OOM kills in
+  cgroups with long names can fill the cap with events, and then full
+  snapshots and rollups make way for them. A reviewer did it at the
+  default cap in about 150 samples. Nothing says that the cap removed
+  data; `tmcore history` shows only the oldest record moving.
 - SQLite does not return freed pages to the filesystem, so the database
   file stays at its high-water mark, plus a write-ahead log that is cut
   back to 8 MiB after each checkpoint; the cap counts pages in use.

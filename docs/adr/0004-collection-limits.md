@@ -44,8 +44,9 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    in JSON (a control character takes six bytes there), plus 48 bytes for
    each argument, which is about what an argument costs in memory however
    short it is. What `tmcore` prints is escaped further, for the terminal
-   it may go to, and can be larger than the budget for that reason. If the command lines known do not fit, the
-   longest are shortened until they do: whoever has the most to say gives
+   it may go to, and can be larger than the budget for that reason. If
+   the command lines known do not fit, the longest are shortened until
+   they do: whoever has the most to say gives
    way first. The same holds for what is remembered between samples.
    Whenever a command line shown is not a fresh and whole one for any of
    these reasons, the `proc` collector's status says the list is
@@ -60,10 +61,13 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    which is 256 bytes for each of 32,768 processes; on container hosts
    they run to about 200. When they do not fit, the longest are left
    out, of names as long as each other those of the higher pids, and no
-   more than it takes, so the same processes keep their names from one
-   sample to the next. A name cut short would be another cgroup's, so a
-   name goes whole. To leave out the longest they must first be read,
-   and a crowd of processes each in a cgroup with a name of kilobytes
+   more than it takes, so that while the crowd stands the same processes
+   keep their names from one sample to the next. (When processes that
+   had names exit, those left out get theirs as they are next read,
+   which takes up to twelve samples.) A name cut short would be another
+   cgroup's, so a name goes whole. To leave out the longest they must
+   first be read, and a crowd of processes each in a cgroup with a name
+   of kilobytes
    would be a gigabyte held for a moment, so a sample also reads at most
    8 MiB of processes' cgroup names. Past that a process shows the name
    it had or none, the snapshot says it is incomplete, and the process
@@ -73,11 +77,11 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    than the limit.
 4. **A snapshot holds at most 32,768 processes and 20,000 cgroups** (two
    options of the sampler, which cannot be set above the 65,536 that the
-   schema's types accept when read). Each costs a few hundred bytes however little
-   it says, and whoever may start processes or make cgroups decides how
-   many there are. Past the limit the processes with the lowest pids and
-   the cgroups nearest the root are kept, and the collector's status says
-   the list is incomplete. Ordinary machines have hundreds to a few
+   schema's types accept when read). Each costs a few hundred bytes however
+   little it says, and whoever may start processes or make cgroups decides
+   how many there are. Past the limit the processes with the lowest pids
+   and the cgroups nearest the root are kept, and the collector's status
+   says the list is incomplete. Ordinary machines have hundreds to a few
    thousand of each.
 5. **A rollup in the making is bounded by the size of a snapshot.** It
    follows every process and cgroup in the latest snapshot, since
@@ -121,8 +125,9 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
   costs the recorder memory. With 40,000 processes and 25,000 cgroups
   made up for the purpose (`crates/tmcore/tests/footprint.rs`, which
   says how to run it), three to five runs of each case on the dev
-  workstation (release build, Rust 1.100, the code as it is with this
-  version of this document) peaked at:
+  workstation (release build, Rust 1.100, the code as merged in #3;
+  what came after changed only what becomes of a snapshot of 48 MiB or
+  more, and they were not run again) peaked at:
 
   | Case | Peak, MiB |
   |---|---|
@@ -140,13 +145,14 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
   no swap, the crowd cases all completed.
 
   These are one machine's figures for cases someone thought of, and
-  both of those matter. Other machines gave more, and not for the same
-  cases: on reviewers' machines, one commit earlier, single cases
-  reached 214 MiB, everything hostile at once 225 MiB, and a run of
-  1,700 samples that cycled through all of it 287 MiB, after which it
-  stayed level. The last change before this version (room for 8 MiB of
-  processes' cgroup names where there was 1) added about 25 MiB here to
-  the cases that use it, and is not in those figures. The first three
+  both of those matter. Run to run they vary by tens of MiB with the
+  allocator, also where the table shows one figure. Other machines gave
+  more, and not for the same cases: on reviewers' machines, while
+  processes' cgroup names still had 1 MiB between them and not 8,
+  single cases reached 214 MiB, everything hostile at once 225 MiB, and
+  a run of 1,700 samples that cycled through all of it 287 MiB, after
+  which it stayed level. The room for 8 MiB of names added about 25 MiB
+  here to the cases that use it, and is not in those figures. The first three
   cases in the table were each added after a reviewer found a kind of
   text that was held in full before any budget applied: many short
   arguments took the recorder to 463 MiB, and long cgroup names of
@@ -156,15 +162,24 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
   with one exception that takes four million real tasks to reach (the
   list of pids is read whole before it is cut).
 
-  The figures are the process's own peak. A memory limit also counts
-  what the kernel holds on the process's behalf, mostly its record of
-  the files under /proc and /sys that the recorder has looked at: with
-  real processes a reviewer saw the count ride up to the limit, at 256
-  and at 384 MiB, while the recorder's own memory stayed between 60 and
-  176 MiB. The kernel gives that memory back when the limit is reached,
-  and in some thirty such runs nothing was killed. Someone watching the
-  service's memory will see it at its limit on a crowded machine; that
-  is not a leak. The shipped unit allows 512 MiB.
+  The figures are the process's own peak. A memory limit also counts what
+  the kernel holds on the process's behalf, mostly its record of the files
+  under /proc and /sys that the recorder has looked at: with real processes
+  a reviewer saw the count ride up to the limit, at 256 and at 384 MiB,
+  while the recorder's own memory stayed between 60 and 176 MiB. That was
+  with 1 MiB for names. With 8, the same reviewer saw the count reach 185
+  to 194 MiB under limits of 256, 384 and 512 MiB with 14,000 real
+  processes in cgroups with long names, and the recorder's own memory
+  settle at 231 MiB over 600 samples of a made-up machine that cycled
+  through everything hostile. With a record of snapshots holding 60 MiB
+  where it held 48, a reviewer's recorder given snapshots of 50.8 MiB that
+  were new at every sample peaked at 288 to 324 MiB (313 with SQLite), 50
+  to 60 MiB more than before, when none of those snapshots was kept in
+  full; nothing was killed under 384 or 512 MiB, and 288 MiB was the lowest
+  limit it survived. The kernel gives the memory it holds back when the
+  limit is reached, and in some thirty such runs nothing was killed.
+  Someone watching the service's memory will see it at its limit on a
+  crowded machine; that is not a leak. The shipped unit allows 512 MiB.
 - Remembering the redaction of identical command lines. With the budget in
   place it would only save CPU in the benign case of many identical
   workers, which is already cheap.
