@@ -19,9 +19,11 @@ unmaintained = "all"
 
 [licenses]
 version = 2
-# This project's own licence, plus dependency licences compatible with it.
-# Every crate is checked, including unpublished and vendored ones.
-allow = ["GPL-3.0-or-later", "MIT", "Apache-2.0", "Unicode-3.0"]
+# This project's own license, plus dependency licenses compatible with it.
+# Every crate is checked: unpublished and vendored ones, and those used only
+# by tests (Zlib and MIT-0 come in through the test-only jsonschema crate).
+include-dev = true
+allow = ["GPL-3.0-or-later", "MIT", "Apache-2.0", "Unicode-3.0", "Zlib", "MIT-0"]
 confidence-threshold = 0.9
 
 [bans]

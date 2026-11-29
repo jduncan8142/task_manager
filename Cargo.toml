@@ -1,19 +1,21 @@
 [workspace]
 resolver = "3"
-members = ["crates/tm-schema", "crates/tmcore"]
+members = ["crates/tm-collect", "crates/tm-schema", "crates/tmcore"]
 
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
+# 1.88 is the first release with let chains, which the collectors use.
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/jduncan8142/task_manager"
 publish = false
 
 [workspace.lints.rust]
-# "deny" rather than "forbid" so that a crate which truly needs unsafe (the
-# eBPF helper, runtime loading of NVML) can allow it at crate level.
-unsafe_code = "deny"
+# "forbid", so that no allow attribute inside a crate can switch it back on.
+# A crate that truly needs unsafe (the eBPF helper, runtime loading of NVML)
+# declares its own [lints] table instead of inheriting this one.
+unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

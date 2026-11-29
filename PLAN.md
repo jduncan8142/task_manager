@@ -1,6 +1,6 @@
 # Task Manager — Development Plan
 
-Status: v4, 2026-11-28. Phase 0 in review. Names: `tmcore` (core), `tm` (cli/tui), `tm-gui`, `tm-mcp`, `tm-helper`; crates prefixed `tm-`. No clash with binaries installed or packaged on Ubuntu 26.04; On crates.io, `tm` and `tm-store` belong to unrelated projects (see open questions).
+Status: v5, 2026-11-28. Phase 0 merged; Phase 1 in review. Names: `tmcore` (core), `tm` (cli/tui), `tm-gui`, `tm-mcp`, `tm-helper`; crates prefixed `tm-`. They do not clash with binaries installed or packaged on Ubuntu 26.04. On crates.io, `tm` and `tm-store` belong to unrelated projects (see open questions).
 
 ## 1. Goal
 
@@ -27,7 +27,7 @@ A Linux task manager that is easy to read at a glance, deep enough for real trou
 | Support floor | Kernel 5.10+. cgroup v2 is the target; cgroup v1 is best-effort. |
 | Test hardware | AMD iGPU (dev workstation), an NVIDIA box, a Raspberry Pi. No Intel GPU yet |
 | CI | Local only for now (`scripts/ci.sh` + a pre-push hook installed by `scripts/install-hooks.sh`). No GitHub Actions yet. |
-| Unsafe code | Denied workspace-wide. A crate that needs it (eBPF helper, runtime loading of NVML) allows it explicitly at crate level. |
+| Unsafe code | Forbidden by the workspace lint table. A crate that needs it (eBPF helper, runtime loading of NVML) declares its own lint table. |
 
 Reference dev workstation: Ubuntu 26.04.1, kernel 7.0, KDE Plasma Wayland, cgroup v2, PSI enabled, systemd 259, Ryzen 9 6900HX, Radeon 680M, Rust 1.100. `unprivileged_bpf_disabled=2`, `ptrace_scope=1`, `perf_event_paranoid=4`, so eBPF and cross-user inspection need explicit privilege.
 
@@ -67,16 +67,16 @@ Principles:
 | # | Crate | Responsibility | Notes |
 |---|---|---|---|
 | C1 | `tm-schema` | Versioned data model: host, process, cgroup, event, capability types. Unit, gpu and sensor types arrive with their collectors (phase 6), query/response types with the protocol (phase 3). | Version 0 is unstable; additive changes within a major version after that. Generates a JSON Schema that accepts the same additions. |
-| C2 | `tm-collect` | One collector per source behind a cargo feature and a runtime probe | See collector list below |
-| C3 | sampler (in `tmcore`) | Tiered schedule, on-demand detail, self-footprint budget and back-off under pressure | Proposed defaults: host 1s, processes/cgroups 5s recorded, slow items (SMART, fs usage) 60s. Live subscribers may request faster. To be tuned by measurement. |
-| C4 | `tm-store` | RAM ring buffer; on-disk full-res tier (24h) and rollup tier (7d); retention and hard size cap; event log | Format chosen by spike (section 7, T1) |
-| C5 | api (in `tmcore`) | Unix socket server, `--stdio` mode, request/response + subscribe stream, one-shot `tmcore query --json [--at T]` | v1 wire: newline-delimited JSON-RPC. Binary encoding negotiable later if measured overhead warrants. |
+| C2 | `tm-collect` | One collector per source, each with a runtime probe. Cargo features to compile them in or out come in phase 6, when there are optional ones; `host`, `proc` and `cgroup` are always built. | See collector list below |
+| C3 | sampler (in `tm-collect`) | Tiered schedule, on-demand detail, self-footprint budget and back-off under pressure | Tiers, the footprint budget and back-off are phase 3 work. Phase 1 samples everything on one interval (default 5s), and a snapshot has one `interval_ms`. Tiers (host 1s, processes/cgroups 5s, slow items 60s) come with live subscribers in phase 3; each tier will then need its own window in the schema. Slow-changing process facts are already re-read only every 12th reading. |
+| C4 | `tm-store` | On-disk full-res tier (24h) and rollup tier (7d); retention and hard size cap; event log. The RAM ring buffer for live queries comes with the API in phase 3. | Format chosen by spike (section 7, T1) |
+| C5 | api (in `tmcore`) | Unix socket server, `--stdio` mode, request/response + subscribe stream, one-shot `tmcore query --json [--at T]` | v1 wire: newline-delimited JSON-RPC. A binary encoding is negotiable later if measured overhead warrants, but it must be self-describing with named fields (CBOR, MessagePack); the schema types rule out positional formats. |
 | C6 | `tm-analyze` | "Why is it slow": PSI → responsible cgroups/units → processes → evidence. Deterministic, no LLM. | Library, used by core so every front end gets the same answer |
 | C7 | actions | Post-v1. Kill/renice/unit control through a polkit-gated one-shot helper, audit logged | The protocol reserves a capability flag for actions when it lands (phase 3) |
 | C8 | `tm-helper` | Optional separate binary: eBPF per-process network and I/O latency, with CAP_BPF/CAP_PERFMON only | Installed and enabled explicitly |
 | C9 | `tm-export` | Sends rollups/events to an existing external time-series server, user-configured | Section 6 |
 
-Collectors (each a feature flag): `host` (cpu, mem, swap/zram, load), `proc` (process table, tree, per-process cpu/mem/io), `cgroup` (cgroup v2 tree, PSI, memory.events/OOM), `disk` (I/O, fs usage, SMART later), `net` (interfaces; per-process via helper), `systemd` (units, slices, scopes for app grouping), `gpu` (DRM fdinfo; NVML loaded at runtime), `hwmon` (temps, fans, power, battery), `containers` (Docker/Podman via cgroup + runtime metadata), `journal` (journald lines for a time window), `detail` (on-demand threads, fds, sockets, namespaces).
+Collectors (each a feature flag from phase 6 on): `host` (cpu, mem, swap/zram, load), `proc` (process table, tree, per-process cpu/mem/io), `cgroup` (cgroup v2 tree, PSI, memory.events/OOM), `disk` (I/O, fs usage, SMART later), `net` (interfaces; per-process via helper), `systemd` (units, slices, scopes for app grouping), `gpu` (DRM fdinfo; NVML loaded at runtime), `hwmon` (temps, fans, power, battery), `containers` (Docker/Podman via cgroup + runtime metadata), `journal` (journald lines for a time window), `detail` (on-demand threads, fds, sockets, namespaces).
 
 ### Add-ons
 
@@ -124,8 +124,8 @@ Non-systemd and container hosts: `systemd`/`journal` collectors report unavailab
 | # | Question | Method | When |
 |---|---|---|---|
 | T1 | Store format: SQLite with compressed time-chunk blobs vs below-style append-only compressed frames | Record 24h on the dev workstation with both; compare bytes/day, write CPU, `--at` query latency | Phase 2 |
-| T2 | Footprint budget: is core < ~15 MB RSS and < ~0.5% of one core at default intervals achievable? (targets, not measurements) | Benchmark harness against htop/btop/below on the same box | Phase 1, then CI |
-| T3 | `procfs`/`sysinfo` crates vs hand-rolled parsers for the hot path | Profile process-table scan at 500 and 5000 processes | Phase 1 |
+| T2 | Footprint budget: is core < ~15 MB RSS and < ~0.5% of one core at default intervals achievable? | Measured in phase 1 ([docs/spikes/T2-footprint.md](docs/spikes/T2-footprint.md)): 4 MB RSS, about 0.8% of one core at 5s (0.66 to 0.82% across runs). Memory target met, CPU target not yet. | Phase 1, re-measured each phase |
+| T3 | `procfs`/`sysinfo` crates vs hand-rolled parsers for the hot path | Decided in phase 1 ([docs/spikes/T3-parsers.md](docs/spikes/T3-parsers.md)): hand-rolled, about 30% faster at 580 processes and able to parse captured text. Not measured at 5000 processes. | Phase 1 |
 | T4 | Reuse vs rewrite for GPU: bind nvtop's C code, reuse Magpie libs, or native DRM fdinfo + NVML | Prototype on Radeon 680M and the NVIDIA box; Intel untested (no hardware) | Phase 6 |
 | T5 | eBPF helper: aya vs libbpf-rs; minimum kernel; capability set | Prototype per-process net accounting | Phase 6 |
 | T6 | GUI toolkit | Same one screen (live process table + 2 graphs) in two toolkits; measure RSS, idle CPU, theme fit on Plasma | Phase 8 |
@@ -138,8 +138,8 @@ Non-systemd and container hosts: `systemd`/`journal` collectors report unavailab
 - Local socket in `$XDG_RUNTIME_DIR`, mode 0600, peer credentials checked. System mode: dedicated service user, narrow capabilities, systemd sandboxing (`NoNewPrivileges`, `ProtectSystem=strict`, etc.).
 - System-mode visibility is decided per caller from socket peer credentials (uid, gid, supplementary groups): full detail for processes the caller owns or whose group is one of the caller's groups; root sees everything; for all other processes only what `/proc` already exposes to that user.
 - Remote: recommend a dedicated key with a forced command (`command="tmcore --stdio"`) so the key cannot open a shell.
-- Input is untrusted: `/proc` text from remote hosts and process names/command lines are attacker-controllable. Parsers get fuzz targets, and collectors clip all strings to the limits published in `tm-schema`. A reader of snapshots from another host cannot assume the sender did so: it bounds sizes and counts itself, treats the hostname as a claim rather than an identity, and re-applies its own redaction (phase 3).
-- Redaction: secret-looking command-line arguments are masked before they reach history, export or MCP. On by default, configurable (patterns, per-sink override, off). Environment variables are never collected.
+- Input is untrusted: `/proc` text from remote hosts and process names/command lines are attacker-controllable. Parsers get fuzz targets (phase 3, before they first read text from another host; until then they are covered by unit tests on malformed input), and collectors clip all strings to the limits published in `tm-schema`. A reader of snapshots from another host cannot assume the sender did so: it bounds sizes and counts itself, treats the hostname as a claim rather than an identity, and re-applies its own redaction (phase 3).
+- Redaction: secret-looking command-line arguments are masked by the collector, so before they reach history, export or MCP. On by default; it can be turned off, and configurable patterns and per-sink overrides come later (phase 5). It is a heuristic keyed on argument names, URL shapes and a short table of known programs. It cannot catch a secret passed as a bare argument, under a name that does not sound secret, or under an uninformative option of a program it has no rule for, so a snapshot is as sensitive as `ps` output and is handled that way. Environment variables are never collected.
 - AI interface: process names and command lines can carry prompt-injection text. MCP returns structured fields and caps and escapes free text. Read-only in v1.
 - MCP HTTP mode is the largest attack surface in the project and is off by default. It binds to loopback, refuses to start without authentication configured, checks Host/Origin (DNS rebinding), rate-limits and logs every call. Reaching it from a cloud AI means the user deliberately puts a tunnel or reverse proxy in front, and process data then leaves the machine; turning redaction off for this mode needs a separate explicit setting.
 - Export credentials live in a 0600 file or systemd credentials; TLS for non-loopback targets.
@@ -153,9 +153,9 @@ Each phase ends with something usable. From phase 1 on, each also ends with a me
 | Phase | Deliverable | Exit criteria |
 |---|---|---|
 | 0 Foundations | Public GitHub repo, cargo workspace, GPL-3.0-or-later, local CI (fmt, clippy, test, deny), ADR log, `tm-schema` v0 | Local CI green; schema reviewed |
-| 1 Core MVP | `host`, `proc`, `cgroup` collectors; sampler; RAM ring; `tmcore query --json` | JSON snapshot correct vs htop/`systemd-cgtop`; T2, T3 measured |
+| 1 Core MVP | `host`, `proc`, `cgroup` collectors; redaction; sampler; `tmcore query` and `tmcore run --jsonl` | JSON snapshot agrees with `ps`, `/proc` and `systemd-cgtop` (`scripts/crosscheck.sh`, recorded in [docs/spikes/crosscheck.md](docs/spikes/crosscheck.md)); T2, T3 measured |
 | 2 History | `tm-store`, rollups, retention, events, `--at` | T1 decided; 24h recording within disk cap; replay query works |
-| 3 API + remote | Socket + stdio protocol, subscribe, capability handshake, `tm-client`, SSH, agentless probe, musl/aarch64 builds | Same query works local, over SSH, and against a host with nothing installed |
+| 3 API + remote | RAM ring buffer and sampling tiers, socket + stdio protocol, subscribe, capability handshake, `tm-client`, SSH, agentless probe, musl/aarch64 builds | Same query works local, over SSH, and against a host with nothing installed |
 | 4 CLI/TUI | `tm` | Live + time-scrub + multi-host in terminal |
 | 5 Analysis + MCP | `tm-analyze`, `tm-mcp` read-only: stdio first, HTTP mode after T7 | "Why was it slow at 14:05?" answered from CLI and from an MCP client with cited evidence |
 | 6 Depth | `disk`, `net`, `systemd`, `gpu`, `hwmon`, `containers`, `journal`, `detail`, `tm-helper` | Each collector behind a feature, degrades cleanly; T4, T5 decided |
@@ -169,6 +169,6 @@ Each phase ends with something usable. From phase 1 on, each also ends with a me
 1. Records server and protocol: unknown for now. Decide at phase 7; until then export stays behind the sink trait.
 2. Intel GPU: no test hardware, so Intel support ships untested until a box or a contributor turns up.
 3. Crate names: `tm` and `tm-store` are taken on crates.io by unrelated projects. Harmless while the crates are unpublished path dependencies (`publish = false`); rename before ever publishing, and never tell users to `cargo install tm`.
-4. When to move CI from local to GitHub Actions (needed before accepting outside contributions).
+4. CI moves from local to GitHub Actions before the project accepts outside contributions; scheduled under phase 9 unless that happens sooner.
 
 Resolved 2026-11-28: names, license wording, hosting, records server is external, no-install tiers, redaction default, MCP transports, kernel floor 5.10, cgroup v1 best-effort, system-mode visibility rule, NVIDIA and Pi test hardware, local-only CI.

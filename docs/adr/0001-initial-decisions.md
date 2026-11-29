@@ -15,10 +15,12 @@ feeding several front ends, with history. PLAN.md has the full design.
 1. **Core plus add-ons.** `tmcore` is one binary holding the collector,
    history store and JSON API. `tm` (CLI/TUI), `tm-gui` and `tm-mcp` are
    separate add-ons that talk to it through a shared client library. A system
-   installs only what it needs; collectors are cargo features.
-2. **Rust**, for memory safety and a small footprint. `unsafe` is denied
-   workspace-wide. A crate that needs it (the eBPF helper, runtime loading of
-   NVML) allows it explicitly at crate level.
+   installs only what it needs; optional collectors become cargo features
+   when they arrive (phase 6).
+2. **Rust**, for memory safety and a small footprint. `unsafe` is forbidden
+   by the workspace lint table. A crate that needs it (the eBPF helper,
+   runtime loading of NVML) declares its own lint table instead of inheriting
+   that one, which keeps the exception visible in one place.
 3. **GPL-3.0-or-later**, developed in public on GitHub. This allows reuse of
    GPL code from existing monitors.
 4. **Unprivileged by default.** The core runs as a user service. An optional
@@ -60,9 +62,13 @@ feeding several front ends, with history. PLAN.md has the full design.
 
 - The schema has to be designed early and changed carefully, since everything
   depends on it.
-- A component that only relays snapshots forwards the original JSON. Reading
-  into the typed model and writing it back would drop anything a newer
-  writer added.
+- A component that only relays snapshots inside one trust boundary forwards
+  the original JSON; reading into the typed model and writing it back would
+  drop anything a newer writer added. A component that passes data across a
+  boundary (to a terminal, a model, another organisation) does the opposite
+  and re-emits from the typed model, so nothing uninspected gets through.
+- The JSON Schema describes shape only. A document that validates is
+  well-formed, not safe: sizes, counts and ranges are not bounded by it.
 - Text in a snapshot (process names, command lines, cgroup paths, hostname)
   is chosen by whatever runs on the host. The redaction flag on a command
   line is the writer's claim; every sink applies its own redaction to data
