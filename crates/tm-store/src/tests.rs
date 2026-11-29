@@ -1,0 +1,884 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+
+use tempfile::TempDir;
+use tm_schema::{
+    Capabilities, Cgroup, CpuStat, EventKind, HostInfo, MemStat, Mode, Pressure, ProcState,
+    Process, PsiLine, PsiResource, SCHEMA_VERSION,
+};
+
+use tm_schema::{ByteStat, RollupCgroup, RollupPressure, Stat};
+
+use super::*;
+
+const SECOND: u64 = 1000;
+const HOUR: u64 = 3600 * SECOND;
+/// The start of a minute, and of an hour, on the wall clock.
+const T0: u64 = 1_700_002_800_000;
+
+fn each_backend(test: impl Fn(BackendKind)) {
+    test(BackendKind::Segments);
+    #[cfg(feature = "sqlite")]
+    test(BackendKind::Sqlite);
+}
+
+fn process(pid: u32, cpu: Option<f64>, rss: u64) -> Process {
+    Process {
+        pid,
+        ppid: 1,
+        uid: 1000,
+        gid: 1000,
+        name: format!("proc{pid}"),
+        cmdline: vec![format!("proc{pid}"), "--flag".into()],
+        cmdline_redacted: true,
+        state: ProcState::Sleeping,
+        start_time_ms: T0 - 10 * SECOND,
+        start_ticks: 5000,
+        threads: 1,
+        cpu,
+        cpu_time_us: 1,
+        rss,
+        cgroup: Some("/a".into()),
+        io: None,
+    }
+}
+
+fn cgroup(path: &str, cpu: Option<f64>, memory: Option<u64>) -> Cgroup {
+    Cgroup {
+        path: path.into(),
+        cpu,
+        memory_current: memory,
+        ..Cgroup::default()
+    }
+}
+
+/// A small synthetic snapshot taken at `at_ms`.
+fn snapshot(at_ms: u64) -> Snapshot {
+    Snapshot {
+        schema_version: SCHEMA_VERSION,
+        taken_at_ms: at_ms,
+        interval_ms: 5 * SECOND,
+        host: HostInfo {
+            hostname: "example".into(),
+            kernel: "7.0.0-test".into(),
+            os: None,
+            arch: "x86_64".into(),
+            cpus: 2,
+            boot_time_ms: T0 - HOUR,
+        },
+        capabilities: Capabilities {
+            mode: Mode::User,
+            collectors: Vec::new(),
+        },
+        cpu: CpuStat {
+            usage: 0.5,
+            per_cpu: Vec::new(),
+            load1: 1.0,
+            load5: 1.0,
+            load15: 1.0,
+        },
+        memory: MemStat {
+            total: 8 << 30,
+            available: 4 << 30,
+            free: 1 << 30,
+            buffers: 0,
+            cached: 0,
+            swap_total: 2 << 30,
+            swap_free: 2 << 30,
+        },
+        pressure: None,
+        processes: vec![process(1, Some(0.25), 64 << 20)],
+        cgroups: vec![
+            cgroup("/", Some(0.5), None),
+            cgroup("/a", Some(0.25), Some(1 << 20)),
+        ],
+        events: Vec::new(),
+    }
+}
+
+fn oom_kill(at_ms: u64) -> Event {
+    Event {
+        at_ms,
+        kind: EventKind::OomKill {
+            cgroup: "/a".into(),
+        },
+    }
+}
+
+fn store(dir: &TempDir, kind: BackendKind) -> Store {
+    Store::open(config(dir, kind)).unwrap()
+}
+
+fn config(dir: &TempDir, kind: BackendKind) -> Config {
+    Config {
+        backend: kind,
+        ..Config::new(dir.path().join("history"))
+    }
+}
+
+fn reader(dir: &TempDir) -> Reader {
+    Reader::open(&dir.path().join("history")).unwrap()
+}
+
+/// Records one snapshot every 5 seconds for a minute starting at `from_ms`.
+fn record_minute(store: &mut Store, from_ms: u64) {
+    for step in 1..=12 {
+        store
+            .record(snapshot(from_ms + step * 5 * SECOND - 1))
+            .unwrap();
+    }
+}
+
+fn mode(path: &std::path::Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+// ---- backends
+
+fn payloads(records: &[backend::Record]) -> Vec<&[u8]> {
+    records
+        .iter()
+        .map(|record| record.payload.as_slice())
+        .collect()
+}
+
+#[test]
+fn backends_store_and_find_records() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut backend = open_backend(dir.path(), kind, true).unwrap();
+        backend.append(Tier::Full, 1000, 1900, b"one").unwrap();
+        backend.append(Tier::Full, 2000, 2900, b"two").unwrap();
+        backend.append(Tier::Rollup, 1000, 1900, b"rollup").unwrap();
+
+        let latest = |tier, at| {
+            backend
+                .latest_at(tier, at)
+                .unwrap()
+                .map(|record| record.payload)
+        };
+        assert_eq!(latest(Tier::Full, 999), None);
+        assert_eq!(latest(Tier::Full, 1000).as_deref(), Some(&b"one"[..]));
+        assert_eq!(latest(Tier::Full, 1999).as_deref(), Some(&b"one"[..]));
+        assert_eq!(latest(Tier::Full, 2000).as_deref(), Some(&b"two"[..]));
+        assert_eq!(latest(Tier::Full, u64::MAX).as_deref(), Some(&b"two"[..]));
+        assert_eq!(latest(Tier::Rollup, 5000).as_deref(), Some(&b"rollup"[..]));
+        assert_eq!(latest(Tier::Events, 5000), None);
+
+        let range = |from, to| backend.range(Tier::Full, from, to).unwrap();
+        assert_eq!(payloads(&range(1500, 2100)), [b"one", b"two"]);
+        assert_eq!(payloads(&range(1900, 1999)), [b"one"]);
+        assert_eq!(payloads(&range(2900, 9000)), [b"two"]);
+        assert!(range(0, 999).is_empty());
+        assert!(range(1901, 1999).is_empty());
+        assert!(range(2901, 9000).is_empty());
+
+        assert_eq!(
+            backend.stats(Tier::Full).unwrap(),
+            TierStats {
+                records: 2,
+                payload_bytes: 6,
+                oldest_ms: Some(1000),
+                newest_ms: Some(2900),
+            }
+        );
+        assert_eq!(backend.stats(Tier::Events).unwrap(), TierStats::default());
+        assert!(backend.size_bytes().unwrap() > 0);
+
+        let read_only = open_backend(dir.path(), kind, false).unwrap();
+        let seen = read_only.latest_at(Tier::Full, 5000).unwrap().unwrap();
+        assert_eq!(
+            (seen.start_ms, seen.end_ms, &seen.payload[..]),
+            (2000, 2900, &b"two"[..])
+        );
+    });
+}
+
+/// One record per hour for six hours, each lasting 59 minutes.
+fn six_hours(kind: BackendKind) -> (TempDir, Box<dyn Backend>) {
+    let dir = TempDir::new().unwrap();
+    let mut backend = open_backend(dir.path(), kind, true).unwrap();
+    for hour in 0..6u64 {
+        let start = T0 + hour * HOUR;
+        backend
+            .append(
+                Tier::Full,
+                start,
+                start + 59 * 60 * SECOND,
+                &[hour as u8; 8192],
+            )
+            .unwrap();
+    }
+    (dir, backend)
+}
+
+fn hours_left(backend: &dyn Backend) -> Vec<u8> {
+    backend
+        .range(Tier::Full, 0, u64::MAX / 2)
+        .unwrap()
+        .iter()
+        .map(|record| record.payload[0])
+        .collect()
+}
+
+#[test]
+fn pruning_removes_old_records_and_keeps_current_ones() {
+    each_backend(|kind| {
+        let (_dir, mut backend) = six_hours(kind);
+
+        backend.prune(Tier::Full, T0 + 5 * HOUR).unwrap();
+
+        let left = hours_left(backend.as_ref());
+        // Nothing that was still current at the cutoff is lost, and nothing
+        // older than the backend's coarsest unit of removal survives.
+        assert!(left.contains(&5), "{left:?}");
+        assert!(left.iter().all(|hour| *hour >= 3), "{left:?}");
+        backend.prune(Tier::Rollup, u64::MAX / 2).unwrap();
+    });
+}
+
+#[test]
+fn dropping_the_oldest_stops_at_the_newest_data() {
+    each_backend(|kind| {
+        let (_dir, mut backend) = six_hours(kind);
+        let size_before = backend.size_bytes().unwrap();
+
+        assert!(backend.drop_oldest(Tier::Full).unwrap());
+        assert_eq!(hours_left(backend.as_ref()), [1, 2, 3, 4, 5]);
+        while backend.drop_oldest(Tier::Full).unwrap() {}
+
+        assert_eq!(hours_left(backend.as_ref()), [5]);
+        assert!(backend.size_bytes().unwrap() < size_before);
+        assert!(!backend.drop_oldest(Tier::Events).unwrap());
+    });
+}
+
+fn segment_path(dir: &TempDir) -> std::path::PathBuf {
+    let mut segments: Vec<_> = fs::read_dir(dir.path().join("full"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    segments.sort();
+    segments.pop().unwrap()
+}
+
+#[test]
+fn a_torn_frame_ends_a_segment_for_readers_and_is_cut_off_by_the_next_writer() {
+    let dir = TempDir::new().unwrap();
+    let mut writer = segments::Segments::open(dir.path(), true).unwrap();
+    writer.append(Tier::Full, T0, T0 + 1, b"first").unwrap();
+    drop(writer);
+
+    // A header that promises more payload than was written before a crash.
+    let mut torn = Vec::from(*b"TMS1");
+    torn.extend_from_slice(&(T0 + 2).to_le_bytes());
+    torn.extend_from_slice(&(T0 + 3).to_le_bytes());
+    torn.extend_from_slice(&1000u32.to_le_bytes());
+    torn.extend_from_slice(b"only this much");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(segment_path(&dir))
+        .unwrap()
+        .write_all(&torn)
+        .unwrap();
+
+    let reader = segments::Segments::open(dir.path(), false).unwrap();
+    assert_eq!(reader.stats(Tier::Full).unwrap().records, 1);
+
+    let mut writer = segments::Segments::open(dir.path(), true).unwrap();
+    writer
+        .append(Tier::Full, T0 + 4, T0 + 5, b"second")
+        .unwrap();
+    let records = reader.range(Tier::Full, 0, u64::MAX).unwrap();
+    assert_eq!(payloads(&records), [&b"first"[..], b"second"]);
+}
+
+#[test]
+fn garbage_and_foreign_files_are_ignored() {
+    let dir = TempDir::new().unwrap();
+    let mut backend = segments::Segments::open(dir.path(), true).unwrap();
+    backend.append(Tier::Full, T0, T0 + 1, b"kept").unwrap();
+    fs::write(dir.path().join("full/notes.txt"), "not a segment").unwrap();
+    fs::write(dir.path().join("full/abc.seg"), "not a segment either").unwrap();
+    fs::write(
+        dir.path().join("full/0000000000000042.seg"),
+        "TMS1 but far too short",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("full/0000000000000043.seg"),
+        vec![0xff; 4096],
+    )
+    .unwrap();
+
+    assert_eq!(backend.stats(Tier::Full).unwrap().records, 1);
+    let found = backend.latest_at(Tier::Full, T0 + 9).unwrap().unwrap();
+    assert_eq!(found.payload, b"kept");
+    assert!(backend.latest_at(Tier::Full, 50).unwrap().is_none());
+}
+
+#[test]
+fn oversized_records_are_refused() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut backend = open_backend(dir.path(), kind, true).unwrap();
+        let too_big = vec![0u8; backend::MAX_RECORD_BYTES + 1];
+
+        let error = backend.append(Tier::Full, T0, T0, &too_big).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(backend.stats(Tier::Full).unwrap().records, 0);
+    });
+}
+
+// ---- store and reader
+
+#[test]
+fn a_minute_is_written_when_the_next_one_starts() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir, kind);
+        record_minute(&mut store, T0);
+
+        // Still buffered: a reader in another process sees nothing yet.
+        assert_eq!(reader(&dir).stats().unwrap().full.records, 0);
+        assert_eq!(reader(&dir).at(T0 + 30 * SECOND).unwrap(), None);
+
+        store.record(snapshot(T0 + 65 * SECOND)).unwrap();
+
+        let stats = reader(&dir).stats().unwrap();
+        assert_eq!(stats.backend, kind.name());
+        assert_eq!(
+            (
+                stats.full.records,
+                stats.rollup.records,
+                stats.events.records
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(stats.full.oldest_ms, Some(T0 + 5 * SECOND - 1));
+        assert_eq!(stats.full.newest_ms, Some(T0 + 60 * SECOND - 1));
+        assert!(stats.disk_bytes > 0);
+
+        store.flush().unwrap();
+        assert_eq!(reader(&dir).stats().unwrap().full.records, 2);
+        store.flush().unwrap();
+        assert_eq!(reader(&dir).stats().unwrap().full.records, 2);
+    });
+}
+
+#[test]
+fn a_query_returns_the_last_snapshot_at_or_before_the_time_asked() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir, kind);
+        record_minute(&mut store, T0);
+        record_minute(&mut store, T0 + 60 * SECOND);
+        store.flush().unwrap();
+        let reader = reader(&dir);
+
+        let taken_at = |at_ms| {
+            let point = reader.at(at_ms).unwrap()?;
+            assert_eq!(point.requested_ms, at_ms);
+            assert_eq!(point.resolution, Resolution::Full);
+            assert!(point.rollup.is_none());
+            Some(point.snapshot.unwrap().taken_at_ms)
+        };
+        // Snapshots sit one millisecond before each 5 second mark.
+        assert_eq!(taken_at(T0 + 31 * SECOND), Some(T0 + 30 * SECOND - 1));
+        assert_eq!(taken_at(T0 + 30 * SECOND - 1), Some(T0 + 30 * SECOND - 1));
+        assert_eq!(taken_at(T0 + 30 * SECOND - 2), Some(T0 + 25 * SECOND - 1));
+        // The first snapshot of the second minute's chunk.
+        assert_eq!(taken_at(T0 + 67 * SECOND), Some(T0 + 65 * SECOND - 1));
+        // Before anything was recorded.
+        assert_eq!(taken_at(T0 + 2 * SECOND), None);
+        assert_eq!(taken_at(T0 - HOUR), None);
+    });
+}
+
+#[test]
+fn a_query_long_after_recording_stopped_finds_nothing() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir, kind);
+        record_minute(&mut store, T0);
+        store.flush().unwrap();
+        let reader = reader(&dir);
+
+        assert!(
+            reader
+                .at(T0 + 60 * SECOND + STALE_AFTER_MS - 1)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(reader.at(T0 + 60 * SECOND + STALE_AFTER_MS).unwrap(), None);
+        assert_eq!(reader.at(T0 + 3 * HOUR).unwrap(), None);
+    });
+}
+
+#[test]
+fn once_snapshots_age_out_a_query_returns_the_rollup() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut config = config(&dir, kind);
+        config.full_retention = Duration::from_secs(3600);
+        let mut store = Store::open(config).unwrap();
+        record_minute(&mut store, T0);
+        record_minute(&mut store, T0 + 4 * HOUR);
+        store.flush().unwrap();
+
+        let old = reader(&dir).at(T0 + 30 * SECOND).unwrap().unwrap();
+        assert_eq!(old.resolution, Resolution::Rollup);
+        assert!(old.snapshot.is_none());
+        let rollup = old.rollup.unwrap();
+        assert_eq!(rollup.samples, 12);
+        assert_eq!(rollup.end_ms, T0 + 60 * SECOND - 1);
+
+        let recent = reader(&dir)
+            .at(T0 + 4 * HOUR + 30 * SECOND)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recent.resolution, Resolution::Full);
+    });
+}
+
+#[test]
+fn rollups_age_out_too() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut config = config(&dir, kind);
+        config.full_retention = Duration::from_secs(3600);
+        config.rollup_retention = Duration::from_secs(24 * 3600);
+        let mut store = Store::open(config).unwrap();
+        let mut first = snapshot(T0 + SECOND);
+        first.events.push(oom_kill(T0 + SECOND));
+        store.record(first).unwrap();
+        record_minute(&mut store, T0 + 100 * HOUR);
+        store.flush().unwrap();
+
+        let reader = reader(&dir);
+        assert_eq!(reader.at(T0 + 30 * SECOND).unwrap(), None);
+        assert!(reader.events(0, T0 + HOUR).unwrap().is_empty());
+        assert!(reader.at(T0 + 100 * HOUR + 30 * SECOND).unwrap().is_some());
+    });
+}
+
+#[test]
+fn events_can_be_queried_by_time() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir, kind);
+        for (second, has_event) in [(5, true), (10, false), (15, true), (65, true)] {
+            let mut snapshot = snapshot(T0 + second * SECOND);
+            if has_event {
+                snapshot.events.push(oom_kill(T0 + second * SECOND));
+            }
+            store.record(snapshot).unwrap();
+        }
+        store.flush().unwrap();
+        let reader = reader(&dir);
+
+        let times = |from, to| -> Vec<u64> {
+            let events = reader.events(T0 + from * SECOND, T0 + to * SECOND).unwrap();
+            events
+                .iter()
+                .map(|event| (event.at_ms - T0) / SECOND)
+                .collect()
+        };
+        assert_eq!(times(0, 120), [5, 15, 65]);
+        assert_eq!(times(6, 64), [15]);
+        assert_eq!(times(15, 15), [15]);
+        assert!(times(16, 64).is_empty());
+        assert_eq!(reader.stats().unwrap().events.records, 2);
+    });
+}
+
+#[test]
+fn the_size_cap_drops_the_oldest_snapshots_first() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut config = config(&dir, kind);
+        config.max_bytes = 1;
+        let mut store = Store::open(config).unwrap();
+        for hour in 0..3 {
+            record_minute(&mut store, T0 + hour * HOUR);
+        }
+        store.flush().unwrap();
+
+        let reader = reader(&dir);
+        assert_eq!(reader.stats().unwrap().full.records, 1);
+        assert!(reader.at(T0 + 2 * HOUR + 30 * SECOND).unwrap().is_some());
+        // The first hour's snapshots are gone; its rollup may remain.
+        let oldest = reader.at(T0 + 30 * SECOND).unwrap();
+        assert!(oldest.is_none_or(|point| point.resolution == Resolution::Rollup));
+    });
+}
+
+#[test]
+fn a_clock_that_steps_back_within_a_minute_still_gives_an_ordered_record() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir, kind);
+        for at in [T0 + 30 * SECOND, T0 + 35 * SECOND, T0 + 20 * SECOND] {
+            store.record(snapshot(at)).unwrap();
+        }
+        store.flush().unwrap();
+
+        let reader = reader(&dir);
+        let stats = reader.stats().unwrap();
+        assert_eq!(stats.full.oldest_ms, Some(T0 + 20 * SECOND));
+        assert_eq!(stats.full.newest_ms, Some(T0 + 35 * SECOND));
+        let point = reader.at(T0 + 32 * SECOND).unwrap().unwrap();
+        assert_eq!(point.snapshot.unwrap().taken_at_ms, T0 + 30 * SECOND);
+        let rollup = reader.at(T0 + 24 * HOUR + 36 * SECOND);
+        assert!(rollup.unwrap().is_none(), "nothing is that recent");
+    });
+}
+
+#[test]
+fn a_history_directory_that_is_a_symbolic_link_is_refused() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("history")).unwrap();
+
+        let error = Store::open(config(&dir, kind)).err().unwrap();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    });
+}
+
+#[test]
+fn files_planted_as_links_inside_the_directory_are_not_followed() {
+    let dir = TempDir::new().unwrap();
+    let history = dir.path().join("history");
+    fs::create_dir(&history).unwrap();
+    let target = dir.path().join("target");
+    fs::write(&target, b"precious").unwrap();
+    std::os::unix::fs::symlink(&target, history.join("lock")).unwrap();
+
+    assert!(Store::open(config(&dir, BackendKind::Segments)).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"precious");
+}
+
+#[test]
+fn a_roomy_size_cap_drops_nothing() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir, kind);
+        for hour in 0..3 {
+            record_minute(&mut store, T0 + hour * HOUR);
+        }
+        store.flush().unwrap();
+
+        assert_eq!(reader(&dir).stats().unwrap().full.records, 3);
+    });
+}
+
+#[test]
+fn only_one_store_may_write_to_a_directory() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let first = store(&dir, kind);
+
+        let error = Store::open(config(&dir, kind)).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(error.to_string().contains("another recorder"));
+
+        drop(first);
+        Store::open(config(&dir, kind)).unwrap();
+    });
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_directory_keeps_the_backend_it_was_created_with() {
+    let dir = TempDir::new().unwrap();
+    let mut first = store(&dir, BackendKind::Segments);
+    record_minute(&mut first, T0);
+    first.flush().unwrap();
+    drop(first);
+
+    let error = Store::open(config(&dir, BackendKind::Sqlite))
+        .err()
+        .unwrap();
+
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("segments"));
+    assert_eq!(reader(&dir).stats().unwrap().backend, "segments");
+}
+
+#[test]
+fn history_is_readable_by_its_owner_only() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let history = dir.path().join("history");
+        // A directory that already exists with a wider mode is narrowed.
+        fs::create_dir(&history).unwrap();
+        fs::set_permissions(&history, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut store = store(&dir, kind);
+        record_minute(&mut store, T0);
+        store.flush().unwrap();
+
+        assert_eq!(mode(&history), 0o700);
+        let mut pending = vec![history.clone()];
+        let mut files = 0;
+        while let Some(path) = pending.pop() {
+            for entry in fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    assert_eq!(mode(&path), 0o700, "{}", path.display());
+                    pending.push(path);
+                } else {
+                    files += 1;
+                    assert_eq!(mode(&path), 0o600, "{}", path.display());
+                }
+            }
+        }
+        assert!(files >= 2, "the lock and at least one data file");
+    });
+}
+
+#[test]
+fn a_stuck_clock_cannot_grow_the_buffer_without_bound() {
+    let dir = TempDir::new().unwrap();
+    let mut store = store(&dir, BackendKind::Segments);
+
+    for _ in 0..=MAX_PENDING {
+        store.record(snapshot(T0)).unwrap();
+    }
+
+    assert_eq!(reader(&dir).stats().unwrap().full.records, 1);
+}
+
+#[test]
+fn a_damaged_record_is_an_error_not_a_panic() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        drop(store(&dir, kind));
+        let history = dir.path().join("history");
+        let mut backend = open_backend(&history, kind, true).unwrap();
+        backend
+            .append(Tier::Full, T0, T0, b"this is not a compressed record")
+            .unwrap();
+        drop(backend);
+
+        let error = reader(&dir).at(T0 + SECOND).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    });
+}
+
+#[test]
+fn a_directory_without_history_cannot_be_read() {
+    let dir = TempDir::new().unwrap();
+
+    let error = Reader::open(dir.path()).err().unwrap();
+
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(Reader::open(&dir.path().join("missing")).is_err());
+}
+
+// ---- rollups
+
+#[test]
+fn nothing_summarizes_to_nothing() {
+    assert_eq!(summarize(&[]), None);
+}
+
+#[test]
+fn a_rollup_covers_its_window_and_summarizes_the_host() {
+    let mut snapshots = vec![
+        snapshot(T0 + 5000),
+        snapshot(T0 + 10_000),
+        snapshot(T0 + 15_000),
+    ];
+    for (snapshot, (usage, available, swap_free)) in snapshots.iter_mut().zip([
+        (0.2, 4u64 << 30, 2u64 << 30),
+        (0.4, 2 << 30, 1 << 30),
+        (0.9, 3 << 30, 2 << 30),
+    ]) {
+        snapshot.cpu.usage = usage;
+        snapshot.memory.available = available;
+        snapshot.memory.swap_free = swap_free;
+    }
+
+    let rollup = summarize(&snapshots).unwrap();
+
+    assert_eq!(rollup.schema_version, SCHEMA_VERSION);
+    assert_eq!(
+        (rollup.start_ms, rollup.end_ms, rollup.samples),
+        (T0, T0 + 15_000, 3)
+    );
+    assert_eq!(
+        rollup.cpu_usage,
+        Stat {
+            min: 0.2,
+            avg: 0.5,
+            max: 0.9
+        }
+    );
+    assert_eq!(
+        rollup.load1,
+        Stat {
+            min: 1.0,
+            avg: 1.0,
+            max: 1.0
+        }
+    );
+    assert_eq!(
+        rollup.memory_available,
+        ByteStat {
+            min: 2 << 30,
+            avg: 3 << 30,
+            max: 4 << 30
+        }
+    );
+    assert_eq!(rollup.swap_used.max, 1 << 30);
+    assert_eq!(rollup.swap_used.min, 0);
+    assert_eq!(rollup.pressure, RollupPressure::default());
+}
+
+#[test]
+fn a_rollup_takes_the_headline_pressure_of_each_resource() {
+    let line = |avg10| PsiLine {
+        avg10,
+        avg60: 0.0,
+        avg300: 0.0,
+        total_us: 0,
+    };
+    let mut snapshots = vec![snapshot(T0), snapshot(T0 + 5000)];
+    for (snapshot, stalled) in snapshots.iter_mut().zip([0.1, 0.3]) {
+        snapshot.pressure = Some(Pressure {
+            cpu: Some(PsiResource {
+                some: Some(line(stalled)),
+                full: Some(line(0.9)),
+            }),
+            memory: None,
+            io: None,
+            // Interrupts only report `full`.
+            irq: Some(PsiResource {
+                some: None,
+                full: Some(line(stalled / 10.0)),
+            }),
+        });
+    }
+
+    let pressure = summarize(&snapshots).unwrap().pressure;
+
+    assert_eq!(
+        pressure.cpu,
+        Some(Stat {
+            min: 0.1,
+            avg: 0.2,
+            max: 0.3
+        })
+    );
+    assert_eq!(
+        pressure.irq,
+        Some(Stat {
+            min: 0.01,
+            avg: 0.02,
+            max: 0.03
+        })
+    );
+    assert_eq!((pressure.memory, pressure.io), (None, None));
+}
+
+#[test]
+fn a_rollup_tracks_each_process_across_the_window() {
+    let mut snapshots = vec![snapshot(T0), snapshot(T0 + 5000), snapshot(T0 + 10_000)];
+    snapshots[0].processes = vec![process(7, None, 10)];
+    snapshots[1].processes = vec![process(7, Some(0.5), 30)];
+    snapshots[2].processes = vec![process(7, Some(1.5), 20)];
+    snapshots[2].processes[0].name = "renamed".into();
+    // The same pid, started later: a different process.
+    let mut reused = process(7, Some(0.1), 5);
+    reused.start_ticks = 9000;
+    snapshots[2].processes.push(reused);
+
+    let processes = summarize(&snapshots).unwrap().processes;
+
+    assert_eq!(processes.len(), 2);
+    let first = &processes[0];
+    assert_eq!((first.pid, first.start_ticks, first.samples), (7, 5000, 3));
+    assert_eq!(
+        (first.cpu_avg, first.cpu_max, first.rss_max),
+        (1.0, 1.5, 30)
+    );
+    assert_eq!(first.name, "renamed");
+    assert_eq!(first.cgroup.as_deref(), Some("/a"));
+    assert_eq!((processes[1].start_ticks, processes[1].samples), (9000, 1));
+}
+
+#[test]
+fn a_rollup_keeps_the_busiest_and_the_largest_processes() {
+    let mut snapshot = snapshot(T0);
+    snapshot.processes = (1..=30)
+        .map(|pid| process(pid, Some(f64::from(pid) / 100.0), u64::from(pid) * 1000))
+        .collect();
+    // Idle, but holding far more memory than anything else.
+    snapshot.processes.push(process(99, Some(0.0), 1 << 40));
+
+    let processes = summarize(&[snapshot]).unwrap().processes;
+
+    let pids: Vec<u32> = processes.iter().map(|process| process.pid).collect();
+    assert_eq!(
+        pids[..rollup::TOP],
+        [30, 29, 28, 27, 26, 25, 24, 23, 22, 21]
+    );
+    assert!(pids.contains(&99));
+    assert!(!pids.contains(&1));
+    assert!(pids.len() <= 2 * rollup::TOP);
+}
+
+#[test]
+fn a_rollup_ranks_cgroups_and_leaves_out_the_root() {
+    let mut snapshots = vec![snapshot(T0), snapshot(T0 + 5000)];
+    snapshots[0].cgroups = vec![
+        cgroup("/", Some(3.0), None),
+        cgroup("/busy", Some(1.0), Some(100)),
+        cgroup("/big", None, Some(1 << 30)),
+    ];
+    snapshots[1].cgroups = vec![
+        cgroup("/", Some(3.0), None),
+        cgroup("/busy", Some(2.0), Some(300)),
+        cgroup("/big", Some(0.0), None),
+    ];
+
+    let cgroups = summarize(&snapshots).unwrap().cgroups;
+
+    assert_eq!(
+        cgroups,
+        [
+            RollupCgroup {
+                path: "/busy".into(),
+                cpu_avg: 1.5,
+                cpu_max: 2.0,
+                memory_max: 300
+            },
+            RollupCgroup {
+                path: "/big".into(),
+                cpu_avg: 0.0,
+                cpu_max: 0.0,
+                memory_max: 1 << 30
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_stored_rollup_reads_back_unchanged() {
+    let mut snapshots = vec![snapshot(T0), snapshot(T0 + 5000)];
+    snapshots[1].cpu.usage = 0.3333;
+    let rollup = summarize(&snapshots).unwrap();
+
+    let stored = codec::encode(std::slice::from_ref(&rollup)).unwrap();
+
+    assert_eq!(codec::decode::<Rollup>(&stored).unwrap(), [rollup]);
+}

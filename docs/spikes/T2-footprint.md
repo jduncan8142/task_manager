@@ -3,8 +3,8 @@
 Date: 2026-11-28. Phase 1. Question from PLAN.md: can the core stay under
 about 15 MB of memory and 0.5% of one CPU at its default interval?
 
-**Answer so far: memory yes (about 4 MB), CPU not yet (about 0.8% at the
-5 second default).**
+**Answer so far: memory yes (about 4 MB sampling, 12 MB recording), CPU
+not yet (0.6 to 0.8% at the 5 second default).**
 
 ## Setup
 
@@ -42,32 +42,53 @@ generating `/proc` and cgroup files. Per sample, the first version made about
 The rows above were measured on the first version of this phase's code.
 Review then changed a good deal of it (redaction, the cgroup walk, OOM
 attribution), so the final code was measured again, alternating with a
-build of the earlier code so that both saw the same machine:
+build of the earlier code so that both saw the same machine. Runs are
+listed in the order they were taken:
 
-| Interval | Window | Earlier build | Final build |
-|---|---|---|---|
-| 5 s | 150 s, twice each | 0.66%, 0.75% | 0.74%, 0.82% |
-| 2 s | 60 s | | 1.88% |
-| 1 s | 60 s | | 4.12% |
-| 1 s, quiet machine | 30 s, four times each | 3.87%, 2.87%, 2.83%, 2.83% | 3.17%, 2.90%, 3.03%, 2.90% |
+| Interval | Window | Order | Earlier build | Final build |
+|---|---|---|---|---|
+| 5 s | 150 s | earlier, final, earlier, final | 0.66%, 0.75% | 0.74%, 0.82% |
+| 2 s | 60 s | | | 1.88% |
+| 1 s | 60 s | | | 4.12% |
+| 1 s, quiet machine | 30 s | earlier, final, final, earlier, twice | 3.87%, 2.87%, 2.83%, 2.83% | 3.17%, 2.90%, 3.03%, 2.90% |
 
-Memory was 3.9 to 4.1 MB throughout.
+Memory was 3.9 to 4.1 MB throughout. A disk-image build unrelated to this
+project was running on the machine during the first three rows; the last
+row was taken after it finished.
 
-A disk-image build unrelated to this project was running on the machine
-during the first three rows, and the 5 s figures rose steadily through the
-four alternating runs whichever build was measured, so they say more about
-the machine than about the code. The last row was taken after it finished.
-Both builds make the same system calls (about 3,150 `open` and 5,600 `read`
-per sample), and their user and system CPU time over 20 samples at 1 s
-overlapped across three alternating runs (0.12 to 0.20 s user, 0.49 to
-0.71 s system). So there is no measurable difference between the two; the
-honest reading is **about 0.8% of one core at the 5 s default, give or take
-0.1 with what else the machine is doing**. Redacting every command line on
-the machine takes about 0.7 ms, and only a twelfth of them are redacted per
-sample.
+What this supports:
 
-Single runs differ by 10 to 15%, which is more than the single-run table
-above suggests.
+- The final build read higher than the earlier one in both 5 s pairs (by
+  0.07 and 0.08 points) and, leaving out the first run of each, by about
+  0.15 points at 1 s (3.0% against 2.85%).
+- Both builds make the same system calls (about 3,150 `open` and 5,600
+  `read` per sample), and their user and system CPU time over 20 samples at
+  1 s, in three alternating runs, overlapped completely (0.12 to 0.20 s
+  user, 0.49 to 0.71 s system).
+- Redacting every command line on the machine takes about 0.7 ms, and only
+  a twelfth of them are redacted per sample.
+
+So the review changes cost at most about 5%, and the measurements cannot
+tell that from nothing. The same build measured twice differs by more:
+single runs here vary by 10 to 15%, and by more with what else the machine
+is doing.
+
+## Measured again in phase 2
+
+On a quiet machine, 150 s windows at the 5 s default, in this order:
+
+| What | CPU (one core) | Memory |
+|---|---|---|
+| sampling only (`--no-store`) | 0.61% | 4.2 MB |
+| recording, segment files | 0.70% | 11.6 MB |
+| recording, SQLite | 0.81% | 14.5 MB |
+| sampling only, again | 0.79% | 4.4 MB |
+
+The two sampling-only runs, same binary, ten minutes apart, bracket the
+other two. **The honest figure for sampling at the 5 s default is 0.6 to
+0.8% of one core**, and recording adds nothing these runs can resolve. The
+0.5% target is not met. Recording keeps a minute of snapshots in memory
+before writing them, which is where the extra 7 to 10 MB go.
 
 ## Where the time goes
 

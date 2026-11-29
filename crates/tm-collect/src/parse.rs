@@ -6,7 +6,7 @@
 //! arithmetic saturates, and strings are clipped.
 
 use tm_schema::limits::{
-    MAX_ARG_CHARS, MAX_ARGS, MAX_HOST_TEXT_CHARS, MAX_NAME_CHARS, MAX_PATH_CHARS,
+    MAX_ARG_CHARS, MAX_ARGS, MAX_CMDLINE_CHARS, MAX_HOST_TEXT_CHARS, MAX_NAME_CHARS, MAX_PATH_CHARS,
 };
 use tm_schema::{MemStat, ProcState, PsiLine, PsiResource};
 
@@ -160,7 +160,7 @@ fn percent(text: &str) -> Option<f64> {
 /// Finer digits are measurement noise. Dropping them keeps the JSON short
 /// and makes every ratio survive a round trip through JSON text exactly.
 pub fn ratio(value: f64) -> f64 {
-    (value * 1e4).round() / 1e4
+    tm_schema::round_ratio(value)
 }
 
 /// Parses a float, rejecting NaN and infinities: JSON cannot carry them.
@@ -276,11 +276,21 @@ pub fn cmdline(bytes: &[u8]) -> Vec<String> {
     args
 }
 
-/// Clips each argument to [`MAX_ARG_CHARS`], marking a cut with an ellipsis.
-pub fn clip_args(args: &mut [String]) {
-    for arg in args {
+/// Clips each argument to [`MAX_ARG_CHARS`] and the command line as a whole
+/// to [`MAX_CMDLINE_CHARS`], marking each cut with an ellipsis.
+pub fn clip_args(args: &mut Vec<String>) {
+    let mut total = 0;
+    for index in 0..args.len() {
+        let arg = &mut args[index];
         if arg.chars().nth(MAX_ARG_CHARS).is_some() {
             *arg = clip(arg, MAX_ARG_CHARS);
+        }
+        total += arg.chars().count();
+        if total > MAX_CMDLINE_CHARS {
+            // This argument goes too; the first always stays.
+            args.truncate(index.max(1));
+            args.push("\u{2026}".to_owned());
+            return;
         }
     }
 }
@@ -588,6 +598,28 @@ full avg10=5.00 avg60=0.00 avg300=0.00 total=789
         clip_args(&mut args);
         assert_eq!(args[0].chars().count(), MAX_ARG_CHARS + 1);
         assert!(args[0].ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn a_command_line_is_clipped_as_a_whole_too() {
+        let per_arg = MAX_ARG_CHARS / 2;
+        let fit = MAX_CMDLINE_CHARS / per_arg;
+        let mut args = vec!["é".repeat(per_arg); fit];
+        let all = args.clone();
+
+        clip_args(&mut args);
+        assert_eq!(args, all, "exactly at the limit, nothing is cut");
+
+        args.push("x".to_owned());
+        clip_args(&mut args);
+        assert_eq!(args.len(), fit + 1);
+        assert_eq!(args[..fit], all[..]);
+        assert_eq!(args[fit], "\u{2026}");
+
+        // Clipping what was already clipped changes nothing more.
+        let once = args.clone();
+        clip_args(&mut args);
+        assert_eq!(args, once);
     }
 
     #[test]

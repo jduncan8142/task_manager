@@ -1,6 +1,6 @@
 # Task Manager — Development Plan
 
-Status: v5, 2026-11-28. Phase 0 merged; Phase 1 in review. Names: `tmcore` (core), `tm` (cli/tui), `tm-gui`, `tm-mcp`, `tm-helper`; crates prefixed `tm-`. They do not clash with binaries installed or packaged on Ubuntu 26.04. On crates.io, `tm` and `tm-store` belong to unrelated projects (see open questions).
+Status: v6, 2026-11-28. Phases 0 and 1 merged; Phase 2 code in review, its 24-hour run still to do. Names: `tmcore` (core), `tm` (cli/tui), `tm-gui`, `tm-mcp`, `tm-helper`; crates prefixed `tm-`. They do not clash with binaries installed or packaged on Ubuntu 26.04. On crates.io, `tm` and `tm-store` belong to unrelated projects (see open questions).
 
 ## 1. Goal
 
@@ -69,7 +69,7 @@ Principles:
 | C1 | `tm-schema` | Versioned data model: host, process, cgroup, event, capability types. Unit, gpu and sensor types arrive with their collectors (phase 6), query/response types with the protocol (phase 3). | Version 0 is unstable; additive changes within a major version after that. Generates a JSON Schema that accepts the same additions. |
 | C2 | `tm-collect` | One collector per source, each with a runtime probe. Cargo features to compile them in or out come in phase 6, when there are optional ones; `host`, `proc` and `cgroup` are always built. | See collector list below |
 | C3 | sampler (in `tm-collect`) | Tiered schedule, on-demand detail, self-footprint budget and back-off under pressure | Tiers, the footprint budget and back-off are phase 3 work. Phase 1 samples everything on one interval (default 5s), and a snapshot has one `interval_ms`. Tiers (host 1s, processes/cgroups 5s, slow items 60s) come with live subscribers in phase 3; each tier will then need its own window in the schema. Slow-changing process facts are already re-read only every 12th reading. |
-| C4 | `tm-store` | On-disk full-res tier (24h) and rollup tier (7d); retention and hard size cap; event log. The RAM ring buffer for live queries comes with the API in phase 3. | Format chosen by spike (section 7, T1) |
+| C4 | `tm-store` | On-disk full-res tier (24h), rollup tier (7d) and event log; retention and size cap ([ADR 0003](docs/adr/0003-history.md)). The RAM ring buffer comes with the API in phase 3. | Two formats implemented; one is chosen by spike (section 7, T1) |
 | C5 | api (in `tmcore`) | Unix socket server, `--stdio` mode, request/response + subscribe stream, one-shot `tmcore query --json [--at T]` | v1 wire: newline-delimited JSON-RPC. A binary encoding is negotiable later if measured overhead warrants, but it must be self-describing with named fields (CBOR, MessagePack); the schema types rule out positional formats. |
 | C6 | `tm-analyze` | "Why is it slow": PSI → responsible cgroups/units → processes → evidence. Deterministic, no LLM. | Library, used by core so every front end gets the same answer |
 | C7 | actions | Post-v1. Kill/renice/unit control through a polkit-gated one-shot helper, audit logged | The protocol reserves a capability flag for actions when it lands (phase 3) |
@@ -110,7 +110,7 @@ Non-systemd and container hosts: `systemd`/`journal` collectors report unavailab
 
 ## 6. History and export
 
-- Local store: full-resolution tier for 24h, 1-minute rollup tier for 7d, discrete events (OOM kills, unit failures, PSI threshold crossings) kept for the rollup window. All limits configurable, with a hard disk cap that the store enforces by trimming oldest data.
+- Local store: full-resolution tier for 24h, 1-minute rollup tier for 7d, discrete events (OOM kills, unit failures, PSI threshold crossings) kept for the rollup window. All limits configurable, with a disk cap that the store enforces by trimming oldest data, full detail before summaries. Trimming is by segment and the newest segment of each tier stays, so the cap has a floor (16 MiB is the smallest accepted).
 - Files are owner-only (0600); they contain command lines.
 - Export (C9), user-configured, off by default. The records server is an existing TSDB outside this project, so core is only ever a client:
   - **Push sinks**, one cargo feature each behind a common sink trait. Candidates: Prometheus remote-write, OTLP, InfluxDB line protocol. The first sink is whichever the server in use speaks (open question 1).
@@ -123,8 +123,8 @@ Non-systemd and container hosts: `systemd`/`journal` collectors report unavailab
 
 | # | Question | Method | When |
 |---|---|---|---|
-| T1 | Store format: SQLite with compressed time-chunk blobs vs below-style append-only compressed frames | Record 24h on the dev workstation with both; compare bytes/day, write CPU, `--at` query latency | Phase 2 |
-| T2 | Footprint budget: is core < ~15 MB RSS and < ~0.5% of one core at default intervals achievable? | Measured in phase 1 ([docs/spikes/T2-footprint.md](docs/spikes/T2-footprint.md)): 4 MB RSS, about 0.8% of one core at 5s (0.66 to 0.82% across runs). Memory target met, CPU target not yet. | Phase 1, re-measured each phase |
+| T1 | Store format: SQLite with compressed time-chunk blobs vs below-style append-only compressed frames | Record 24h on the dev workstation with both; compare bytes/day, write CPU, `--at` query latency. Both are implemented; short smoke runs only so far ([docs/spikes/T1-store-format.md](docs/spikes/T1-store-format.md)). **Open until the 24h run.** | Phase 2 |
+| T2 | Footprint budget: is core < ~15 MB RSS and < ~0.5% of one core at default intervals achievable? | Measured in phase 1 ([docs/spikes/T2-footprint.md](docs/spikes/T2-footprint.md)): 4 MB RSS, 0.6 to 0.8% of one core at 5s depending on the run. Memory target met, CPU target not yet. Recording history (phase 2) raises memory to about 12 MB, because a minute of snapshots is buffered before it is written; its CPU cost is not distinguishable from sampling alone in short runs. | Phase 1, re-measured each phase |
 | T3 | `procfs`/`sysinfo` crates vs hand-rolled parsers for the hot path | Decided in phase 1 ([docs/spikes/T3-parsers.md](docs/spikes/T3-parsers.md)): hand-rolled, about 30% faster at 580 processes and able to parse captured text. Not measured at 5000 processes. | Phase 1 |
 | T4 | Reuse vs rewrite for GPU: bind nvtop's C code, reuse Magpie libs, or native DRM fdinfo + NVML | Prototype on Radeon 680M and the NVIDIA box; Intel untested (no hardware) | Phase 6 |
 | T5 | eBPF helper: aya vs libbpf-rs; minimum kernel; capability set | Prototype per-process net accounting | Phase 6 |
@@ -154,7 +154,7 @@ Each phase ends with something usable. From phase 1 on, each also ends with a me
 |---|---|---|
 | 0 Foundations | Public GitHub repo, cargo workspace, GPL-3.0-or-later, local CI (fmt, clippy, test, deny), ADR log, `tm-schema` v0 | Local CI green; schema reviewed |
 | 1 Core MVP | `host`, `proc`, `cgroup` collectors; redaction; sampler; `tmcore query` and `tmcore run --jsonl` | JSON snapshot agrees with `ps`, `/proc` and `systemd-cgtop` (`scripts/crosscheck.sh`, recorded in [docs/spikes/crosscheck.md](docs/spikes/crosscheck.md)); T2, T3 measured |
-| 2 History | `tm-store`, rollups, retention, events, `--at` | T1 decided; 24h recording within disk cap; replay query works |
+| 2 History | `tm-store`, rollups, retention, events, `--at`, systemd user unit | T1 decided; 24h recording within disk cap; replay query works. The code is merged first with both formats; the 24h run that decides T1 and shows the cap holding follows it, and the phase is not closed until then. |
 | 3 API + remote | RAM ring buffer and sampling tiers, socket + stdio protocol, subscribe, capability handshake, `tm-client`, SSH, agentless probe, musl/aarch64 builds | Same query works local, over SSH, and against a host with nothing installed |
 | 4 CLI/TUI | `tm` | Live + time-scrub + multi-host in terminal |
 | 5 Analysis + MCP | `tm-analyze`, `tm-mcp` read-only: stdio first, HTTP mode after T7 | "Why was it slow at 14:05?" answered from CLI and from an MCP client with cited evidence |

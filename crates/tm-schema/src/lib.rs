@@ -62,6 +62,12 @@
 //!   MessagePack). Positional formats such as postcard or bincode cannot
 //!   represent omitted and flattened fields.
 
+mod history;
+
+pub use history::{
+    ByteStat, HistoryPoint, Resolution, Rollup, RollupCgroup, RollupPressure, RollupProcess, Stat,
+};
+
 use schemars::{JsonSchema, Schema, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -78,6 +84,9 @@ pub mod limits {
     pub const MAX_ARGS: usize = 64;
     /// One command-line argument.
     pub const MAX_ARG_CHARS: usize = 512;
+    /// All arguments of one process together. Arguments past it are
+    /// dropped, and an ellipsis marks the cut.
+    pub const MAX_CMDLINE_CHARS: usize = 4096;
     /// Hostname, kernel release and distribution name.
     pub const MAX_HOST_TEXT_CHARS: usize = 256;
 }
@@ -483,11 +492,17 @@ pub fn json_schema_string() -> String {
     serde_json::to_string_pretty(&schema).expect("a JSON Schema always serializes")
 }
 
+/// Rounds a ratio to four decimal places (0.01%), as the conventions of
+/// this model require of writers.
+pub fn round_ratio(value: f64) -> f64 {
+    (value * 1e4).round() / 1e4
+}
+
 /// Readers and writers that refuse numbers JSON cannot carry. `serde_json`
 /// would write them as `null`, which no reader of these types accepts, and
 /// other encodings would carry them into a snapshot that then cannot be
 /// written as JSON.
-mod finite {
+pub(crate) mod finite {
     use serde::de::Error as _;
     use serde::ser::Error as _;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -553,11 +568,11 @@ macro_rules! from_name {
         }
     };
 }
-use from_name;
+pub(crate) use from_name;
 
 /// Lets the schema of a string enum accept values added later, as the serde
 /// reader does through its `Unknown` variant.
-fn open_string_enum(schema: &mut Schema) {
+pub(crate) fn open_string_enum(schema: &mut Schema) {
     let known = schema.clone();
     *schema = json_schema!({ "anyOf": [known, { "type": "string" }] });
 }
@@ -913,6 +928,9 @@ mod tests {
         // checked one way by design: once in the enum (written by the
         // derive) and once in the hand-written reader.
         assert_eq!(float_checks(include_str!("lib.rs")), (10, 2, vec![]));
+        // The history types: three in `Stat`, two each in the process and
+        // cgroup summaries.
+        assert_eq!(float_checks(include_str!("history.rs")), (7, 0, vec![]));
     }
 
     /// Looks at every float field declared in `source` (before its tests)

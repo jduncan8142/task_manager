@@ -10,3 +10,5 @@ Each record states the context, the decision, and what follows from it.
 |---|---|---|
 | [0001](0001-initial-decisions.md) | Initial design decisions | Accepted |
 | [0002](0002-collection.md) | How the core collects | Accepted |
+| [0003](0003-history.md) | How history is kept | Accepted; on-disk format provisional (T1) |
+| [0004](0004-collection-limits.md) | Limits on what one sample may cost | Accepted |

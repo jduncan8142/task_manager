@@ -11,9 +11,20 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Adds the SQLite history backend (`run --backend sqlite`), for comparing it
+# with the default segment files. Compiles SQLite from source.
+sqlite = ["tm-store/sqlite"]
+
 [dependencies]
 lexopt = "0.3.2"
 rustix = { version = "1.1.6", default-features = false, features = ["std", "param", "system", "process"] }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+signal-hook = "0.4.6"
 tm-collect = { path = "../tm-collect" }
 tm-schema = { path = "../tm-schema" }
+tm-store = { path = "../tm-store" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

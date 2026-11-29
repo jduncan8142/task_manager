@@ -10,9 +10,9 @@
 # task counts) are compared loosely; identities are compared exactly.
 #
 # What it does not cover: rates other than host CPU use (per-process and
-# per-cgroup CPU, I/O), which no second tool reports over the same window.
-# Those rest on the unit tests, which feed the sampler counters with known
-# differences.
+# per-cgroup CPU, I/O), which no second tool reports over the same window;
+# and pressure, load, swap, process state, I/O totals and cgroup CPU totals.
+# Those rest on the unit tests, which feed the sampler known input.
 set -euo pipefail
 unset CDPATH
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -82,11 +82,21 @@ def proc_file(pid, name):
     except OSError:
         return None
 
+def fail(label, why):
+    global failures
+    failures += 1
+    print(f"DIFF {label:34} {why}")
+
+# Process 1, and the busiest long-lived process of the invoking user: one
+# with CPU time and threads worth comparing.
+mine = subprocess.run(["ps", "-u", str(os.getuid()), "-o", "pid=,etimes=,cputimes=", "--sort=-cputimes"],
+                      capture_output=True, text=True).stdout.split("\n")
+mine = [int(line.split()[0]) for line in mine if line.split() and int(line.split()[1]) > 60]
 by_pid = {p["pid"]: p for p in snapshot["processes"]}
-for pid in (1, os.getppid()):
+for pid in [1] + mine[:1]:
     ours = by_pid.get(pid)
     if ours is None:
-        print(f"skip pid {pid}: not in the snapshot")
+        fail(f"pid {pid}", "is not in the snapshot")
         continue
     membership = proc_file(pid, "cgroup")
     if membership is not None:
@@ -95,9 +105,11 @@ for pid in (1, os.getppid()):
         check(f"pid {pid} cgroup", ours.get("cgroup"), paths[0] if paths else None)
     arguments = proc_file(pid, "cmdline")
     if arguments:
-        # The program only: later arguments may be masked or clipped.
-        check(f"pid {pid} program", ours["cmdline"][0],
-              arguments.split(b"\0")[0].decode(errors="replace"))
+        # The start of the program only: later arguments may be masked,
+        # and a long first argument is clipped (some programs rewrite their
+        # command line into one long string).
+        check(f"pid {pid} program", ours["cmdline"][0][:48],
+              arguments.split(b"\0")[0].decode(errors="replace")[:48])
     check(f"pid {pid} name", ours["name"], ps(pid, "comm")[:15])
     check(f"pid {pid} ppid", ours["ppid"], int(ps(pid, "ppid")))
     check(f"pid {pid} effective uid", ours["uid"], int(ps(pid, "euid")))
@@ -125,6 +137,8 @@ for line in os.environ["CGTOP"].splitlines():
         continue
     ours = cgroups.get(path)
     if ours is None:
+        compared += 1
+        fail(path, "is reported by systemd-cgtop and is not in the snapshot")
         continue
     if fields[1].isdigit() and ours.get("pids") is not None:
         compared += 1
@@ -133,7 +147,8 @@ for line in os.environ["CGTOP"].splitlines():
         compared += 1
         check(f"{path} memory (bytes)", ours["memory_current"], int(fields[3]), 0.05)
 if not compared:
-    print("skip cgroups: systemd-cgtop gave nothing to compare (not installed, or no cgroup v2)")
+    print("skip cgroups: systemd-cgtop listed neither /user.slice nor /system.slice "
+          "(not installed, or no cgroup v2)")
 
 sys.exit(1 if failures else 0)
 PY

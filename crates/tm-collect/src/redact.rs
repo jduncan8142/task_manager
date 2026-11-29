@@ -12,6 +12,8 @@
 //!   `https://host/?token=x`, `Server=db;Pwd=x`
 //! - a quoted name and its value, as in JSON: `{"password": "x"}`
 //! - the user part of a URL: `scheme://user:x@host`, `scheme://x@host`
+//!   (the user too when the password is empty or a placeholder, as with
+//!   `https://TOKEN:x-oauth-basic@host`)
 //! - `user:password` after `-u`, `--user` or `--proxy-user` (two numbers
 //!   are taken to be a user and group id and left alone)
 //! - all of the above inside a command line passed as one argument, as to
@@ -22,7 +24,8 @@
 //! `Authorization:Bearer x`).
 //!
 //! A few programs take a secret under an option whose name says nothing.
-//! Those it knows by name, wherever the name appears on the command line:
+//! Those it knows by name, wherever the bare name appears as a word of the
+//! command line, also behind `$(`, a backtick, `(`, `;`, `|` or `&`:
 //! `sshpass -p`, `docker login -p` (and `podman`, `nerdctl`),
 //! `redis-cli -a`, and `-pSECRET` for the `mysql` and `mariadb` clients.
 //!
@@ -35,7 +38,17 @@
 //! - a secret under a name that does not say so (`--pin`, `--otp`, `-k`),
 //!   or a plural other than `passwords` and `credentials` (`--tokens`)
 //! - the rest of a value that contains a separator followed by something
-//!   that looks like another pair (`password=a&b=c` keeps `b=c`)
+//!   that looks like another pair (`user=x&password=a&b=c` keeps `b=c`)
+//! - inside a command line passed as one argument: a value quoted or
+//!   escaped in a way a shell would understand and this does not (`$'..'`,
+//!   nested command substitution), and a value with spaces in unquoted
+//!   pair data (`curl -d user=x&password=two words` as part of `sh -c`)
+//!
+//! Where it masks more than it needs to: a known program's bare name
+//! anywhere arms its rule (`find / -name mysql -print` loses `-print`); a
+//! secret-sounding word before a colon hides the rest of the argument
+//! (`-m "auth: fix login"`); `-u a:b` is read as a user and password
+//! whatever the program.
 //! - a value that looks like an option itself: one starting with `--`, or
 //!   a dash and one letter
 //! - a URL user part with no colon that contains a `/`
@@ -98,6 +111,14 @@ const MAX_QUOTED_NAME: usize = 128;
 
 /// Words that end one command of a shell command line and start the next.
 const COMMAND_SEPARATORS: &[&str] = &[";", "&&", "||", "|", "&"];
+
+/// Characters after which a new command starts inside a word: `a;b`,
+/// `$(b`, `` `b ``, `(b`, `a|b`.
+const COMMAND_STARTS: [char; 5] = [';', '|', '&', '(', '`'];
+
+/// Passwords that stand in for "none", used when the secret is the user:
+/// `https://TOKEN:x-oauth-basic@host`.
+const PLACEHOLDER_PASSWORDS: &[&str] = &["", "x", "x-oauth-basic"];
 
 /// A program that takes a secret under an option whose name says nothing.
 struct Program {
@@ -180,8 +201,11 @@ enum Next {
 /// Where a masked value that spans several words ends.
 #[derive(Clone, Copy, PartialEq)]
 enum Until {
-    /// At the word that ends with this quote character.
+    /// At the word that closes this quote.
     Quote(char),
+    /// After the next word, and so on while a word ends in a backslash
+    /// (an escaped space).
+    Escaped,
     /// At the end of the text.
     End,
 }
@@ -201,6 +225,9 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
     // Whether a command starts here: at the beginning, and after a
     // separator such as `&&`.
     let mut command_start = true;
+    // Whether the previous argument was a shell's `-c`, which makes this
+    // one a command line rather than a value.
+    let mut after_dash_c = false;
     for item in items {
         // A quoted name and value can contain spaces, so this has to see
         // the argument whole. The words of a command line already were.
@@ -213,13 +240,21 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
         };
         if let Some(until) = swallowing {
             // Still inside a value that has already been replaced by a mask.
-            if let Until::Quote(quote) = until
-                && item.ends_with(quote)
-            {
-                swallowing = None;
-                if let Some(masked) = out.iter_mut().rev().find(|word| !word.is_empty()) {
-                    masked.push(quote);
+            match until {
+                Until::Quote(quote) => {
+                    if quote_after(item, Some(quote)) != Some(quote) {
+                        swallowing = None;
+                        if let Some(masked) = out.iter_mut().rev().find(|word| !word.is_empty()) {
+                            masked.push(quote);
+                        }
+                    }
                 }
+                Until::Escaped => {
+                    if !ends_escaped(item) {
+                        swallowing = None;
+                    }
+                }
+                Until::End => {}
             }
             out.push(String::new());
             continue;
@@ -231,10 +266,14 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
             continue;
         }
         let starts_command = std::mem::replace(&mut command_start, false);
+        let is_command_line = std::mem::replace(&mut after_dash_c, is_dash_c(item));
+        // Set when this item turns out to be an option's plain value, which
+        // is not the place to look for a program's name.
+        let mut plain_value = false;
         match std::mem::replace(&mut next, Next::Ordinary) {
             Next::Secret if !is_option(item) => {
                 if words {
-                    swallowing = open_quote(item).map(Until::Quote);
+                    swallowing = continues(item);
                 }
                 out.push(MASK.to_owned());
                 continue;
@@ -242,11 +281,12 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
             Next::UserPassword => {
                 if let Some(masked) = mask_user_password(item) {
                     if words {
-                        swallowing = open_quote(item).map(Until::Quote);
+                        swallowing = continues(item);
                     }
                     out.push(masked);
                     continue;
                 }
+                plain_value = !item.starts_with('-');
             }
             _ => {}
         }
@@ -257,15 +297,29 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
             continue;
         }
 
+        // The part of the word where a command could start: all of it, or
+        // what follows the last `;`, `|`, `&`, `(` or backtick inside it.
+        let (candidate, fresh) = match item.rfind(COMMAND_STARTS) {
+            Some(at) if words => (&item[at + 1..], true),
+            _ => (item, false),
+        };
+        if fresh {
+            program = None;
+            // `cd /srv;` ends a command; the next word starts one.
+            command_start = candidate.is_empty();
+        }
+        let candidate = candidate.trim_matches(['"', '\'', '$', ')']);
         // A bare name is taken for the program wherever it appears, so that
         // `docker exec db mysql -pSECRET` is caught. A path is taken for
         // one only where a command starts; elsewhere it is more likely a
         // file or directory of that name (`find /var/lib/mysql -print`).
-        let name = match item.rsplit_once('/') {
-            Some((_, name)) => starts_command.then_some(name),
-            None => Some(item),
+        let name = match candidate.rsplit_once('/') {
+            Some((_, name)) => (starts_command || fresh).then_some(name),
+            None => Some(candidate),
         };
-        let named = name.and_then(|name| PROGRAMS.iter().find(|known| known.names.contains(&name)));
+        let named = name
+            .filter(|_| !plain_value)
+            .and_then(|name| PROGRAMS.iter().find(|known| known.names.contains(&name)));
         if let Some(known) = named {
             program = Some((known, known.after.is_none()));
             option_value = false;
@@ -285,7 +339,7 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
             {
                 program = None;
                 if words {
-                    swallowing = open_quote(&item[known.option.len()..]).map(Until::Quote);
+                    swallowing = continues(&item[known.option.len()..]);
                 }
                 out.push(format!("{}{MASK}", known.option));
                 continue;
@@ -299,12 +353,18 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
         }
 
         if !words && item.contains(char::is_whitespace) {
-            if let Some(masked) = mask_whole_value(item) {
+            if let Some(masked) = mask_whole_value(item, is_command_line) {
                 out.push(masked);
                 continue;
             }
+            // Pair data, as given to `curl -d` or as a connection string:
+            // a value runs to the next pair, spaces included.
+            let mut text = item.to_owned();
+            if !is_command_line && pair_name(item).is_some() {
+                mask_pairs(&mut text);
+            }
             // A whole command line in one argument, as given to `sh -c`.
-            out.push(redact_command_line(item));
+            out.push(redact_command_line(&text));
             continue;
         }
         let (text, more) = redact_word(item, &mut next, MAX_NESTING);
@@ -314,6 +374,15 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
         out.push(text);
     }
     out
+}
+
+/// Whether an argument is the option that makes the next one a command
+/// line: `-c`, or a group of short options ending in it (`-lc`).
+fn is_dash_c(item: &str) -> bool {
+    item.len() >= 2
+        && item.ends_with('c')
+        && item.starts_with('-')
+        && item[1..].bytes().all(|byte| byte.is_ascii_lowercase())
 }
 
 /// Redacts the words of a command line, keeping the whitespace between
@@ -338,33 +407,38 @@ fn redact_command_line(line: &str) -> String {
 /// An argument with whitespace in it that is, as a whole, one secret
 /// assignment or header, perhaps behind other options' names:
 /// `--password=correct horse`, `Cookie:a=b; c=d`,
-/// `--header=Authorization:Bearer x`. Its value runs to the end of the
-/// argument, whatever it contains.
-fn mask_whole_value(item: &str) -> Option<String> {
+/// `--header=Authorization:Bearer x`,
+/// `http.https://host/.extraheader=Authorization: Basic x`. Its value runs
+/// to the end of the argument, whatever it contains.
+///
+/// `command_line`: the argument is a shell command line, where a leading
+/// `NAME=value` is followed by the command it applies to, not by more of
+/// the value.
+fn mask_whole_value(item: &str, command_line: bool) -> Option<String> {
     let mut start = 0;
     for _ in 0..=MAX_NESTING {
         let rest = &item[start..];
         let at = rest.find(['=', ':'])?;
         let (name, value) = (&rest[..at], &rest[at + 1..]);
-        if !is_name(name) {
-            return None;
-        }
         let assignment = rest[at..].starts_with('=');
         let before = &item[..start];
-        if is_secret_name(name) {
-            if value.trim().is_empty() {
+        if is_name(name) && is_secret_name(name) {
+            if value.trim().is_empty() || (command_line && assignment && start == 0) {
                 return None;
             }
             let separator = if assignment { "=" } else { ": " };
             return Some(format!("{before}{name}{separator}{MASK}"));
         }
-        if !assignment {
-            return None;
-        }
-        if USER_OPTIONS.contains(&name) {
+        if is_name(name) && assignment && USER_OPTIONS.contains(&name) {
             return mask_user_password(value).map(|masked| format!("{before}{name}={masked}"));
         }
-        start += at + 1;
+        // Not a secret's name. If it is one word, whatever it is, a secret
+        // may be named after its `=`.
+        let skip = rest.find('=')?;
+        if rest[..skip].contains(char::is_whitespace) {
+            return None;
+        }
+        start += skip + 1;
     }
     None
 }
@@ -378,53 +452,59 @@ fn redact_word(word: &str, next: &mut Next, nesting: usize) -> (String, Option<U
     };
     // Quoted, as inside a command line: "DB_PASSWORD=x", 'user:password'.
     let body = &word[quote.len_utf8()..];
-    let (inner, closed) = match body.strip_suffix(quote) {
-        Some(inner) => (inner, true),
-        None => (body, false),
+    let closed = quote_after(word, None).is_none();
+    let inner = match body.strip_suffix(quote) {
+        Some(inner) if closed => inner,
+        _ => body,
     };
     let (text, more) = redact_bare(inner, next, nesting);
-    if closed {
+    if closed && inner.len() < body.len() {
         return (format!("{quote}{text}{quote}"), None);
     }
     // The quoted text goes on in the words that follow. If a mask is what
     // this word now ends with, they are the rest of the same value.
-    let more = if text != inner && text.ends_with(MASK) {
+    let more = if !closed && text != inner && text.ends_with(MASK) {
         Some(Until::Quote(quote))
     } else {
-        more.filter(|until| matches!(until, Until::Quote(_)))
+        more.filter(|until| !matches!(until, Until::End))
     };
     (format!("{quote}{text}"), more)
 }
 
 /// Redacts a word that does not start with a quote.
 fn redact_bare(word: &str, next: &mut Next, nesting: usize) -> (String, Option<Until>) {
+    // The whole word is a secret's value: nothing in it is looked at, so
+    // that no part of it survives.
+    if let Some((name, value)) = word.split_once('=')
+        && is_name(name)
+        && is_secret_name(name)
+    {
+        if value.is_empty() {
+            return (word.to_owned(), None);
+        }
+        return (format!("{name}={MASK}"), continues(value));
+    }
+
     let mut text = word.to_owned();
     mask_url_userinfo(&mut text);
-    mask_pairs(&mut text);
+    // If the last pair was masked, its value may go on in the next word.
+    let tail = mask_pairs(&mut text);
 
     if let Some((name, value)) = text.split_once('=')
         && is_name(name)
     {
-        if is_secret_name(name) {
-            if value.is_empty() {
-                return (text, None);
-            }
-            let more = open_quote(value).map(Until::Quote);
-            return (format!("{name}={MASK}"), more);
-        }
         if USER_OPTIONS.contains(&name)
             && let Some(masked) = mask_user_password(value)
         {
-            let more = open_quote(value).map(Until::Quote);
-            return (format!("{name}={masked}"), more);
+            return (format!("{name}={masked}"), continues(value));
         }
         if nesting > 0 {
             // The value may itself name a secret: --env=DB_PASSWORD=x,
             // --header=Authorization: x.
             let (value, more) = redact_word(value, &mut Next::Ordinary, nesting - 1);
-            return (format!("{name}={value}"), more);
+            return (format!("{name}={value}"), more.or(tail));
         }
-        return (text, None);
+        return (text, tail);
     }
 
     if let Some((name, value)) = text.split_once(':')
@@ -433,7 +513,11 @@ fn redact_bare(word: &str, next: &mut Next, nesting: usize) -> (String, Option<U
     {
         // A header. With nothing after the colon, its value is the words
         // that follow, to the end of the text.
-        let more = value.trim().is_empty().then_some(Until::End);
+        let more = if value.trim().is_empty() {
+            Some(Until::End)
+        } else {
+            continues(value)
+        };
         return (format!("{name}: {MASK}"), more);
     }
 
@@ -446,7 +530,7 @@ fn redact_bare(word: &str, next: &mut Next, nesting: usize) -> (String, Option<U
             *next = Next::UserPassword;
         }
     }
-    (text, None)
+    (text, tail)
 }
 
 /// Whether a secret option's "value" is really the next option: `--name`,
@@ -463,10 +547,40 @@ fn leading_quote(text: &str) -> Option<char> {
     text.chars().next().filter(|c| matches!(c, '\'' | '"'))
 }
 
-/// The quote character `text` opens and does not close.
-fn open_quote(text: &str) -> Option<char> {
-    let quote = leading_quote(text)?;
-    (!(text.len() > 1 && text.ends_with(quote))).then_some(quote)
+/// The quote that is open at the end of `text`, given the one open at its
+/// start. As in a shell: a backslash takes the next character literally,
+/// except inside single quotes.
+fn quote_after(text: &str, mut open: Option<char>) -> Option<char> {
+    let mut escaped = false;
+    for c in text.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (open, c) {
+            (Some('\''), '\'') => open = None,
+            (Some('\''), _) => {}
+            (_, '\\') => escaped = true,
+            (Some(quote), c) if c == quote => open = None,
+            (None, '\'' | '"') => open = Some(c),
+            _ => {}
+        }
+    }
+    open
+}
+
+/// Whether `text` ends in a backslash that escapes what follows it (the
+/// whitespace that would otherwise end the word).
+fn ends_escaped(text: &str) -> bool {
+    text.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 == 1
+}
+
+/// How far a value that starts with `text` goes on past this word.
+fn continues(text: &str) -> Option<Until> {
+    match quote_after(text, None) {
+        Some(quote) => Some(Until::Quote(quote)),
+        None => ends_escaped(text).then_some(Until::Escaped),
+    }
 }
 
 /// Whether `text` looks like an option, variable or header name. Anything
@@ -528,9 +642,11 @@ fn words(name: &str) -> Vec<String> {
 }
 
 /// `user:password` as given to `curl -u`: everything after the first colon
-/// is the password. The user may be an e-mail address or `DOMAIN\name`, and
-/// the whole may be quoted. Two numbers are a user and group id, as given
-/// to `docker run -u`, and a `//` after the colon makes it a URL.
+/// is the password. The user may be an e-mail address or `DOMAIN\name`, or
+/// empty, and the whole may be quoted. When the password is empty or a
+/// placeholder, the user is the secret (a token). Two numbers are a user
+/// and group id, as given to `docker run -u`, and a `//` after the colon
+/// makes it a URL.
 fn mask_user_password(arg: &str) -> Option<String> {
     let quote = leading_quote(arg);
     let closed = quote.filter(|quote| arg.len() > 1 && arg.ends_with(*quote));
@@ -539,22 +655,28 @@ fn mask_user_password(arg: &str) -> Option<String> {
         Some(quote) => password.strip_suffix(quote)?,
         None => password,
     };
-    let name = &user[quote.map_or(0, char::len_utf8)..];
-    let number = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
-    if name.is_empty()
-        || password.is_empty()
+    let open = &user[..quote.map_or(0, char::len_utf8)];
+    let name = &user[open.len()..];
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if (name.is_empty() && password.is_empty())
         || password.starts_with("//")
         || (number(name) && number(password))
     {
         return None;
     }
     let close = closed.map(String::from).unwrap_or_default();
-    Some(format!("{user}:{MASK}{close}"))
+    Some(
+        if !name.is_empty() && PLACEHOLDER_PASSWORDS.contains(&password) {
+            format!("{open}{MASK}:{password}{close}")
+        } else {
+            format!("{user}:{MASK}{close}")
+        },
+    )
 }
 
 /// `"name": "value"` where the name is secret, as in JSON given to
 /// `curl -d`. The quotes may be single, or escaped (`\"`); the value may
-/// also be a number or a bare word.
+/// also be a number, a bare word, or a list of those.
 fn mask_quoted_pairs(text: &str) -> Cow<'_, str> {
     if !text.contains(['"', '\'']) {
         return Cow::Borrowed(text);
@@ -598,8 +720,20 @@ fn mask_quoted_pairs(text: &str) -> Cow<'_, str> {
         };
         out.push_str(&rest[..rest.len() - value.len()]);
         rest = value;
-        if value.is_empty() || value.starts_with(['{', '[']) {
+        if value.is_empty() || value.starts_with('{') {
             // Nothing to mask, or names of its own inside.
+            continue;
+        }
+        if let Some(list) = value.strip_prefix('[') {
+            if list.trim_start().starts_with(['{', '[']) {
+                // A list of objects: names of their own inside.
+                continue;
+            }
+            // A list of secrets, masked as one. If it never closes, the
+            // list is everything that is left.
+            out.push('[');
+            out.push_str(MASK);
+            rest = list.find(']').map_or("", |end| &list[end..]);
             continue;
         }
         let opening = ["\\\"", "\"", "'"]
@@ -645,9 +779,11 @@ fn closing_quote(inside: &str, quote: &str) -> Option<usize> {
     })
 }
 
-/// The name of the `name=value` pair that `text` starts with.
+/// The name of the `name=value` pair that `text` starts with. Form field
+/// names may carry brackets, plain or percent-encoded: `user[password]`.
 fn pair_name(text: &str) -> Option<&str> {
-    let end = text.bytes().position(|byte| !is_name_byte(byte))?;
+    let is_pair_name_byte = |byte: u8| is_name_byte(byte) || matches!(byte, b'[' | b']' | b'%');
+    let end = text.bytes().position(|byte| !is_pair_name_byte(byte))?;
     (end > 0 && text.as_bytes()[end] == b'=').then(|| &text[..end])
 }
 
@@ -658,10 +794,13 @@ fn pair_name(text: &str) -> Option<&str> {
 /// A pair starts at the beginning of the text and after a separator that
 /// another `name=` follows; a separator followed by anything else is part
 /// of the value before it.
-fn mask_pairs(text: &mut String) {
+///
+/// Returns how far the value of the last pair goes on past the text, if
+/// that pair was masked.
+fn mask_pairs(text: &mut String) -> Option<Until> {
     const SEPARATORS: [char; 5] = ['&', ',', ';', '?', '#'];
     if !text.contains('=') || !text.contains(SEPARATORS) {
-        return;
+        return None;
     }
     let mut starts = vec![0];
     starts.extend(
@@ -671,6 +810,7 @@ fn mask_pairs(text: &mut String) {
     );
     let mut out = String::with_capacity(text.len());
     let mut changed = false;
+    let mut tail = None;
     for (index, start) in starts.iter().enumerate() {
         // The separator before the next pair is not part of this one.
         let end = starts.get(index + 1).map_or(text.len(), |next| next - 1);
@@ -681,6 +821,9 @@ fn mask_pairs(text: &mut String) {
                 out.push_str(name);
                 out.push('=');
                 out.push_str(MASK);
+                if end == text.len() {
+                    tail = continues(&piece[name.len() + 1..]);
+                }
             }
             _ => out.push_str(piece),
         }
@@ -689,11 +832,14 @@ fn mask_pairs(text: &mut String) {
     if changed {
         *text = out;
     }
+    tail
 }
 
 /// The user part of every `scheme://user:password@host` or
 /// `scheme://token@host` in the text. A password is masked and the user
-/// kept; a user part without a colon may be a token, so it is masked whole.
+/// kept, unless the password is empty or a placeholder, which makes the
+/// user the secret. A user part without a colon may be a token, so it is
+/// masked whole.
 fn mask_url_userinfo(text: &mut String) {
     if !text.contains("://") {
         return;
@@ -708,10 +854,11 @@ fn mask_url_userinfo(text: &mut String) {
         let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'));
         let authority = &rest[..end.unwrap_or(rest.len())];
         let secret = match authority.rfind('@') {
-            Some(at) => {
-                let start = authority[..at].find(':').map_or(0, |colon| colon + 1);
-                Some(start..at)
-            }
+            Some(at) => match authority[..at].split_once(':') {
+                Some((_, password)) if PLACEHOLDER_PASSWORDS.contains(&password) => Some(0..at),
+                Some((user, _)) => Some(user.len() + 1..at),
+                None => Some(0..at),
+            },
             None => unescaped_password(rest, authority),
         };
         if let Some(secret) = secret {
@@ -985,6 +1132,104 @@ mod tests {
         );
         assert_eq!(one("--env=DB_PASSWORD=two words"), "--env=DB_PASSWORD=***");
         assert_eq!(one("--user=bob:two words"), "--user=bob:***");
+        // Behind a name that is not a plain option name.
+        assert_eq!(
+            redacted(&[
+                "git",
+                "-c",
+                "http.https://example.com/.extraheader=AUTHORIZATION: basic abc"
+            ]),
+            [
+                "git",
+                "-c",
+                "http.https://example.com/.extraheader=AUTHORIZATION: ***"
+            ]
+        );
+    }
+
+    #[test]
+    fn after_a_shells_dash_c_a_leading_assignment_is_followed_by_its_command() {
+        assert_eq!(
+            redacted(&["sh", "-c", "PGPASSWORD=hunter2 pg_dump -h db app"]),
+            ["sh", "-c", "PGPASSWORD=*** pg_dump -h db app"]
+        );
+        assert_eq!(
+            redacted(&["bash", "-lc", "GITHUB_TOKEN=abc gh pr list"]),
+            ["bash", "-lc", "GITHUB_TOKEN=*** gh pr list"]
+        );
+        // Anywhere else it is a value, and runs to the end.
+        assert_eq!(
+            redacted(&["env", "PGPASSWORD=two words", "pg_dump"]),
+            ["env", "PGPASSWORD=***", "pg_dump"]
+        );
+    }
+
+    #[test]
+    fn a_value_ends_where_a_shell_would_end_it() {
+        // A quote that opens inside the value.
+        assert_eq!(
+            one("curl -u bob:'two words' https://example.com/x"),
+            "curl -u bob:***' https://example.com/x"
+        );
+        assert_eq!(
+            one("app --password='correct,horse battery' --verbose"),
+            "app --password=***' --verbose"
+        );
+        assert_eq!(
+            one("app --password=\"hunter2, the second\" next"),
+            "app --password=***\" next"
+        );
+        assert_eq!(
+            one("export API_KEY='a&b c' next"),
+            "export API_KEY=***' next"
+        );
+        assert_eq!(
+            one("curl -d user=bob&password='two words' https://example.com/x"),
+            "curl -d user=bob&password=***' https://example.com/x"
+        );
+        // An escaped quote does not close it.
+        assert_eq!(
+            one("app --password \"a\\\" b c\" next"),
+            "app --password ***\" next"
+        );
+        assert_eq!(
+            one("app --token \"a\\\" b\" next"),
+            "app --token ***\" next"
+        );
+        // An escaped space does not end it.
+        assert_eq!(
+            one("app --password=two\\ words\\ more next"),
+            "app --password=*** next"
+        );
+        assert_eq!(
+            one("app --password two\\ words next"),
+            "app --password *** next"
+        );
+        assert_eq!(
+            one("curl -H Authorization:\\ Bearer\\ abc https://example.com/x"),
+            "curl -H Authorization: *** https://example.com/x"
+        );
+    }
+
+    #[test]
+    fn pair_data_with_spaces_is_masked_to_the_next_pair() {
+        assert_eq!(
+            redacted(&["curl", "-d", "user=bob&password=correct horse"]),
+            ["curl", "-d", "user=bob&password=***"]
+        );
+        assert_eq!(
+            one("Server=db;Uid=sa;Pwd=my pass;Encrypt=yes"),
+            "Server=db;Uid=sa;Pwd=***;Encrypt=yes"
+        );
+        // Bracketed field names, plain or percent-encoded.
+        assert_eq!(
+            one("user[email]=a@b.example&user[password]=hunter2&x=1"),
+            "user[email]=a@b.example&user[password]=***&x=1"
+        );
+        assert_eq!(
+            one("user%5Bpassword%5D=hunter2&x=1"),
+            "user%5Bpassword%5D=***&x=1"
+        );
     }
 
     #[test]
@@ -1057,6 +1302,16 @@ mod tests {
             r#"{"auth": {"token": "***", "ttl": 60}, "pin_key": ***}"#
         );
         assert_eq!(one("{'api_key': 'abc'}"), "{'api_key': '***'}");
+        // A list of secrets is masked as one; a list of objects is read.
+        assert_eq!(
+            one(r#"{"passwords": ["hunter2", "b"], "n": [1]}"#),
+            r#"{"passwords": [***], "n": [1]}"#
+        );
+        assert_eq!(one(r#"{"tokens_key":[1,2"#), r#"{"tokens_key":[***"#);
+        assert_eq!(
+            one(r#"{"credentials": [{"user": "bob", "password": "x"}]}"#),
+            r#"{"credentials": [{"user": "bob", "password": "***"}]}"#
+        );
         // Inside a command line passed as one argument, escaped or not.
         assert_eq!(
             one(r#"curl -d '{"token":"a b"}' https://example.com/x"#),
@@ -1218,6 +1473,42 @@ mod tests {
         // A path is a program only where a command starts.
         let find = ["find", "/var/lib/mysql", "-print"];
         assert_eq!(redacted(&find), find);
+        // A user who happens to be called like a program is a user.
+        assert_eq!(
+            redacted(&["docker", "login", "-u", "mysql", "-p", "hunter2", "ghcr.io"]),
+            ["docker", "login", "-u", "mysql", "-p", "***", "ghcr.io"]
+        );
+    }
+
+    #[test]
+    fn a_known_program_is_recognised_inside_shell_punctuation() {
+        for (line, redacted) in [
+            (
+                "n=$(mysql -uroot -phunter2 -e q)",
+                "n=$(mysql -uroot -p*** -e q)",
+            ),
+            (
+                "(mysqldump -uroot -phunter2 db)",
+                "(mysqldump -uroot -p*** db)",
+            ),
+            ("echo `mysql -phunter2 -e q`", "echo `mysql -p*** -e q`"),
+            (
+                "zcat d.gz |mysql -phunter2 app",
+                "zcat d.gz |mysql -p*** app",
+            ),
+            ("cd /srv;mysql -phunter2 app", "cd /srv;mysql -p*** app"),
+            (
+                "cd /srv; /usr/bin/mysqldump -phunter2 db",
+                "cd /srv; /usr/bin/mysqldump -p*** db",
+            ),
+            ("\"mysql\" -phunter2 app", "\"mysql\" -p*** app"),
+            (
+                "true && $(sshpass -p hunter2 ssh h)",
+                "true && $(sshpass -p *** ssh h)",
+            ),
+        ] {
+            assert_eq!(one(line), redacted, "{line}");
+        }
     }
 
     #[test]
@@ -1229,6 +1520,15 @@ mod tests {
         assert_eq!(
             one("--url=https://u:p@a.example/x?y=http://v:w@b.example"),
             "--url=https://u:***@a.example/x?y=http://v:***@b.example"
+        );
+        // With an empty or placeholder password, the user is the token.
+        assert_eq!(
+            one("https://ghp_abcdef:x-oauth-basic@github.com/owner/repo.git"),
+            "https://***@github.com/owner/repo.git"
+        );
+        assert_eq!(
+            one("https://ghp_abcdef:@github.com/owner/repo.git"),
+            "https://***@github.com/owner/repo.git"
         );
         // Without a colon the user part may be a token.
         assert_eq!(
@@ -1353,6 +1653,18 @@ mod tests {
             redacted(&["curl", "--user=bob:hunter2", "--proxy-user=p:q"]),
             ["curl", "--user=bob:***", "--proxy-user=p:***"]
         );
+        // Without a user, or with the token in the user's place.
+        assert_eq!(
+            redacted(&[
+                "curl",
+                "-u",
+                ":ghp_abcdef",
+                "--user=:x",
+                "-u",
+                "sk_live_abc:"
+            ]),
+            ["curl", "-u", ":***", "--user=:***", "-u", "***:"]
+        );
         // A user and group id are not a user and password.
         let ids = ["docker", "run", "-u", "1000:1000", "--user=0:0", "img"];
         assert_eq!(redacted(&ids), ids);
@@ -1449,6 +1761,13 @@ mod tests {
             "' ",
             "-u a:'b ",
             "mysql -p'x ",
+            "a=b\\ ",
+            "password=a\\ ",
+            "x;mysql -pa ",
+            "$(`(",
+            "\"password\":[",
+            "[a]=b&",
+            "a=\"b ",
             "@",
             ":",
         ] {

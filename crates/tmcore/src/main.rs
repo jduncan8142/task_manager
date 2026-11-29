@@ -1,20 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `tmcore`: collector, history store and JSON API.
 //!
-//! So far it samples the local machine and prints snapshots. History and the
-//! socket API arrive in later phases (see PLAN.md).
+//! It samples the local machine, records history and answers questions
+//! about the past. The socket API arrives in a later phase (see PLAN.md).
 
 mod cli;
+mod paths;
+mod when;
 
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
+use serde::Serialize;
 use tm_collect::{HostFacts, LocalFs, Options, Sampler};
 use tm_schema::{Mode, Snapshot};
+use tm_store::{Reader, Store, StoreStats};
 
-use cli::{Command, QueryArgs, RunArgs};
+use cli::{AtArgs, Command, EventsArgs, HistoryArgs, QueryArgs, RunArgs, StoreArgs};
 
 fn main() -> ExitCode {
     let command = match cli::parse(lexopt::Parser::from_env()) {
@@ -30,7 +36,23 @@ fn main() -> ExitCode {
         )),
         Command::Schema => print_line(&tm_schema::json_schema_string()),
         Command::Query(args) => query(&args),
+        Command::QueryAt(args) => match when::parse(&args.when, wall_ms()) {
+            Ok(at_ms) => query_at(&args, at_ms),
+            Err(message) => return usage_error(&message),
+        },
         Command::Run(args) => run(&args),
+        Command::Events(args) => {
+            let now_ms = wall_ms();
+            let end = |typed: &Option<String>, default: u64| match typed {
+                Some(text) => when::parse(text, now_ms),
+                None => Ok(default),
+            };
+            match (end(&args.since, 0), end(&args.until, now_ms)) {
+                (Ok(since_ms), Ok(until_ms)) => events(&args, since_ms, until_ms),
+                (Err(message), _) | (_, Err(message)) => return usage_error(&message),
+            }
+        }
+        Command::History(args) => history(&args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -52,36 +74,118 @@ fn query(args: &QueryArgs) -> io::Result<()> {
     let snapshot = probe
         .sample()?
         .ok_or_else(|| io::Error::other("the second reading produced no snapshot"))?;
-    let json = if args.pretty {
-        serde_json::to_string_pretty(&snapshot)
-    } else {
-        serde_json::to_string(&snapshot)
-    };
-    print_line(&terminal_safe(json.map_err(io::Error::other)?))
+    print_json(&snapshot, args.pretty)
 }
 
-/// Prints a snapshot per interval until the reader goes away or sampling
-/// fails.
+/// Prints what the history holds for a moment in the past.
+fn query_at(args: &AtArgs, at_ms: u64) -> io::Result<()> {
+    let reader = Reader::open(&history_dir(args.state_dir.as_deref())?)?;
+    let point = reader.at(at_ms)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "nothing was recorded around that time",
+        )
+    })?;
+    print_json(&point, args.pretty)
+}
+
+/// Prints the events recorded in a period, oldest first.
+fn events(args: &EventsArgs, since_ms: u64, until_ms: u64) -> io::Result<()> {
+    let reader = Reader::open(&history_dir(args.state_dir.as_deref())?)?;
+    print_json(&reader.events(since_ms, until_ms)?, args.pretty)
+}
+
+/// Prints how much history there is.
+fn history(args: &HistoryArgs) -> io::Result<()> {
+    #[derive(Serialize)]
+    struct Report {
+        dir: String,
+        #[serde(flatten)]
+        stats: StoreStats,
+    }
+    let dir = history_dir(args.state_dir.as_deref())?;
+    let stats = Reader::open(&dir)?.stats()?;
+    let report = Report {
+        dir: dir.display().to_string(),
+        stats,
+    };
+    print_json(&report, args.pretty)
+}
+
+/// Samples once per interval, recording and printing as asked, until a
+/// signal says to stop, the reader of the output goes away, or something
+/// fails. Whatever ends it, snapshots still buffered are written out.
 fn run(args: &RunArgs) -> io::Result<()> {
+    let mut store = args.store.as_ref().map(open_store).transpose()?;
+    let stop = stop_signal()?;
     let mut probe = Probe::new(args.redact);
     let mut due = Instant::now();
-    loop {
-        if let Some(snapshot) = probe.sample()? {
-            let json = serde_json::to_string(&snapshot).map_err(io::Error::other)?;
-            let mut line = terminal_safe(json);
-            line.push('\n');
-            let mut out = io::stdout().lock();
-            out.write_all(line.as_bytes())?;
-            out.flush()?;
+    let outcome = loop {
+        if let Err(error) = sample_once(&mut probe, store.as_mut(), args.jsonl) {
+            break Err(error);
         }
         due += args.interval;
-        match due.checked_duration_since(Instant::now()) {
-            Some(wait) => thread::sleep(wait),
-            // Sampling overran the interval: carry on from now rather than
-            // firing a burst to catch up.
-            None => due = Instant::now(),
+        let wait = due
+            .checked_duration_since(Instant::now())
+            .unwrap_or_else(|| {
+                // Sampling overran the interval: carry on from now rather
+                // than firing a burst to catch up.
+                due = Instant::now();
+                Duration::ZERO
+            });
+        match stop.recv_timeout(wait) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => break Ok(()),
         }
+    };
+    let flushed = store.as_mut().map_or(Ok(()), Store::flush);
+    outcome.and(flushed)
+}
+
+fn sample_once(probe: &mut Probe, store: Option<&mut Store>, jsonl: bool) -> io::Result<()> {
+    let Some(snapshot) = probe.sample()? else {
+        return Ok(());
+    };
+    if jsonl {
+        let json = serde_json::to_string(&snapshot).map_err(io::Error::other)?;
+        let mut line = terminal_safe(json);
+        line.push('\n');
+        let mut out = io::stdout().lock();
+        out.write_all(line.as_bytes())?;
+        out.flush()?;
     }
+    match store {
+        Some(store) => store.record(snapshot),
+        None => Ok(()),
+    }
+}
+
+fn open_store(args: &StoreArgs) -> io::Result<Store> {
+    Store::open(tm_store::Config {
+        dir: history_dir(args.state_dir.as_deref())?,
+        backend: args.backend,
+        full_retention: args.keep_full,
+        rollup_retention: args.keep_rollup,
+        max_bytes: args.max_bytes,
+    })
+}
+
+fn history_dir(state_dir: Option<&Path>) -> io::Result<std::path::PathBuf> {
+    paths::history_dir(state_dir, |name| std::env::var_os(name)).map_err(io::Error::other)
+}
+
+/// A channel that receives once when the process is asked to stop
+/// (SIGINT or SIGTERM), so the run loop can wait on it instead of polling.
+fn stop_signal() -> io::Result<mpsc::Receiver<()>> {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])?;
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            let _ = sender.send(());
+        }
+    });
+    Ok(receiver)
 }
 
 /// A sampler bound to this machine and its clocks.
@@ -118,13 +222,26 @@ impl Probe {
     }
 
     fn sample(&mut self) -> io::Result<Option<Snapshot>> {
-        let wall_ms = SystemTime::UNIX_EPOCH.elapsed().map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        });
         self.sampler
-            .sample(&self.source, wall_ms, self.started.elapsed())
+            .sample(&self.source, wall_ms(), self.started.elapsed())
             .map_err(io::Error::other)
     }
+}
+
+/// Milliseconds since the Unix epoch.
+fn wall_ms() -> u64 {
+    SystemTime::UNIX_EPOCH.elapsed().map_or(0, |since| {
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    })
+}
+
+fn print_json(value: &impl Serialize, pretty: bool) -> io::Result<()> {
+    let json = if pretty {
+        serde_json::to_string_pretty(value)
+    } else {
+        serde_json::to_string(value)
+    };
+    print_line(&terminal_safe(json.map_err(io::Error::other)?))
 }
 
 fn print_line(text: &str) -> io::Result<()> {
@@ -134,8 +251,8 @@ fn print_line(text: &str) -> io::Result<()> {
 
 /// Whether a character can change what a reader sees beyond its own place,
 /// or is not seen at all: DEL and the C1 controls, the characters that
-/// reorder, join or hide text, the invisible tag characters, private-use
-/// characters and noncharacters. (serde_json already escapes the C0
+/// reorder, join or hide text, blank fillers, variation selectors, the
+/// invisible tag characters, private-use characters and noncharacters. (serde_json already escapes the C0
 /// controls.)
 ///
 /// This is a list of ranges, not Unicode's full "format" category, which
@@ -146,14 +263,19 @@ fn steers_terminal(c: char) -> bool {
         '\u{7f}'..='\u{9f}'
             | '\u{ad}'
             | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
             | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
             | '\u{e000}'..='\u{f8ff}'
             | '\u{fdd0}'..='\u{fdef}'
+            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
+            | '\u{ffa0}'
             | '\u{fff9}'..='\u{fffb}'
+            | '\u{13430}'..='\u{1345f}'
             | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e0fff}'
@@ -217,15 +339,14 @@ mod tests {
 
     #[test]
     fn terminal_steering_characters_are_escaped_in_json() {
-        let name =
-            "a\u{9b}31mb\u{202e}c\u{7f}d\u{2066}e\u{feff}f\u{e0041}g\u{206a}h\u{ffff} é 名 😀";
+        let name = "a\u{9b}31mb\u{202e}c\u{7f}d\u{2066}e\u{feff}f\u{e0041}g\u{206a}h\u{ffff}\u{3164}\u{fe0f} é 名 😀";
         let json = serde_json::to_string(name).unwrap();
 
         let safe = terminal_safe(json);
 
         assert_eq!(
             safe,
-            r#""a\u009b31mb\u202ec\u007fd\u2066e\ufefff\udb40\udc41g\u206ah\uffff é 名 😀""#
+            r#""a\u009b31mb\u202ec\u007fd\u2066e\ufefff\udb40\udc41g\u206ah\uffff\u3164\ufe0f é 名 😀""#
         );
         // It is the same string to a JSON reader.
         assert_eq!(serde_json::from_str::<String>(&safe).unwrap(), name);

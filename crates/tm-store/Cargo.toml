@@ -1,0 +1,28 @@
+[package]
+name = "tm-store"
+description = "tm history: snapshots, rollups and events on disk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The SQLite backend, kept beside the segment-file backend so the two can be
+# compared (spike T1). It compiles SQLite from source.
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"], optional = true }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tm-schema = { path = "../tm-schema" }
+zstd = "0.14.5"
+
+[dev-dependencies]
+tempfile = "3.27.0"

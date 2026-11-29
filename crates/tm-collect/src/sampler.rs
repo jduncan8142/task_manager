@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Turns consecutive readings of a system into [`Snapshot`]s.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
@@ -49,6 +50,13 @@ pub struct Options {
     /// from exhausting memory. The tree is read level by level, so what is
     /// left out is the deepest part, and the snapshot says it is incomplete.
     pub max_cgroups: usize,
+    /// Most bytes of command lines read, and redacted, per sample. A
+    /// command line is written by whoever starts the process and can be a
+    /// quarter of a megabyte; this bounds what a crowd of such processes
+    /// can cost. Processes past the budget show an ellipsis for a command
+    /// line until their next refresh, and the snapshot says it is
+    /// incomplete.
+    pub max_cmdline_bytes: usize,
 }
 
 impl Default for Options {
@@ -58,6 +66,7 @@ impl Default for Options {
             pressure_threshold: 0.2,
             identity_refresh: 12,
             max_cgroups: 20_000,
+            max_cmdline_bytes: 8 << 20,
         }
     }
 }
@@ -86,6 +95,8 @@ struct Identity {
     gid: u32,
     /// Already redacted, if redaction is on.
     cmdline: Vec<String>,
+    /// The command line was not read: the sample's budget was spent.
+    cmdline_skipped: bool,
     cgroup: Option<String>,
 }
 
@@ -166,8 +177,13 @@ impl Sampler {
             boot_time_s: cpu.boot_time_s,
             baseline,
             reading: self.readings,
+            cmdline_bytes_left: Cell::new(self.options.max_cmdline_bytes),
         };
-        let (processes, procs) = read_processes(source, &context, &mut self.identities)?;
+        let ProcessList {
+            processes,
+            counters: procs,
+            cmdlines_cut,
+        } = read_processes(source, &context, &mut self.identities)?;
         self.readings += 1;
         let (cgroups, cgroup_counters, cgroups_cut) = if cgroup_v2 {
             walk_cgroups(source, baseline, self.options.max_cgroups)
@@ -198,7 +214,12 @@ impl Sampler {
             taken_at_ms: wall_ms,
             interval_ms: baseline.window_us / 1000,
             host: self.host(source, &cpu),
-            capabilities: self.capabilities(cgroup_v2, cgroups_cut, pressure.is_some()),
+            capabilities: self.capabilities(
+                cmdlines_cut,
+                cgroup_v2,
+                cgroups_cut,
+                pressure.is_some(),
+            ),
             cpu: CpuStat {
                 usage: usage(baseline.reading.cpu.total, cpu.total),
                 per_cpu: per_cpu_usage(&baseline.reading.cpu, &cpu),
@@ -243,7 +264,13 @@ impl Sampler {
         }
     }
 
-    fn capabilities(&self, cgroup_v2: bool, cgroups_cut: bool, psi: bool) -> Capabilities {
+    fn capabilities(
+        &self,
+        cmdlines_cut: bool,
+        cgroup_v2: bool,
+        cgroups_cut: bool,
+        psi: bool,
+    ) -> Capabilities {
         let status = |name: &str, available: bool, reason: &str| CollectorStatus {
             name: name.to_owned(),
             available,
@@ -261,11 +288,18 @@ impl Sampler {
                 self.options.max_cgroups
             ));
         }
+        let mut proc = status("proc", true, "");
+        if cmdlines_cut {
+            proc.reason = Some(format!(
+                "incomplete: command lines past {} bytes per sample were not read",
+                self.options.max_cmdline_bytes
+            ));
+        }
         Capabilities {
             mode: self.facts.mode,
             collectors: vec![
                 status("host", true, ""),
-                status("proc", true, ""),
+                proc,
                 cgroup,
                 status(
                     "psi",
@@ -290,11 +324,14 @@ fn events(at_ms: u64, killed: Vec<String>, crossed: Vec<EventKind>) -> Vec<Event
 /// each cgroup still owes (see [`Reading::oom_owed`]).
 ///
 /// The kernel counts a kill in a cgroup and in every ancestor. A cgroup's
-/// own kills are its increase less that of its children. Parents are read
-/// before children, so a kill that lands between the two reads shows in
-/// the child now and in the parent only next time: what the children
-/// showed beyond the parent is carried over and taken off the parent's
-/// next increase, or the same kill would be reported twice.
+/// own kills are what its counter newly shows beyond what is known to have
+/// happened below it. Parents are read before children, so a kill that
+/// lands between the two reads shows below now and in the parent only next
+/// time: the difference is owed by the parent, and taken off what its
+/// counter shows at the next reading, or the same kill would be reported
+/// twice. What is known below a cgroup is passed on to its own parent, so
+/// that this holds at every level. A debt that is not repaid at the next
+/// reading lapses (the counters were not hierarchical after all).
 ///
 /// `trust_new`: whether a cgroup absent from `before` is new, so that all
 /// it has counted happened since.
@@ -319,22 +356,27 @@ fn oom_kills(
             None => 0,
         }
     };
+    // Deepest first: what is known below a cgroup is settled before the
+    // cgroup itself is looked at.
+    let depth = |path: &str| path.matches('/').count() + usize::from(path != "/");
+    let mut paths: Vec<&String> = now.keys().collect();
+    paths.sort_by_key(|path| std::cmp::Reverse(depth(path)));
+
     let mut below: HashMap<&str, u64> = HashMap::new();
-    for (path, counters) in now {
-        if let Some(parent) = parent(path) {
-            *below.entry(parent).or_default() += increase(path, counters);
-        }
-    }
     let mut killed = Vec::new();
     let mut owed = HashMap::new();
-    for (path, counters) in now {
-        let own = increase(path, counters);
-        let accounted = below.get(path.as_str()).copied().unwrap_or(0)
-            + before.oom_owed.get(path).copied().unwrap_or(0);
-        if own > accounted {
+    for path in paths {
+        let repaid = before.oom_owed.get(path).copied().unwrap_or(0);
+        let shown = increase(path, &now[path]).saturating_sub(repaid);
+        let known_below = below.get(path.as_str()).copied().unwrap_or(0);
+        if shown > known_below {
             killed.push(path.clone());
-        } else if accounted > own {
-            owed.insert(path.clone(), accounted - own);
+        } else if known_below > shown {
+            owed.insert(path.clone(), known_below - shown);
+        }
+        if let Some(parent) = parent(path) {
+            let known = below.entry(parent).or_default();
+            *known = known.saturating_add(shown.max(known_below));
         }
     }
     killed.sort();
@@ -384,13 +426,23 @@ struct ProcessContext<'a> {
     baseline: Option<Baseline<'a>>,
     /// Number of this reading, counted from zero.
     reading: u64,
+    /// Bytes of command lines that may still be read in this sample.
+    cmdline_bytes_left: Cell<usize>,
+}
+
+/// What one pass over the process table gives.
+struct ProcessList {
+    processes: Vec<Process>,
+    counters: HashMap<u32, ProcCounters>,
+    /// Whether some command lines were not read, the budget being spent.
+    cmdlines_cut: bool,
 }
 
 fn read_processes(
     source: &dyn Source,
     context: &ProcessContext,
     identities: &mut HashMap<u32, Identity>,
-) -> Result<(Vec<Process>, HashMap<u32, ProcCounters>), Error> {
+) -> Result<ProcessList, Error> {
     let mut pids: Vec<u32> = source
         .dirs("proc")
         .map_err(|source| Error::Read {
@@ -412,7 +464,12 @@ fn read_processes(
         }
     }
     identities.retain(|pid, _| counters.contains_key(pid));
-    Ok((processes, counters))
+    let cmdlines_cut = identities.values().any(|identity| identity.cmdline_skipped);
+    Ok(ProcessList {
+        processes,
+        counters,
+        cmdlines_cut,
+    })
 }
 
 fn read_process(
@@ -434,7 +491,7 @@ fn read_process(
         .cloned();
     let identity = match known {
         Some(identity) if !due => identity,
-        known => match read_identity(source, pid, &stat, context.options.redact) {
+        known => match read_identity(source, pid, &stat, context) {
             Some(fresh) => {
                 identities.insert(pid, fresh.clone());
                 fresh
@@ -512,17 +569,22 @@ fn read_identity(
     source: &dyn Source,
     pid: u32,
     stat: &parse::PidStat,
-    redact_cmdline: bool,
+    context: &ProcessContext,
 ) -> Option<Identity> {
     let text = |file: &str| source.read_text(&format!("proc/{pid}/{file}")).ok();
     let (uid, gid) = parse::status_ids(&text("status")?)?;
+    let budget = &context.cmdline_bytes_left;
+    let cmdline_skipped = !stat.kernel_thread && budget.get() == 0;
     // Kernel threads have no command line.
     let mut cmdline = if stat.kernel_thread {
         Vec::new()
+    } else if cmdline_skipped {
+        vec!["\u{2026}".to_owned()]
     } else {
         source
             .read(&format!("proc/{pid}/cmdline"))
             .map(|bytes| {
+                budget.set(budget.get().saturating_sub(bytes.len()));
                 let mut args = parse::cmdline(&bytes);
                 // The read stopped at its size limit, so the last argument
                 // may be cut short, and a secret cut short is not
@@ -538,7 +600,7 @@ fn read_identity(
             })
             .unwrap_or_default()
     };
-    if redact_cmdline {
+    if context.options.redact {
         redact::redact(&mut cmdline);
     }
     // Only now: a secret cut in half would not have been recognised.
@@ -549,6 +611,7 @@ fn read_identity(
         uid,
         gid,
         cmdline,
+        cmdline_skipped,
         cgroup: text("cgroup").and_then(|text| parse::pid_cgroup(&text)),
     })
 }
@@ -627,12 +690,15 @@ fn walk_cgroups(
             continue;
         }
         let dir = format!("{CGROUP_ROOT}{relative}");
-        if let Ok(children) = source.dirs(&dir) {
-            if relative.matches('/').count() < MAX_CGROUP_DEPTH {
+        match source.dirs(&dir) {
+            Ok(children) if relative.matches('/').count() < MAX_CGROUP_DEPTH => {
                 pending.extend(children.iter().map(|child| format!("{relative}/{child}")));
-            } else if !children.is_empty() {
-                cut = true;
             }
+            Ok(children) => cut |= !children.is_empty(),
+            // Removed since its parent was listed.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // It is there, and what is below it could not be listed.
+            Err(_) => cut = true,
         }
 
         let path = if relative.is_empty() {
@@ -1562,6 +1628,162 @@ mod tests {
         let paths: Vec<&str> = snapshot.cgroups.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(paths, ["/", "/b"]);
         assert_eq!(killed_in(&snapshot), [""; 0]);
+    }
+
+    #[test]
+    fn a_kill_seen_only_in_a_grandchild_is_not_reported_again_higher_up() {
+        let mut source = tree();
+        set_cgroup(&mut source, "/a/b/c", 0, 0);
+        let mut sampler = Sampler::new(facts(), Options::default());
+        sample(&mut sampler, &source, 0);
+
+        // Only the deepest cgroup shows the kill yet.
+        set_cgroup(&mut source, "/a/b/c", 0, 1);
+        let first = sample(&mut sampler, &source, 1).unwrap();
+        // Then it and its parent go, and the survivors catch up.
+        for cgroup in ["a/b/c", "a/b"] {
+            for file in [
+                "cpu.stat",
+                "pids.current",
+                "memory.current",
+                "memory.max",
+                "memory.events",
+            ] {
+                source.remove(&format!("sys/fs/cgroup/{cgroup}/{file}"));
+            }
+        }
+        set_cgroup(&mut source, "/a", 0, 1);
+        source.insert("proc/vmstat", "oom_kill 6\n");
+        let second = sample(&mut sampler, &source, 2).unwrap();
+
+        assert_eq!(killed_in(&first), ["/a/b/c"]);
+        assert_eq!(killed_in(&second), [""; 0]);
+    }
+
+    #[test]
+    fn a_debt_that_is_never_repaid_does_not_hide_a_later_kill() {
+        // Counters that are not hierarchical: a kill in the child never
+        // shows in the parent.
+        let mut source = tree();
+        let mut sampler = Sampler::new(facts(), Options::default());
+        sample(&mut sampler, &source, 0);
+        set_cgroup(&mut source, "/a/b", 0, 1);
+        source.insert("proc/vmstat", "oom_kill 6\n");
+        let first = sample(&mut sampler, &source, 1).unwrap();
+        let second = sample(&mut sampler, &source, 2).unwrap();
+        // A kill in the parent itself, two readings later.
+        set_cgroup(&mut source, "/a", 0, 1);
+        source.insert("proc/vmstat", "oom_kill 7\n");
+        let third = sample(&mut sampler, &source, 3).unwrap();
+
+        assert_eq!(killed_in(&first), ["/a/b"]);
+        assert_eq!(killed_in(&second), [""; 0]);
+        assert_eq!(killed_in(&third), ["/a"]);
+    }
+
+    #[test]
+    fn huge_oom_counts_do_not_overflow() {
+        let mut source = tree();
+        set_cgroup(&mut source, "/a/c", 0, 0);
+        let killed = oom_events(source, |source| {
+            set_cgroup(source, "/a/b", 0, u64::MAX);
+            set_cgroup(source, "/a/c", 0, u64::MAX);
+        });
+
+        assert_eq!(killed, ["/a/b", "/a/c"]);
+    }
+
+    /// A source in which one directory cannot be listed.
+    struct Unlistable<'a> {
+        inner: &'a MemSource,
+        dir: &'a str,
+    }
+
+    impl Source for Unlistable<'_> {
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+
+        fn dirs(&self, path: &str) -> std::io::Result<Vec<String>> {
+            if path == self.dir {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            self.inner.dirs(path)
+        }
+    }
+
+    #[test]
+    fn a_cgroup_whose_children_cannot_be_listed_makes_the_tree_incomplete() {
+        let mut source = tree();
+        set_cgroup(&mut source, "/a/b", 0, 3);
+        let mut sampler = Sampler::new(facts(), Options::default());
+        let at = |seconds| {
+            (
+                1_700_000_100_000 + seconds * 1000,
+                Duration::from_secs(seconds),
+            )
+        };
+        let unlistable = Unlistable {
+            inner: &source,
+            dir: "sys/fs/cgroup/a",
+        };
+        let (wall, mono) = at(0);
+        sampler.sample(&unlistable, wall, mono).unwrap();
+        let (wall, mono) = at(1);
+        let partial = sampler.sample(&unlistable, wall, mono).unwrap().unwrap();
+        // Listing works again: /a/b is read for the first time, with kills
+        // that are old.
+        let whole = sample(&mut sampler, &source, 2).unwrap();
+
+        let reason = collector(&partial, "cgroup").reason.clone().unwrap();
+        assert!(reason.starts_with("incomplete"), "{reason}");
+        assert!(partial.cgroups.iter().all(|cgroup| cgroup.path != "/a/b"));
+        assert!(whole.cgroups.iter().any(|cgroup| cgroup.path == "/a/b"));
+        assert_eq!(killed_in(&whole), [""; 0]);
+        assert_eq!(collector(&whole, "cgroup").reason, None);
+    }
+
+    #[test]
+    fn command_lines_past_the_sample_budget_are_not_read() {
+        let mut source = host();
+        for pid in [10, 11, 12] {
+            set_process(
+                &mut source,
+                Proc {
+                    pid,
+                    cmdline: b"/usr/bin/sleep\0infinity\0",
+                    ..Proc::default()
+                },
+            );
+        }
+        let options = Options {
+            // Enough for one command line and part of the next.
+            max_cmdline_bytes: 25,
+            identity_refresh: 1,
+            ..Options::default()
+        };
+        let mut sampler = Sampler::new(facts(), options);
+        sample(&mut sampler, &source, 0);
+
+        let snapshot = sample(&mut sampler, &source, 1).unwrap();
+
+        let lines: Vec<&[String]> = snapshot
+            .processes
+            .iter()
+            .map(|process| process.cmdline.as_slice())
+            .collect();
+        assert_eq!(lines[0], ["/usr/bin/sleep", "infinity"]);
+        assert_eq!(lines[1], ["/usr/bin/sleep", "infinity"]);
+        assert_eq!(lines[2], ["\u{2026}"]);
+        let reason = collector(&snapshot, "proc").reason.clone().unwrap();
+        assert!(reason.starts_with("incomplete"), "{reason}");
+    }
+
+    #[test]
+    fn within_the_budget_the_process_list_is_complete() {
+        let snapshot = after_one_second(host(), |_| {});
+
+        assert_eq!(collector(&snapshot, "proc").reason, None);
     }
 
     #[test]

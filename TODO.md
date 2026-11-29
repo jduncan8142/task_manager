@@ -30,22 +30,27 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 - [x] Sampler: rates from consecutive readings, one interval; slow-changing process facts re-read every 12th reading
 - [x] `tmcore query` (one snapshot) and `tmcore run --jsonl` (stream)
 - [x] Snapshot cross-checked against `ps`, `/proc` and `systemd-cgtop` (`scripts/crosscheck.sh`; result in docs/spikes/crosscheck.md)
-- [x] Footprint measured with `scripts/footprint.sh` against htop and btop (T2, docs/spikes/T2-footprint.md): memory target met (4 MB), CPU target not yet (about 0.8% at 5s; re-measured on the final phase 1 code)
-- [ ] Bring CPU at the 5s default under 0.5% of one core (options listed in the T2 write-up)
-- [ ] Footprint of `below` for comparison (not installed on the dev machine)
+- [x] Footprint measured with `scripts/footprint.sh` against htop and btop (T2, docs/spikes/T2-footprint.md): memory target met (4 MB), CPU target not yet (0.6 to 0.8% at 5s)
 - [x] Parser choice (T3, docs/spikes/T3-parsers.md): hand-rolled
-- [ ] Phase 1 PR through the review gate and merged
+- [x] Phase 1 PR through the review gate and merged (#2)
 
 ## Phase 2 — History
-- [ ] Store format spike (T1)
-- [ ] `tm-store`: full-res tier, rollup tier, retention, hard size cap
-- [ ] Event log: OOM kills, PSI threshold crossings
-- [ ] `--at` queries
-- [ ] systemd user unit for the recorder
+- [x] Minor findings of the last Phase 1 review round: redaction (values ending where a shell would end them, pair data with spaces, programs inside shell punctuation, tokens in the user's place), OOM kills settled from the leaves up, limits on command-line size per process and per sample (ADR 0004), crosscheck script and its record
+- [x] `tm-store`: full-res tier, rollup tier, retention, size cap (ADR 0003)
+- [x] Both candidate formats behind one trait: segment files (default) and SQLite (cargo feature `sqlite`)
+- [x] Event log: OOM kills, PSI threshold crossings; `tmcore events`
+- [x] `tmcore run` records history; `tmcore query --at`; `tmcore history`
+- [x] systemd user unit for the recorder (`dist/systemd/user/tmcore.service`; shipped, not installed)
+- [ ] Phase 2 PR through the review gate and merged
+- [ ] Store format spike (T1): 24h run with both formats, then decide and remove the loser (docs/spikes/T1-store-format.md)
+- [ ] 24h recording shown to stay within the disk cap (phase exit criterion)
+- [ ] Compress snapshots as they arrive instead of buffering a minute in memory (recorder uses about 12 MB, 4 MB without history)
 
 ## Phase 3 — API + remote
 - [ ] RAM ring buffer for live queries and subscribers
 - [ ] Sampling tiers (host faster than processes), with a window per tier in the schema; self-footprint budget and back-off
+- [ ] Bring CPU at the 5s default under 0.5% of one core (carried from phase 1, which closed at 0.6 to 0.8%; options in the T2 write-up, tiers among them)
+- [ ] Footprint of `below` for comparison (carried from phase 1; not installed on the dev machine)
 - [ ] Protocol spec (JSON-RPC over NDJSON), versioning, capability handshake
 - [ ] Unix socket server with peer-cred check; `--stdio` mode
 - [ ] Subscribe/stream
