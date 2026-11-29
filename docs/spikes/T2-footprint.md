@@ -3,6 +3,9 @@
 Date: 2026-11-28. Phase 1. Question from PLAN.md: can the core stay under
 about 15 MB of memory and 0.5% of one CPU at its default interval?
 
+Memory figures in this write-up are resident set sizes in MiB (what
+`scripts/footprint.sh` prints, divided by 1024), written MB.
+
 **Answer so far: memory yes (about 4 MB sampling, 8 to 9 MB recording), CPU
 not yet (0.6 to 0.8% at the 5 second default).**
 

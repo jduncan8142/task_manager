@@ -6,7 +6,8 @@
 //! arithmetic saturates, and strings are clipped.
 
 use tm_schema::limits::{
-    MAX_ARG_CHARS, MAX_ARGS, MAX_CMDLINE_BYTES, MAX_HOST_TEXT_CHARS, MAX_NAME_CHARS, MAX_PATH_CHARS,
+    MAX_ARG_CHARS, MAX_ARGS, MAX_CMDLINE_BYTES, MAX_CPUS, MAX_HOST_TEXT_CHARS, MAX_NAME_CHARS,
+    MAX_PATH_CHARS,
 };
 use tm_schema::{MemStat, ProcState, PsiLine, PsiResource};
 
@@ -41,7 +42,11 @@ pub fn stat(text: &str) -> Option<StatFile> {
             out.total = cpu_times(fields)?;
             seen_total = true;
         } else if let Some(id) = key.strip_prefix("cpu") {
-            out.per_cpu.push((id.parse().ok()?, cpu_times(fields)?));
+            let cpu = (id.parse().ok()?, cpu_times(fields)?);
+            // No machine has more; a capture might claim to.
+            if out.per_cpu.len() < MAX_CPUS {
+                out.per_cpu.push(cpu);
+            }
         } else if key == "btime" {
             out.boot_time_s = fields.next()?.parse().ok()?;
             seen_boot_time = true;

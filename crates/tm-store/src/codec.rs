@@ -11,8 +11,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 /// Largest payload accepted after decompression. The writer ends a record
-/// well below this (see `MAX_CHUNK_BYTES`); it only stops a corrupt or
-/// hostile record from exhausting memory.
+/// of snapshots at three quarters of this (see `MAX_CHUNK_BYTES`); it only
+/// stops a corrupt or hostile record from exhausting memory.
 pub const MAX_DECODED_BYTES: u64 = 64 << 20;
 
 const LEVEL: i32 = 3;

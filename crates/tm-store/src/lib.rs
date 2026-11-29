@@ -52,11 +52,12 @@ const MAX_PENDING: usize = 1024;
 /// as written. One snapshot can bring an event for every cgroup, each with
 /// the cgroup's path, and a minute of those is not to be held in memory,
 /// nor handed to a reader in one piece. A record then holds less than this
-/// and the events of one more snapshot, about 10 MiB at the very most.
+/// and the events of one more snapshot: about 9 MiB at the sampler's
+/// default limits and 11 MiB at the most it can be set to.
 const MAX_RECORD_EVENTS: usize = 16_384;
 const MAX_RECORD_EVENT_BYTES: u64 = 4 << 20;
 /// Most decompressed bytes of one record of events that a reader accepts,
-/// three times what a record written here can hold.
+/// about three times what a record written here can hold.
 const MAX_EVENT_RECORD_BYTES: u64 = 32 << 20;
 /// Longest event a reader accepts, as written. An event names one cgroup,
 /// whose path is at most 4,096 characters of at most six bytes each.
@@ -71,8 +72,8 @@ const MAX_ROLLUP_RECORD_BYTES: u64 = 4 << 20;
 /// Most uncompressed bytes of snapshots in one record. A minute that holds
 /// more is written as several records, and a single snapshot larger than
 /// this is not kept in full (its rollup and events are). Keeps what a
-/// reader must hold to decode a record well inside its own limit, and the
-/// compressed record inside the backend's.
+/// reader must hold to decode a record inside its own limit of 64 MiB, and
+/// the compressed record inside the backend's.
 const MAX_CHUNK_BYTES: u64 = 48 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

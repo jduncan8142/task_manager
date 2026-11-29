@@ -48,10 +48,10 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 - [x] Compress and summarize snapshots as they arrive instead of buffering a minute in memory (recorder uses 8 to 9 MB, 4 MB without history)
 - [x] Limits on what a reader takes into memory from a history directory: one record at a time, a size per kind of record, lists no longer than the schema allows (ADR 0003 item 2)
 - [ ] Carried from the reviews of the Phase 2 PR, none of them blocking:
-  - Tests still missing: `tmcore events` cut short (message and exit status, at the command line); the open segment dropped after a failed write (needs a full disk); the ownership checks and the step-by-step directory creation (need a second user); a departed process that leads by memory only; rollup text "as last seen" with names that change; the flag for a cgroup name dropped from what is remembered
+  - Tests still missing: each list limit of the schema beyond the three that are tested, and the sampler's clamp to them; the size limits per kind of record with SQLite on reading, and with either backend on decompressing (rollup 4 MiB, events 32 MiB, snapshots 64 MiB); the order of records that start at the same time; `tmcore events` cut short (message and exit status, at the command line); the open segment dropped after a failed write (needs a full disk); the ownership checks and the step-by-step directory creation (need a second user); a departed process that leads by memory only; rollup text "as last seen" with names that change; the flag for a cgroup name dropped from what is remembered
   - Four `tmcore run` tests assume a sample takes well under a second and fail on a machine crowded with tens of thousands of processes
   - `tmcore events` and `tmcore query --at` build their whole output before printing it; streaming would halve what they hold
-  - Measure what a directory made to be expensive costs a reader, now that the limits are in (ADR 0003, last consequence)
+  - A reader still takes a few hundred MiB for a directory made to be expensive (figures in ADR 0003, under its consequences); a lower limit on decompressed snapshots and streaming output would bring that down
   - The command line is held twice, in what is remembered of a process and in the snapshot; sharing it would lower the recorder's worst case
   - A record larger than its kind allows is skipped by readers without being counted as damaged
 

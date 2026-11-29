@@ -37,11 +37,14 @@
 //! names and reasons, enum values this version does not know, and fields it
 //! does not know.
 //!
-//! These types check shape, not content. They do not bound sizes, counts or
-//! numeric ranges, and neither does the published JSON Schema: a document
-//! that validates is well-formed, not safe. A reader of snapshots from
-//! another host must bound them itself, and must not treat `hostname` as an
-//! identity: it is whatever the sender says.
+//! These types check shape, not content. They do not bound the length of
+//! text or the range of numbers, and neither does the published JSON
+//! Schema: a document that validates is well-formed, not safe. What they do
+//! bound, and the schema with them, is how many items a list may hold (see
+//! [`limits`]), so that a small document cannot make a reader build a huge
+//! one. A reader of snapshots from another host must bound the rest itself,
+//! and must not treat `hostname` as an identity: it is whatever the sender
+//! says.
 //!
 //! # Compatibility
 //!
@@ -127,14 +130,17 @@ pub struct Snapshot {
     /// System-wide pressure stall information.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pressure: Option<Pressure>,
-    /// At most [`limits::MAX_PROCESSES`].
+    /// At most 65,536; a longer list is refused when read.
     #[serde(default, deserialize_with = "bounded::processes")]
+    #[schemars(length(max = limits::MAX_PROCESSES))]
     pub processes: Vec<Process>,
-    /// At most [`limits::MAX_CGROUPS`].
+    /// At most 65,536; a longer list is refused when read.
     #[serde(default, deserialize_with = "bounded::cgroups")]
+    #[schemars(length(max = limits::MAX_CGROUPS))]
     pub cgroups: Vec<Cgroup>,
     /// Discrete events observed during the window.
     #[serde(default, deserialize_with = "bounded::events")]
+    #[schemars(length(max = limits::MAX_SNAPSHOT_EVENTS))]
     pub events: Vec<Event>,
 }
 
@@ -158,6 +164,7 @@ pub struct HostInfo {
 pub struct Capabilities {
     pub mode: Mode,
     #[serde(deserialize_with = "bounded::collectors")]
+    #[schemars(length(max = limits::MAX_COLLECTORS))]
     pub collectors: Vec<CollectorStatus>,
 }
 
@@ -198,6 +205,7 @@ pub struct CpuStat {
     pub usage: f64,
     /// The same fraction for each online logical CPU.
     #[serde(default, deserialize_with = "bounded::cpus")]
+    #[schemars(length(max = limits::MAX_CPUS))]
     pub per_cpu: Vec<CpuCore>,
     #[serde(serialize_with = "finite::required", deserialize_with = "finite::read")]
     pub load1: f64,
@@ -281,6 +289,7 @@ pub struct Process {
     /// `cmdline_redacted` is set. Empty for kernel threads and when the
     /// command line cannot be read.
     #[serde(default, deserialize_with = "bounded::args")]
+    #[schemars(length(max = limits::MAX_ARGS + 1))]
     pub cmdline: Vec<String>,
     /// True when the writer applied redaction to `cmdline` (whether or not
     /// anything matched). This is the writer's claim, and its rules may be
@@ -1081,6 +1090,12 @@ mod tests {
         assert!(with_args(limits::MAX_ARGS + 1).is_ok());
         let error = with_args(limits::MAX_ARGS + 2).unwrap_err().to_string();
         assert!(error.contains("more than 65 arguments"), "{error}");
+        // The published schema says the same.
+        let mut snapshot = serde_json::to_value(full()).unwrap();
+        snapshot["processes"][0]["cmdline"] = json!(vec![""; limits::MAX_ARGS + 1]);
+        assert!(schema().is_valid(&snapshot));
+        snapshot["processes"][0]["cmdline"] = json!(vec![""; limits::MAX_ARGS + 2]);
+        assert!(!schema().is_valid(&snapshot));
 
         let mut rollup = serde_json::to_value(rollup()).unwrap();
         rollup["cgroups"] = json!(vec![rollup["cgroups"][0].clone(); 65]);

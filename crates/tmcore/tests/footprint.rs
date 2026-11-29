@@ -33,6 +33,9 @@ struct Made {
     cgroups: u32,
     /// Every process and cgroup is a new one at each sample.
     turnover: bool,
+    /// Every process is in a cgroup of its own whose name is as long as
+    /// names get, in characters of three bytes.
+    long_cgroups: bool,
     /// Every cgroup reports another OOM kill at each sample.
     kills: bool,
     /// The command line every process has.
@@ -74,6 +77,9 @@ impl Source for Made {
                         ),
                         "status" => "Uid:\t1000\t1000\t0\t0\nGid:\t1000\t1000\t0\t0\n".to_owned(),
                         "cmdline" => return Ok(self.cmdline.clone()),
+                        "cgroup" if self.long_cgroups => {
+                            format!("0::/{}-{pid}\n", "\u{20ac}".repeat(4000))
+                        }
                         "cgroup" => format!("0::/made.slice/{}-{pid}.scope\n", "n".repeat(24)),
                         "io" => "rchar: 1\nread_bytes: 5\nwrite_bytes: 6\n".to_owned(),
                         _ => return Err(missing()),
@@ -171,6 +177,7 @@ fn machine(processes: u32, cgroups: u32, turnover: bool, cmdline: &[u8]) -> Made
         processes,
         cgroups,
         turnover,
+        long_cgroups: false,
         kills: false,
         cmdline: cmdline.to_vec(),
         sample: AtomicU64::new(0),
@@ -246,6 +253,22 @@ fn crowd_of_short_arguments_turning_over() {
     machine.kills = true;
     measure(
         "40000 processes, 25000 cgroups, 64 one-byte arguments, all new each sample, kills",
+        machine,
+    );
+}
+
+#[test]
+#[ignore = "a measurement; see the top of the file"]
+fn crowd_in_long_cgroups() {
+    let mut machine = machine(
+        40_000,
+        25_000,
+        true,
+        b"/usr/bin/some-program\0--with\0--arguments\0",
+    );
+    machine.long_cgroups = true;
+    measure(
+        "40000 processes, 25000 cgroups, each process in a cgroup with a 12 KB name, all new each sample",
         machine,
     );
 }

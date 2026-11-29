@@ -58,7 +58,12 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    paths (the walk stops there and says so, as it does at its other
    limits), and the cgroup names of all processes together at most 1 MiB
    (the longest are left out first; a name cut short would be another
-   cgroup's). A cgroup's children are listed only as far as there is room
+   cgroup's). To leave out the longest they must first be read, and a
+   crowd of processes each in a cgroup with a name of kilobytes would be
+   a gigabyte held for a moment, so a sample reads at most 4 MiB of
+   processes' cgroup names. Past that a process shows the name it had or
+   none, the snapshot says it is incomplete, and the process is among
+   the first to be read at the next sample, as with command lines. A cgroup's children are listed only as far as there is room
    left for them, so one cgroup with a million children costs no more
    than the limit.
 4. **A snapshot holds at most 32,768 processes and 20,000 cgroups** (two
@@ -83,13 +88,15 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    added to a record that already holds 16,384 events or 4 MiB of them,
    because one snapshot can bring an event for every cgroup, each with
    its path. A record so holds less than that and the events of one more
-   snapshot, about 10 MiB at the very most, and the events wait
-   compressed, like the snapshots. A reader accepts 32 MiB of events
+   snapshot (about 9 MiB at the default limits, 11 at the most the
+   sampler can be set to), and the events wait compressed, like the
+   snapshots. A reader accepts 32 MiB of events
    from one record and 64 KiB for one event, and counts a record beyond
    either as damaged. For one question it takes 64 MiB of events into
-   memory, counted as text or as held, whichever is more; a period that
-   holds more is answered with the events of the records that start
-   earliest and an error that says so.
+   memory, counted as text or as held, whichever is more (with what the
+   count leaves out, about twice that); a period that holds more is
+   answered with the events of the records that start earliest and an
+   error that says so.
 7. **OOM kills are settled from the leaves up.** What is known to have
    happened below a cgroup (its children's kills, and what they in turn
    know) is passed to its parent, and a cgroup owes its parent's view only
@@ -113,26 +120,31 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
 
   | Case | Peak, MiB |
   |---|---|
-  | 64 one-byte arguments each, nothing changing | 166 to 191 |
+  | 64 one-byte arguments each, nothing changing | 161 to 191 |
   | 64 one-byte arguments each, everything new, a kill in every cgroup | 168 to 186 |
+  | each process in a cgroup of its own with a 12 KB name, everything new | 121 to 167 |
   | long command lines, nothing changing | 137 to 166 |
   | long command lines, everything new at every sample | 120 to 150 |
   | thousands of one-byte arguments, everything new | 118 to 132 |
-  | control characters, an OOM kill in every cgroup at every sample | 135 to 138 |
+  | control characters, an OOM kill in every cgroup at every sample | 126 to 138 |
   | 10,000 processes and 2,000 cgroups, everything new | 50 to 51 |
   | a made-up desktop: 600 processes, 150 cgroups | 9 |
 
   These are one machine's figures. Run to run they vary with the
-  allocator, and other machines gave more: reviewers saw up to 188 MiB
-  for the third case where the same commit gave 149 here. They are the
-  process's own peak; a memory limit also counts what the kernel holds
-  on the process's behalf, which a reviewer saw add about a fifth. And
-  they are for cases someone thought of: the first two were added after
-  a reviewer found that many short arguments, which the budget then
-  charged only for the bytes read, took the recorder to 463 MiB and got
-  it killed under the unit's limit. Run here in scopes with
-  `MemoryMax=256M` and with `MemoryMax=384M`, no swap, the crowd cases
-  all completed. The shipped unit allows 384 MiB.
+  allocator, and other machines gave more, and not for the same cases:
+  on a reviewer's machine the worst was the one with control characters
+  and kills, at 207 to 214 MiB where it gave 135 to 138 here on the same
+  commit, with 218 MiB counted against a memory limit. They are the
+  process's own peak; a limit also counts what the kernel holds on the
+  process's behalf, which one reviewer saw add about a fifth with real
+  processes and another 2% without. And they are for cases someone
+  thought of. The first three were each added after a reviewer found a
+  kind of text that was held in full before any budget applied: many
+  short arguments took the recorder to 463 MiB, and long cgroup names
+  of processes to 911 MiB, and under the unit's limit it was killed.
+  Run here in scopes with `MemoryMax=256M` and with `MemoryMax=384M`,
+  no swap, the crowd cases all completed. The shipped unit allows
+  384 MiB.
 - Remembering the redaction of identical command lines. With the budget in
   place it would only save CPU in the benign case of many identical
   workers, which is already cheap.

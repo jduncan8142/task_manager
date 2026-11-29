@@ -33,13 +33,17 @@ on-disk format to a spike.
    events or 4 MiB of events, so a minute too large for one record
    becomes several, and a single snapshot larger than 48 MiB is not kept
    in full (its summary and events are). A reader takes one record into
-   memory at a time, and refuses what no writer here produces: a record
-   over 64 MiB of snapshots, 4 MiB of a summary or 16 MiB of events as
-   stored; one that decompresses to more than 64 MiB, 4 MiB and 32 MiB;
-   a compression window over 16 MiB (this writer's is 2 MiB); a single
-   event longer than 64 KiB; and a list longer than the schema allows
-   (65,536 processes or cgroups in a snapshot, 65 arguments, 64 entries
-   in a summary). A snapshot record is first read only for when its
+   memory at a time, and does not take what no writer here produces. It
+   passes over a record of more than 64 MiB of snapshots, 4 MiB of a
+   summary or 16 MiB of events as stored (without, so far, counting it
+   as damaged). It refuses one that decompresses to more than 64 MiB,
+   4 MiB and 32 MiB; a compression window over 16 MiB (this writer's is
+   2 MiB); a single event longer than 64 KiB; and a list longer than the
+   schema's types accept: in a snapshot 65,536 processes, 65,536
+   cgroups, 65,600 events, 8,192 CPUs, 64 collectors and 65 arguments
+   to a process, in a summary 64 processes and 64 cgroups. The
+   published JSON Schema states the same limits (`maxItems`); it bounds
+   nothing else. A snapshot record is first read only for when its
    snapshots were taken, and then the one asked for is read in full.
 3. **Two backends behind one trait, until T1 decides.** `segments`
    (default): append-only files. A file holds an hour of snapshots, or a
@@ -138,13 +142,13 @@ on-disk format to a spike.
 ## Consequences and known limits
 
 - The recorder holds the compressed minute in progress, its summary, and
-  one snapshot at a time: 8 to 9 MB at the 5 s default against 4 MB for
+  one snapshot at a time: 8 to 9 MiB at the 5 s default against 4 MiB for
   sampling alone, and it does not grow with a shorter interval. It does
   grow with the size of a snapshot, which ADR
   [0004](0004-collection-limits.md) bounds: on a machine made to look as
   large as is read at all, the recorder peaked between 118 and 191 MiB
-  here, and more elsewhere (the figures and their spread are in that
-  ADR). The shipped unit allows 384 MiB.
+  here and up to 214 MiB elsewhere (the figures and their spread are in
+  that ADR). The shipped unit allows 384 MiB.
 - Up to a minute of history is lost if the recorder is killed without a
   chance to flush (SIGKILL, the OOM killer), or loses power.
 - If a write fails (a full disk), what was not written of that minute is
@@ -164,16 +168,20 @@ on-disk format to a spike.
   exits with an error that says how many were left out.
 - A minute written as several records has several rollups, each covering
   part of it.
-- `tmcore events` takes at most 64 MiB of events into memory for one
-  question, read a record at a time. A period that holds more is
+- `tmcore events` counts at most 64 MiB of events for one question, read
+  a record at a time; with what the count leaves out, that is about
+  twice as much in memory. A period that holds more is
   answered with the events of the records that start earliest and an
   error that says so; `--since` and `--until` choose a shorter one.
   Printing them takes about as much again.
-- What the limits on reading add up to for a directory made to be
-  expensive has not been measured since they were tightened in the last
-  review round. Before that, a reviewer made `tmcore events` use 1.5 GiB
-  with a directory of 112 KB and `tmcore query --at` 2.3 GiB with one of
-  40 KB; both paths are what the limits in item 2 are for.
+- A directory made to be expensive costs a reader more than its size.
+  Before the limits in item 2, a reviewer made `tmcore events` use
+  1.5 GiB with a directory of 112 KB and `tmcore query --at` 2.3 GiB
+  with one of 40 KB. With them, the same reviewer's worst were 307 MiB
+  for `tmcore query --at` (a snapshot at every list limit, 172 KB on
+  disk) and 208 MiB for `tmcore events` (two million tiny records,
+  128 MB on disk); nothing grew with what a file claimed to hold
+  instead of what it held.
 - SQLite does not return freed pages to the filesystem, so the database
   file stays at its high-water mark, plus a write-ahead log that is cut
   back to 8 MiB after each checkpoint; the cap counts pages in use.

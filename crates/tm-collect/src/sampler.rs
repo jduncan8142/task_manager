@@ -21,6 +21,12 @@ const MAX_CGROUP_DEPTH: usize = 64;
 const MAX_CGROUP_PATH_BYTES: usize = 4 << 20;
 /// Most bytes of cgroup names over all processes of a snapshot.
 const MAX_PROCESS_CGROUP_BYTES: usize = 1 << 20;
+/// Most bytes of processes' cgroup names read in one sample. A name can be
+/// 4,096 characters and whoever makes the cgroup chooses it, so the names
+/// of a crowd of processes are not all read and held before the longest
+/// are left out. More than is kept, so that it is the long ones that go,
+/// not whoever was read last.
+const PROCESS_CGROUP_READ_BYTES: usize = 4 * MAX_PROCESS_CGROUP_BYTES;
 /// How much of a command line is read. Four times what is kept of one: the
 /// rest could only ever be dropped, and reading it is what a process with
 /// a huge command line would make everyone else pay for.
@@ -72,7 +78,10 @@ pub struct Options {
     /// ellipsis, and is first in line at the next sample. If the command
     /// lines known do not fit a snapshot, the longest are shortened until
     /// they do. In each case the snapshot says it is incomplete, for as
-    /// long as that is so. Sizes are counted as written in JSON.
+    /// long as that is so. A command line in a snapshot is counted as
+    /// written in JSON plus 48 bytes for each argument, and a read is
+    /// charged for its bytes or for what is kept of it counted that way,
+    /// whichever is more.
     pub max_cmdline_bytes: usize,
     /// Most processes in a snapshot. Each costs a few hundred bytes however
     /// little it says, and whoever may start processes decides how many
@@ -118,10 +127,11 @@ struct Identity {
     gid: u32,
     /// Already redacted, if redaction is on.
     cmdline: Vec<String>,
-    /// Set while a read of the command line is wanted and the budget of
-    /// the sample was spent: the reading at which the wait began. What is
-    /// shown is an ellipsis or an earlier read. Those who have waited
-    /// longest are read first at the next sample.
+    /// Set while a read of the command line or of the cgroup name is
+    /// wanted and the sample's budget for it was spent: the reading at
+    /// which the wait began. What is shown is an earlier read, or an
+    /// ellipsis and no cgroup. Those who have waited longest are read
+    /// first at the next sample.
     cmdline_pending: Option<u64>,
     /// The command line shown was read from the process under this name.
     cmdline_read: bool,
@@ -209,6 +219,7 @@ impl Sampler {
             baseline,
             reading: self.readings,
             cmdline_bytes_left: Cell::new(self.options.max_cmdline_bytes),
+            cgroup_bytes_left: Cell::new(PROCESS_CGROUP_READ_BYTES),
         };
         let ProcessList {
             processes,
@@ -464,6 +475,8 @@ struct ProcessContext<'a> {
     reading: u64,
     /// Bytes of command lines that may still be read in this sample.
     cmdline_bytes_left: Cell<usize>,
+    /// Bytes of processes' cgroup names that may still be read in it.
+    cgroup_bytes_left: Cell<usize>,
 }
 
 /// The most each of `sizes` may be so that together they are within
@@ -677,9 +690,14 @@ fn read_process(
         .filter(|known| known.cmdline_read)
         .map(|known| (known.cmdline.clone(), known.text_cut));
     let waiting_since = known.as_ref().and_then(|known| known.cmdline_pending);
+    let earlier = Earlier {
+        cmdline: fallback,
+        cgroup: known.as_ref().and_then(|known| known.cgroup.clone()),
+        waiting_since,
+    };
     let identity = match known {
         Some(identity) if !due && waiting_since.is_none() => identity,
-        known => match read_identity(source, pid, &stat, context, fallback, waiting_since) {
+        known => match read_identity(source, pid, &stat, context, earlier) {
             Some(fresh) => {
                 identities.insert(pid, fresh.clone());
                 fresh
@@ -752,20 +770,46 @@ fn read_process(
     Some((process, counters))
 }
 
+/// What is known of a process from earlier samples, for when this one has
+/// no budget left to read it again.
+struct Earlier {
+    /// The command line last read under the present name, and whether it
+    /// was shortened.
+    cmdline: Option<(Vec<String>, bool)>,
+    cgroup: Option<String>,
+    /// Since which reading the process has been waiting to be read.
+    waiting_since: Option<u64>,
+}
+
 /// Reads what [`Identity`] caches. `None` if the process has gone.
 fn read_identity(
     source: &dyn Source,
     pid: u32,
     stat: &parse::PidStat,
     context: &ProcessContext,
-    fallback: Option<(Vec<String>, bool)>,
-    waiting_since: Option<u64>,
+    earlier: Earlier,
 ) -> Option<Identity> {
+    let Earlier {
+        cmdline: fallback,
+        cgroup: earlier_cgroup,
+        waiting_since,
+    } = earlier;
     let text = |file: &str| source.read_text(&format!("proc/{pid}/{file}")).ok();
     let (uid, gid) = parse::status_ids(&text("status")?)?;
     let budget = &context.cmdline_bytes_left;
     let waiting = !stat.kernel_thread && budget.get() == 0;
-    let cmdline_pending = waiting.then(|| waiting_since.unwrap_or(context.reading));
+    // The cgroup name has a budget of its own, spent in the same way.
+    let cgroup_budget = &context.cgroup_bytes_left;
+    let cgroup_waiting = cgroup_budget.get() == 0;
+    let cgroup = if cgroup_waiting {
+        earlier_cgroup
+    } else {
+        let name = text("cgroup").and_then(|text| parse::pid_cgroup(&text));
+        cgroup_budget.set(cgroup_budget.get().saturating_sub(cgroup_name_bytes(&name)));
+        name
+    };
+    let cmdline_pending =
+        (waiting || cgroup_waiting).then(|| waiting_since.unwrap_or(context.reading));
     let cmdline_read = !waiting || fallback.is_some();
     let mut text_cut = false;
     let mut read_bytes = 0;
@@ -823,7 +867,7 @@ fn read_identity(
         cmdline_pending,
         cmdline_read,
         text_cut,
-        cgroup: text("cgroup").and_then(|text| parse::pid_cgroup(&text)),
+        cgroup,
     })
 }
 
@@ -2310,6 +2354,90 @@ mod tests {
         assert_eq!(line(11), ["run", "\u{2026}"]);
         // Each read was charged for what it read, so the third had budget.
         assert_eq!(line(12), ["/usr/bin/sleep", "infinity"]);
+    }
+
+    #[test]
+    fn cgroup_names_of_a_crowd_are_read_within_a_budget_and_the_rest_wait_their_turn() {
+        let mut source = host();
+        let mut sampler = Sampler::new(facts(), Options::default());
+        sample(&mut sampler, &source, 0);
+        // More processes than the budget reads the cgroup names of in one
+        // sample, each in a cgroup with a name as long as names get, and
+        // after them one more in an ordinary cgroup.
+        let long = "x".repeat(4000);
+        let crowd = PROCESS_CGROUP_READ_BYTES / long.len() + 50;
+        for pid in 100..100 + crowd as u32 {
+            set_process(
+                &mut source,
+                Proc {
+                    pid,
+                    ..Proc::default()
+                },
+            );
+            source.insert(&format!("proc/{pid}/cgroup"), format!("0::/{long}-{pid}\n"));
+        }
+        set_process(
+            &mut source,
+            Proc {
+                pid: 50_000,
+                ..Proc::default()
+            },
+        );
+        let last = |snapshot: &Snapshot| {
+            let process = snapshot.processes.iter().find(|p| p.pid == 50_000).unwrap();
+            process.cgroup.clone()
+        };
+
+        let first = sample(&mut sampler, &source, 1).unwrap();
+        let second = sample(&mut sampler, &source, 2).unwrap();
+
+        // The budget was spent before its turn came, and the snapshot
+        // says that something is missing.
+        assert_eq!(last(&first), None);
+        let reason = collector(&first, "proc").reason.clone().unwrap();
+        assert!(reason.starts_with("incomplete"), "{reason}");
+        // Then it was among the first. The long names are what gives way
+        // in a snapshot, not this one.
+        assert_eq!(last(&second).as_deref(), Some("/user.slice/app.scope"));
+    }
+
+    #[test]
+    fn a_read_is_charged_once_for_the_greater_of_what_it_took_and_what_is_kept() {
+        let mut source = host();
+        let options = Options {
+            // "run" and an argument of 1,000 bytes take 1,005 bytes to
+            // read and count 1,099 kept. Charged the greater, two leave
+            // room for a third to be begun; charged both, one would leave
+            // room for a second only.
+            max_cmdline_bytes: 2300,
+            identity_refresh: 1000,
+            ..Options::default()
+        };
+        let mut sampler = Sampler::new(facts(), options);
+        sample(&mut sampler, &source, 0);
+        let cmdline = [b"run\0".to_vec(), vec![b'a'; 1000], vec![0]].concat();
+        for pid in 10..15 {
+            set_process(
+                &mut source,
+                Proc {
+                    pid,
+                    cmdline: &cmdline,
+                    ..Proc::default()
+                },
+            );
+        }
+        // A line that was read starts with its program even after it has
+        // been shortened to fit; one that waits is an ellipsis alone.
+        let mut read = Vec::new();
+        for second in 1..3 {
+            let snapshot = sample(&mut sampler, &source, second).unwrap();
+            let started =
+                |process: &&Process| process.cmdline.first().is_some_and(|arg| arg == "run");
+            read.push(snapshot.processes.iter().filter(started).count());
+        }
+
+        // Three in the first sample, and the two that waited in the next.
+        assert_eq!(read, [3, 5]);
     }
 
     #[test]

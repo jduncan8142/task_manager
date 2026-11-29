@@ -525,7 +525,7 @@ fn a_flood_of_events_is_written_in_several_records_and_read_back_whole() {
 }
 
 #[test]
-fn a_question_about_more_events_than_are_read_at_once_gets_the_earliest_and_says_so() {
+fn a_question_about_more_events_than_are_read_at_once_is_answered_in_part_and_says_so() {
     each_backend(|kind| {
         let dir = TempDir::new().unwrap();
         let mut store = store(&dir, kind);
@@ -610,6 +610,22 @@ fn an_event_longer_than_any_written_here_makes_its_record_damaged_not_read() {
         let log = reader(&dir).events(T0, T0 + 120 * SECOND).unwrap();
 
         assert_eq!((log.events.len(), log.damaged_records), (1, 1));
+    });
+}
+
+#[test]
+fn each_backend_refuses_to_write_a_record_larger_than_its_tier_allows() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut backend = open_backend(dir.path(), kind, true).unwrap();
+        for tier in [Tier::Rollup, Tier::Events] {
+            let most = vec![0u8; tier.max_payload_bytes()];
+            backend.append(tier, T0, T0, &most).unwrap();
+            let more = vec![0u8; tier.max_payload_bytes() + 1];
+            let refused = backend.append(tier, T0 + 1, T0 + 1, &more);
+            assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(backend.stats(tier).unwrap().records, 1);
+        }
     });
 }
 
@@ -1494,6 +1510,19 @@ fn a_rollup_of_a_crowded_minute_is_what_counting_everything_gives() {
         .collect();
     assert_eq!(listed, cgroups_leading);
     assert!(listed.keys().any(|path| path.starts_with("/brief-")));
+    // Both lists busiest first.
+    assert!(
+        rollup
+            .cgroups
+            .windows(2)
+            .all(|pair| pair[0].cpu_avg >= pair[1].cpu_avg)
+    );
+    assert!(
+        rollup
+            .processes
+            .windows(2)
+            .all(|pair| pair[0].cpu_avg >= pair[1].cpu_avg)
+    );
 }
 
 #[test]
