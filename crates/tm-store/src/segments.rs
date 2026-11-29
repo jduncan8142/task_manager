@@ -264,7 +264,7 @@ impl Segments {
 
 impl Backend for Segments {
     fn append(&mut self, tier: Tier, start_ms: u64, end_ms: u64, payload: &[u8]) -> io::Result<()> {
-        if payload.len() > MAX_RECORD_BYTES {
+        if payload.len() > tier.max_payload_bytes() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "record is larger than the store accepts",
@@ -319,7 +319,8 @@ impl Backend for Segments {
                     let later = latest
                         .as_ref()
                         .is_none_or(|(_, found)| frame.start_ms >= found.start_ms);
-                    if frame.start_ms <= at_ms && later {
+                    let fits = frame.payload_len <= tier.max_payload_bytes() as u64;
+                    if frame.start_ms <= at_ms && later && fits {
                         latest = Some((path, frame));
                     }
                 }
@@ -333,24 +334,45 @@ impl Backend for Segments {
         Ok(None)
     }
 
-    fn range(&self, tier: Tier, from_ms: u64, to_ms: u64) -> io::Result<Vec<Record>> {
+    fn range(
+        &self,
+        tier: Tier,
+        from_ms: u64,
+        to_ms: u64,
+        each: &mut dyn FnMut(Record) -> io::Result<bool>,
+    ) -> io::Result<()> {
         let span = Self::span_ms(tier);
-        let mut records = Vec::new();
-        for (name, path) in self.segments(tier)? {
+        let segments = self.segments(tier)?;
+        // Where the records are, from the headers alone; a payload is read
+        // only when its turn comes.
+        let mut found = Vec::new();
+        for (index, (name, path)) in segments.iter().enumerate() {
             // Records start within the segment's hour or day and may end a
-            // little after it.
-            let ends_by = Self::group_end(tier, name).saturating_add(LONGEST_RECORD_MS);
+            // little after it. (Only events are read this way so far, and
+            // theirs do not: the margin is for any tier.)
+            let ends_by = Self::group_end(tier, *name).saturating_add(LONGEST_RECORD_MS);
             if name / span * span > to_ms || ends_by <= from_ms {
                 continue;
             }
-            for frame in Self::frames(&path)? {
-                if frame.end_ms >= from_ms && frame.start_ms <= to_ms {
-                    records.extend(Self::read(&path, &frame)?);
+            for frame in Self::frames(path)? {
+                if frame.end_ms >= from_ms
+                    && frame.start_ms <= to_ms
+                    && frame.payload_len <= tier.max_payload_bytes() as u64
+                {
+                    found.push((frame.start_ms, index, frame));
                 }
             }
         }
-        records.sort_by_key(|record| record.start_ms);
-        Ok(records)
+        // By start; records with the same start in the order written.
+        found.sort_by_key(|(start_ms, index, frame)| (*start_ms, *index, frame.payload_offset));
+        for (_, index, frame) in found {
+            if let Some(record) = Self::read(&segments[index].1, &frame)?
+                && !each(record)?
+            {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn prune(&mut self, tier: Tier, before_ms: u64) -> io::Result<()> {

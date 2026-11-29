@@ -48,18 +48,26 @@ const STALE_AFTER_MS: u64 = 5 * MINUTE_MS;
 /// Ends a record even if the minute never changes (a stuck clock), so that
 /// one record cannot grow without bound.
 const MAX_PENDING: usize = 1024;
-/// A record is ended once it holds this many events. One snapshot can
-/// bring an event for every cgroup, each with the cgroup's path, and a
-/// minute of those is not to be held in memory, nor handed to a reader in
-/// one piece.
+/// A record is ended once it holds this many events, or this much of them
+/// as written. One snapshot can bring an event for every cgroup, each with
+/// the cgroup's path, and a minute of those is not to be held in memory,
+/// nor handed to a reader in one piece. A record then holds less than this
+/// and the events of one more snapshot, about 10 MiB at the very most.
 const MAX_RECORD_EVENTS: usize = 16_384;
-/// Most decompressed bytes of one record of events that a reader accepts.
-/// A record written here stays well below: its events come from few
-/// snapshots, and a snapshot's cgroup paths are bounded.
+const MAX_RECORD_EVENT_BYTES: u64 = 4 << 20;
+/// Most decompressed bytes of one record of events that a reader accepts,
+/// three times what a record written here can hold.
 const MAX_EVENT_RECORD_BYTES: u64 = 32 << 20;
-/// Most decompressed bytes of events that one query reads. Past this the
-/// answer is cut short and says so.
+/// Longest event a reader accepts, as written. An event names one cgroup,
+/// whose path is at most 4,096 characters of at most six bytes each.
+const MAX_EVENT_LINE_BYTES: usize = 64 << 10;
+/// How much one query for events takes into memory: the events' text, or
+/// what they take once read if that is more. Past this the answer is cut
+/// short and says so.
 const MAX_EVENT_QUERY_BYTES: u64 = 64 << 20;
+/// Most decompressed bytes of one rollup record that a reader accepts. One
+/// written here is about a megabyte at the very most.
+const MAX_ROLLUP_RECORD_BYTES: u64 = 4 << 20;
 /// Most uncompressed bytes of snapshots in one record. A minute that holds
 /// more is written as several records, and a single snapshot larger than
 /// this is not kept in full (its rollup and events are). Keeps what a
@@ -186,7 +194,8 @@ impl Store {
         let ended = self.minute.as_ref().is_some_and(|minute| {
             minute.number != number
                 || minute.summary_samples >= MAX_PENDING
-                || minute.events.len() >= MAX_RECORD_EVENTS
+                || minute.events.items() >= MAX_RECORD_EVENTS
+                || minute.events.raw_bytes() >= MAX_RECORD_EVENT_BYTES
                 || minute.snapshots.raw_bytes() + json.len() as u64 >= MAX_CHUNK_BYTES
         });
         if ended {
@@ -234,8 +243,8 @@ impl Store {
                 }),
             );
         }
-        if !minute.events.is_empty() {
-            results.push(codec::encode(&minute.events).and_then(|payload| {
+        if minute.events.items() > 0 {
+            results.push(minute.events.finish().and_then(|payload| {
                 self.backend
                     .append(Tier::Events, first_ms, last_ms, &payload)
             }));
@@ -278,7 +287,9 @@ struct Minute {
     kept: (u64, u64),
     summary: Summary,
     summary_samples: usize,
-    events: Vec<Event>,
+    /// The events of the snapshots, compressed as they arrive like the
+    /// snapshots themselves.
+    events: codec::Writer,
 }
 
 impl Minute {
@@ -289,14 +300,17 @@ impl Minute {
             kept: (u64::MAX, 0),
             summary: Summary::default(),
             summary_samples: 0,
-            events: Vec::new(),
+            events: codec::Writer::new()?,
         })
     }
 
     fn add(&mut self, snapshot: &Snapshot, json: &[u8]) -> io::Result<()> {
         self.summary.add(snapshot);
         self.summary_samples += 1;
-        self.events.extend(snapshot.events.iter().cloned());
+        for event in &snapshot.events {
+            let json = serde_json::to_vec(event).map_err(io::Error::other)?;
+            self.events.push_json(&json)?;
+        }
         // A snapshot too large for any record is summarized only.
         if (json.len() as u64) < MAX_CHUNK_BYTES {
             self.snapshots.push_json(json)?;
@@ -315,7 +329,7 @@ pub struct EventLog {
     /// Records of the period that were damaged and left out.
     pub damaged_records: usize,
     /// There were more events in the period than one query reads. Those
-    /// here are the earliest.
+    /// here are from the records that start earliest.
     pub truncated: bool,
 }
 
@@ -365,12 +379,9 @@ impl Reader {
 
         let mut damaged = None;
         if let Some(record) = self.backend.latest_at(Tier::Full, at_ms)? {
-            match codec::decode::<Snapshot>(&record.payload) {
-                Ok(snapshots) => {
-                    let snapshot = snapshots
-                        .into_iter()
-                        .filter(|snapshot| snapshot.taken_at_ms <= at_ms)
-                        .max_by_key(|snapshot| snapshot.taken_at_ms)
+            match Self::latest_snapshot(&record.payload, at_ms) {
+                Ok(snapshot) => {
+                    let snapshot = snapshot
                         .filter(|snapshot| fresh(snapshot.taken_at_ms, snapshot.interval_ms));
                     if let Some(snapshot) = snapshot {
                         return Ok(Some(HistoryPoint {
@@ -391,7 +402,9 @@ impl Reader {
             .backend
             .latest_at(Tier::Rollup, at_ms.saturating_sub(1))?
         {
-            let rollup = codec::decode::<Rollup>(&record.payload)?.pop();
+            let (mut rollups, _) =
+                codec::decode_within::<Rollup>(&record.payload, MAX_ROLLUP_RECORD_BYTES)?;
+            let rollup = rollups.pop();
             let covers = |rollup: &Rollup| {
                 // A window is at least as long as one sampling interval.
                 fresh(rollup.end_ms, rollup.end_ms.saturating_sub(rollup.start_ms))
@@ -411,12 +424,31 @@ impl Reader {
         }
     }
 
+    /// The last snapshot of a record taken at or before `at_ms`. Only that
+    /// one is read in full; of the others, only when they were taken.
+    fn latest_snapshot(payload: &[u8], at_ms: u64) -> io::Result<Option<Snapshot>> {
+        #[derive(serde::Deserialize)]
+        struct Taken {
+            taken_at_ms: u64,
+        }
+        let text = codec::decompress(payload, codec::MAX_DECODED_BYTES)?;
+        let mut latest: Option<(u64, &[u8])> = None;
+        for line in codec::lines(&text) {
+            let Taken { taken_at_ms } = codec::parse(line)?;
+            let later = latest.is_none_or(|(found, _)| taken_at_ms >= found);
+            if taken_at_ms <= at_ms && later {
+                latest = Some((taken_at_ms, line));
+            }
+        }
+        latest.map(|(_, line)| codec::parse(line)).transpose()
+    }
+
     /// Events that happened in `from_ms..=to_ms`. A damaged record is left
     /// out and counted, so that one bad minute does not hide a week.
     ///
     /// A period that holds more than a reader should take into memory at
-    /// once (tens of megabytes of events) is answered with its earliest
-    /// events, marked as cut short.
+    /// once (tens of megabytes of events) is answered with the events of
+    /// the records that start earliest, marked as cut short.
     pub fn events(&self, from_ms: u64, to_ms: u64) -> io::Result<EventLog> {
         self.events_within(from_ms, to_ms, MAX_EVENT_QUERY_BYTES)
     }
@@ -424,25 +456,44 @@ impl Reader {
     fn events_within(&self, from_ms: u64, to_ms: u64, budget: u64) -> io::Result<EventLog> {
         let mut log = EventLog::default();
         let mut left = budget;
-        for record in self.backend.range(Tier::Events, from_ms, to_ms)? {
-            match codec::decode_within::<Event>(&record.payload, MAX_EVENT_RECORD_BYTES) {
-                Ok((_, size)) if size > left => {
+        self.backend
+            .range(Tier::Events, from_ms, to_ms, &mut |record| {
+                let Ok((events, size)) = Self::events_of(&record.payload) else {
+                    log.damaged_records += 1;
+                    return Ok(true);
+                };
+                // Short events take more once read than as text.
+                let held = (events.len() * size_of::<Event>()) as u64;
+                let cost = size.max(held);
+                if cost > left {
                     log.truncated = true;
-                    break;
+                    return Ok(false);
                 }
-                Ok((events, size)) => {
-                    left -= size;
-                    log.events.extend(
-                        events
-                            .into_iter()
-                            .filter(|event| (from_ms..=to_ms).contains(&event.at_ms)),
-                    );
-                }
-                Err(_) => log.damaged_records += 1,
-            }
-        }
+                left -= cost;
+                log.events.extend(
+                    events
+                        .into_iter()
+                        .filter(|event| (from_ms..=to_ms).contains(&event.at_ms)),
+                );
+                Ok(true)
+            })?;
         log.events.sort_by_key(|event| event.at_ms);
         Ok(log)
+    }
+
+    /// The events of one record and their size as text.
+    fn events_of(payload: &[u8]) -> io::Result<(Vec<Event>, u64)> {
+        let text = codec::decompress(payload, MAX_EVENT_RECORD_BYTES)?;
+        let mut events = Vec::new();
+        for line in codec::lines(&text) {
+            // Reading an event takes several times its length for a
+            // moment, whatever is in it.
+            if line.len() > MAX_EVENT_LINE_BYTES {
+                return Err(codec::invalid("an event is longer than any written here"));
+            }
+            events.push(codec::parse(line)?);
+        }
+        Ok((events, text.len() as u64))
     }
 
     pub fn stats(&self) -> io::Result<StoreStats> {

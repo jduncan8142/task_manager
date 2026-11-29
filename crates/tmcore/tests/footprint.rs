@@ -8,7 +8,14 @@
 //! cargo test --release -p tmcore --test footprint -- --ignored --nocapture --exact crowd_standing
 //! ```
 //!
-//! Two cases in one process would each report the larger of the two.
+//! Two cases in one process would each report the larger of the two. The
+//! figure is the process's own peak. A memory limit on its cgroup counts
+//! more than that (what the kernel holds on its behalf), so to see whether
+//! a limit holds, run a case under that limit:
+//!
+//! ```text
+//! systemd-run --user --scope -p MemoryMax=384M -p MemorySwapMax=0 <test binary> --ignored --nocapture --exact crowd_standing
+//! ```
 //! The figures are in `docs/adr/0004-collection-limits.md`.
 
 use std::io;
@@ -218,6 +225,28 @@ fn crowd_of_many_arguments() {
     measure(
         "40000 processes, 25000 cgroups, many arguments, all new each sample",
         machine(40_000, 25_000, true, &many_arguments()),
+    );
+}
+
+/// The command line that costs most to hold for what it takes to read:
+/// as many arguments as are kept, each one byte.
+#[test]
+#[ignore = "a measurement; see the top of the file"]
+fn crowd_of_short_arguments_standing() {
+    measure(
+        "40000 processes, 25000 cgroups, 64 one-byte arguments, standing",
+        machine(40_000, 25_000, false, &b"a\0".repeat(64)),
+    );
+}
+
+#[test]
+#[ignore = "a measurement; see the top of the file"]
+fn crowd_of_short_arguments_turning_over() {
+    let mut machine = machine(40_000, 25_000, true, &b"a\0".repeat(64));
+    machine.kills = true;
+    measure(
+        "40000 processes, 25000 cgroups, 64 one-byte arguments, all new each sample, kills",
+        machine,
     );
 }
 

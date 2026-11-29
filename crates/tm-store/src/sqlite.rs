@@ -13,7 +13,7 @@ use std::path::Path;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::backend::{Backend, MAX_RECORD_BYTES, Record, Tier, TierStats};
+use crate::backend::{Backend, Record, Tier, TierStats};
 
 const FILE: &str = crate::SQLITE_FILE;
 /// How much time `drop_oldest` removes at once: a minute, which is one
@@ -127,7 +127,7 @@ fn record(row: &rusqlite::Row) -> rusqlite::Result<Record> {
 
 impl Backend for Sqlite {
     fn append(&mut self, tier: Tier, start_ms: u64, end_ms: u64, payload: &[u8]) -> io::Result<()> {
-        if payload.len() > MAX_RECORD_BYTES {
+        if payload.len() > tier.max_payload_bytes() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "record is larger than the store accepts",
@@ -150,34 +150,47 @@ impl Backend for Sqlite {
                 "SELECT start_ms, end_ms, payload FROM records
                  WHERE tier = ?1 AND start_ms <= ?2 AND LENGTH(payload) <= ?3
                  ORDER BY start_ms DESC LIMIT 1",
-                params![tier_id(tier), signed(at_ms), MAX_RECORD_BYTES as i64],
+                params![
+                    tier_id(tier),
+                    signed(at_ms),
+                    tier.max_payload_bytes() as i64
+                ],
                 record,
             )
             .optional()
             .map_err(other)
     }
 
-    fn range(&self, tier: Tier, from_ms: u64, to_ms: u64) -> io::Result<Vec<Record>> {
+    fn range(
+        &self,
+        tier: Tier,
+        from_ms: u64,
+        to_ms: u64,
+        each: &mut dyn FnMut(Record) -> io::Result<bool>,
+    ) -> io::Result<()> {
         let mut statement = self
             .connection
             .prepare(
                 "SELECT start_ms, end_ms, payload FROM records
                  WHERE tier = ?1 AND end_ms >= ?2 AND start_ms <= ?3 AND LENGTH(payload) <= ?4
-                 ORDER BY start_ms",
+                 ORDER BY start_ms, rowid",
             )
             .map_err(other)?;
-        let rows = statement
-            .query_map(
-                params![
-                    tier_id(tier),
-                    signed(from_ms),
-                    signed(to_ms),
-                    MAX_RECORD_BYTES as i64
-                ],
-                record,
-            )
+        let mut rows = statement
+            .query(params![
+                tier_id(tier),
+                signed(from_ms),
+                signed(to_ms),
+                tier.max_payload_bytes() as i64
+            ])
             .map_err(other)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(other)
+        // A row, and with it its payload, is read only when its turn comes.
+        while let Some(row) = rows.next().map_err(other)? {
+            if !each(record(row).map_err(other)?)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn prune(&mut self, tier: Tier, before_ms: u64) -> io::Result<()> {

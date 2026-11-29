@@ -71,8 +71,9 @@ like an option. The full list is in the documentation of
 `tmcore run` keeps full snapshots for 24 hours (up to an hour more) and
 one-minute summaries and events for 7 days (up to a day more), in
 `~/.local/state/tm/history` (or under `$XDG_STATE_HOME`), readable by you
-only, within a 512 MiB cap (it can be over by what is being written, a few
-megabytes). All of that
+only, within a 512 MiB cap (it can be over by what is being written: per
+kind of record a file of up to 8 MiB and one record, usually a few
+megabytes in all). All of that
 is adjustable; see `tmcore --help`. A query for a past time answers with a
 full snapshot where one is kept and otherwise with that minute's summary
 (extremes and averages for the host, and the processes and cgroups that

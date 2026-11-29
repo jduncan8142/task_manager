@@ -45,7 +45,15 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 - [ ] Store format spike (T1): 24h run with both formats, then decide and remove the loser (docs/spikes/T1-store-format.md). If SQLite goes, the minimum Rust version can go back to 1.88.
 - [ ] 24h recording shown to stay within the disk cap (phase exit criterion). A run at the defaults cannot show it, nor retention: it needs the extra recorders of item 4 in docs/spikes/T1-store-format.md
 - [x] Limits on what a crowded machine can cost the recorder: processes and cgroups per snapshot, rollup in the making, events per record and per answer, command-line reads (ADR 0004); measured with `crates/tmcore/tests/footprint.rs`
-- [x] Compress and summarize snapshots as they arrive instead of buffering a minute in memory (recorder uses about 9 MB, 4 MB without history)
+- [x] Compress and summarize snapshots as they arrive instead of buffering a minute in memory (recorder uses 8 to 9 MB, 4 MB without history)
+- [x] Limits on what a reader takes into memory from a history directory: one record at a time, a size per kind of record, lists no longer than the schema allows (ADR 0003 item 2)
+- [ ] Carried from the reviews of the Phase 2 PR, none of them blocking:
+  - Tests still missing: `tmcore events` cut short (message and exit status, at the command line); the open segment dropped after a failed write (needs a full disk); the ownership checks and the step-by-step directory creation (need a second user); a departed process that leads by memory only; rollup text "as last seen" with names that change; the flag for a cgroup name dropped from what is remembered
+  - Four `tmcore run` tests assume a sample takes well under a second and fail on a machine crowded with tens of thousands of processes
+  - `tmcore events` and `tmcore query --at` build their whole output before printing it; streaming would halve what they hold
+  - Measure what a directory made to be expensive costs a reader, now that the limits are in (ADR 0003, last consequence)
+  - The command line is held twice, in what is remembered of a process and in the snapshot; sharing it would lower the recorder's worst case
+  - A record larger than its kind allows is skipped by readers without being counted as damaged
 
 ## Phase 3 — API + remote
 - [ ] RAM ring buffer for live queries and subscribers

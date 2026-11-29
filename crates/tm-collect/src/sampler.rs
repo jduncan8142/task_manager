@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-use tm_schema::limits::{MAX_ARGS, MAX_PATH_CHARS};
+use tm_schema::limits::{self, MAX_ARGS, MAX_PATH_CHARS};
 use tm_schema::{
     Capabilities, Cgroup, CollectorStatus, CpuCore, CpuStat, Event, EventKind, HostInfo, Mode,
     Pressure, ProcIo, Process, Resource, SCHEMA_VERSION, Snapshot,
@@ -217,7 +217,9 @@ impl Sampler {
         } = read_processes(source, &context, &mut self.identities)?;
         self.readings += 1;
         let (cgroups, cgroup_counters, cgroups_cut) = if cgroup_v2 {
-            walk_cgroups(source, baseline, self.options.max_cgroups)
+            // Never more than a reader of the snapshot accepts.
+            let most = self.options.max_cgroups.min(limits::MAX_CGROUPS);
+            walk_cgroups(source, baseline, most)
         } else {
             Default::default()
         };
@@ -602,8 +604,10 @@ fn read_processes(
         .collect();
     // No more than the cap, lowest pids first.
     pids.sort_unstable();
-    let too_many = pids.len() > context.options.max_processes;
-    pids.truncate(context.options.max_processes);
+    // Never more than a reader of the snapshot accepts.
+    let most = context.options.max_processes.min(limits::MAX_PROCESSES);
+    let too_many = pids.len() > most;
+    pids.truncate(most);
     // In pid order, except that processes whose command line could not be
     // read for lack of budget come first, the longest wait first. A
     // process that is read leaves the line. One that makes itself new
@@ -764,6 +768,7 @@ fn read_identity(
     let cmdline_pending = waiting.then(|| waiting_since.unwrap_or(context.reading));
     let cmdline_read = !waiting || fallback.is_some();
     let mut text_cut = false;
+    let mut read_bytes = 0;
     // Kernel threads have no command line.
     let mut cmdline = if stat.kernel_thread {
         Vec::new()
@@ -780,6 +785,7 @@ fn read_identity(
         source
             .read_up_to(&format!("proc/{pid}/cmdline"), CMDLINE_READ_BYTES)
             .map(|bytes| {
+                read_bytes = bytes.len();
                 budget.set(budget.get().saturating_sub(bytes.len()));
                 let mut args = parse::cmdline(&bytes);
                 // The read stopped at its size limit, so the last argument
@@ -801,6 +807,13 @@ fn read_identity(
     }
     // Only now: a secret cut in half would not have been recognised.
     parse::clip_args(&mut cmdline);
+    if !stat.kernel_thread && !waiting {
+        // The read was charged for the bytes it took. What is kept of it
+        // can cost more than that: many short arguments take little to
+        // read and a good deal to hold.
+        let kept = cmdline_bytes(&cmdline).saturating_sub(read_bytes);
+        budget.set(budget.get().saturating_sub(kept));
+    }
     Some(Identity {
         start_ticks: stat.start_ticks,
         name: stat.name.clone(),
@@ -2297,6 +2310,43 @@ mod tests {
         assert_eq!(line(11), ["run", "\u{2026}"]);
         // Each read was charged for what it read, so the third had budget.
         assert_eq!(line(12), ["/usr/bin/sleep", "infinity"]);
+    }
+
+    #[test]
+    fn many_short_arguments_are_charged_for_what_they_take_to_hold() {
+        let mut source = host();
+        let options = Options {
+            max_cmdline_bytes: 10_000,
+            ..Options::default()
+        };
+        let mut sampler = Sampler::new(facts(), options);
+        sample(&mut sampler, &source, 0);
+        // Little to read (128 bytes each), a good deal to hold (64
+        // arguments each).
+        for pid in 10..42 {
+            set_process(
+                &mut source,
+                Proc {
+                    pid,
+                    cmdline: &b"a\0".repeat(64),
+                    ..Proc::default()
+                },
+            );
+        }
+
+        let snapshot = sample(&mut sampler, &source, 1).unwrap();
+
+        // Read as bytes, all of them would have fit the budget, to be
+        // held in full and only then cut down. Three fit, and the fourth
+        // uses up what is left.
+        let read = snapshot
+            .processes
+            .iter()
+            .filter(|process| process.cmdline != ["\u{2026}"])
+            .count();
+        assert_eq!(read, 4);
+        let reason = collector(&snapshot, "proc").reason.clone().unwrap();
+        assert!(reason.starts_with("incomplete"), "{reason}");
     }
 
     #[test]

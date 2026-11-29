@@ -18,8 +18,9 @@ same records (a zstd-compressed minute of JSON, see
 ## What is known so far
 
 Short smoke runs (130 s each, 5 s interval, dev workstation, about 575
-processes and 192 cgroups, release build of the code as merged,
-`scripts/footprint.sh`; the third set in [T2](T2-footprint.md)):
+processes and 192 cgroups, release build, `scripts/footprint.sh`; the
+third set in [T2](T2-footprint.md), which says how far it is from the
+code as it is now):
 
 | | no history | segments | sqlite |
 |---|---|---|---|

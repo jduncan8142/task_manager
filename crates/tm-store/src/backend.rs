@@ -9,8 +9,8 @@ use std::io;
 
 use serde::Serialize;
 
-/// Largest payload a record may carry. A minute of snapshots from a very
-/// large host is a few megabytes compressed.
+/// Largest payload a record of any tier may carry. A minute of snapshots
+/// from a very large host is a few megabytes compressed.
 pub const MAX_RECORD_BYTES: usize = 64 << 20;
 
 /// What kind of data a record holds. Each tier has its own retention.
@@ -32,6 +32,19 @@ impl Tier {
             Tier::Full => "full",
             Tier::Rollup => "rollup",
             Tier::Events => "events",
+        }
+    }
+
+    /// Largest payload a record of this tier may carry. Neither written
+    /// nor read beyond it: a reader holds one payload at a time, and what
+    /// it holds should not depend on what a file claims to contain.
+    /// Summaries and events are small next to snapshots (at most about a
+    /// megabyte and ten megabytes before compression).
+    pub fn max_payload_bytes(self) -> usize {
+        match self {
+            Tier::Full => MAX_RECORD_BYTES,
+            Tier::Rollup => 4 << 20,
+            Tier::Events => 16 << 20,
         }
     }
 }
@@ -63,8 +76,27 @@ pub trait Backend {
     /// The record with the latest start at or before `at_ms`.
     fn latest_at(&self, tier: Tier, at_ms: u64) -> io::Result<Option<Record>>;
 
-    /// Records overlapping `from_ms..=to_ms`, oldest first.
-    fn range(&self, tier: Tier, from_ms: u64, to_ms: u64) -> io::Result<Vec<Record>>;
+    /// Hands `each` the records overlapping `from_ms..=to_ms`, in order of
+    /// their start, one at a time, until it returns false. One at a time
+    /// because a period can hold far more than fits in memory.
+    fn range(
+        &self,
+        tier: Tier,
+        from_ms: u64,
+        to_ms: u64,
+        each: &mut dyn FnMut(Record) -> io::Result<bool>,
+    ) -> io::Result<()>;
+
+    /// All records of [`Backend::range`] at once.
+    #[cfg(test)]
+    fn range_all(&self, tier: Tier, from_ms: u64, to_ms: u64) -> io::Result<Vec<Record>> {
+        let mut records = Vec::new();
+        self.range(tier, from_ms, to_ms, &mut |record| {
+            records.push(record);
+            Ok(true)
+        })?;
+        Ok(records)
+    }
 
     /// Removes records that ended before `before_ms`. A backend may keep
     /// some of them a little longer if it removes data in larger units.

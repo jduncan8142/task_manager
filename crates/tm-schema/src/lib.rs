@@ -74,7 +74,23 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 /// Size limits a writer applies to text that comes from the host. A reader of
 /// data from another machine cannot assume the writer applied them.
+///
+/// The limits on how many items a list holds are of another kind: the types
+/// here refuse to read a list that is longer, so that data from elsewhere
+/// cannot make a reader build more than it was meant to hold.
 pub mod limits {
+    /// Processes in a snapshot.
+    pub const MAX_PROCESSES: usize = 65_536;
+    /// Cgroups in a snapshot.
+    pub const MAX_CGROUPS: usize = 65_536;
+    /// Events in a snapshot: one for each cgroup, and a few for the host.
+    pub const MAX_SNAPSHOT_EVENTS: usize = MAX_CGROUPS + 64;
+    /// Logical CPUs.
+    pub const MAX_CPUS: usize = 8192;
+    /// Collectors reported on.
+    pub const MAX_COLLECTORS: usize = 64;
+    /// Processes, and cgroups, in a rollup.
+    pub const MAX_ROLLUP_ENTRIES: usize = 64;
     /// Process name. The kernel's own limit is 15 bytes.
     pub const MAX_NAME_CHARS: usize = 64;
     /// Cgroup path.
@@ -111,12 +127,14 @@ pub struct Snapshot {
     /// System-wide pressure stall information.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pressure: Option<Pressure>,
-    #[serde(default)]
+    /// At most [`limits::MAX_PROCESSES`].
+    #[serde(default, deserialize_with = "bounded::processes")]
     pub processes: Vec<Process>,
-    #[serde(default)]
+    /// At most [`limits::MAX_CGROUPS`].
+    #[serde(default, deserialize_with = "bounded::cgroups")]
     pub cgroups: Vec<Cgroup>,
     /// Discrete events observed during the window.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded::events")]
     pub events: Vec<Event>,
 }
 
@@ -139,6 +157,7 @@ pub struct HostInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Capabilities {
     pub mode: Mode,
+    #[serde(deserialize_with = "bounded::collectors")]
     pub collectors: Vec<CollectorStatus>,
 }
 
@@ -178,7 +197,7 @@ pub struct CpuStat {
     #[serde(serialize_with = "finite::required", deserialize_with = "finite::read")]
     pub usage: f64,
     /// The same fraction for each online logical CPU.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded::cpus")]
     pub per_cpu: Vec<CpuCore>,
     #[serde(serialize_with = "finite::required", deserialize_with = "finite::read")]
     pub load1: f64,
@@ -261,7 +280,7 @@ pub struct Process {
     /// Command line. Secret-looking arguments are masked when
     /// `cmdline_redacted` is set. Empty for kernel threads and when the
     /// command line cannot be read.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded::args")]
     pub cmdline: Vec<String>,
     /// True when the writer applied redaction to `cmdline` (whether or not
     /// anything matched). This is the writer's claim, and its rules may be
@@ -430,6 +449,81 @@ from_name!(Resource {
     "io" => Resource::Io,
     "irq" => Resource::Irq,
 });
+
+/// Lists that are read only up to a length (see [`limits`]).
+pub(crate) mod bounded {
+    use std::fmt;
+    use std::marker::PhantomData;
+
+    use serde::de::{Deserialize, Deserializer, Error, SeqAccess, Visitor};
+
+    use crate::limits;
+
+    struct Bounded<T> {
+        most: usize,
+        what: &'static str,
+        item: PhantomData<T>,
+    }
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Bounded<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            write!(formatter, "a list of at most {} {}", self.most, self.what)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Vec<T>, A::Error> {
+            // Grown as items arrive: the length a sender announces is not
+            // a reason to set memory aside.
+            let mut items = Vec::new();
+            while let Some(item) = list.next_element()? {
+                if items.len() >= self.most {
+                    return Err(A::Error::custom(format_args!(
+                        "more than {} {}",
+                        self.most, self.what
+                    )));
+                }
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+
+    fn read<'de, D, T>(deserializer: D, most: usize, what: &'static str) -> Result<Vec<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        deserializer.deserialize_seq(Bounded {
+            most,
+            what,
+            item: PhantomData,
+        })
+    }
+
+    macro_rules! lists {
+        ($($name:ident: $most:expr, $what:literal;)*) => {$(
+            pub fn $name<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+            where
+                D: Deserializer<'de>,
+                T: Deserialize<'de>,
+            {
+                read(deserializer, $most, $what)
+            }
+        )*};
+    }
+
+    lists! {
+        processes: limits::MAX_PROCESSES, "processes";
+        cgroups: limits::MAX_CGROUPS, "cgroups";
+        events: limits::MAX_SNAPSHOT_EVENTS, "events";
+        collectors: limits::MAX_COLLECTORS, "collectors";
+        cpus: limits::MAX_CPUS, "CPUs";
+        // One more than is kept: the mark that some were dropped.
+        args: limits::MAX_ARGS + 1, "arguments";
+        rollup_entries: limits::MAX_ROLLUP_ENTRIES, "entries";
+    }
+}
 
 /// Reads an event by hand instead of through serde's flattened, internally
 /// tagged machinery. That machinery accepts a number as the kind (a variant
@@ -974,6 +1068,34 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn lists_longer_than_a_reader_should_hold_are_refused() {
+        let with_args = |count: usize| {
+            let mut snapshot = serde_json::to_value(full()).unwrap();
+            snapshot["processes"][0]["cmdline"] = json!(vec![""; count]);
+            serde_json::from_value::<Snapshot>(snapshot)
+        };
+        // As many as a writer keeps, and the mark that there were more.
+        assert!(with_args(limits::MAX_ARGS + 1).is_ok());
+        let error = with_args(limits::MAX_ARGS + 2).unwrap_err().to_string();
+        assert!(error.contains("more than 65 arguments"), "{error}");
+
+        let mut rollup = serde_json::to_value(rollup()).unwrap();
+        rollup["cgroups"] = json!(vec![rollup["cgroups"][0].clone(); 65]);
+        let error = serde_json::from_value::<Rollup>(rollup).unwrap_err();
+        assert!(
+            error.to_string().contains("more than 64 entries"),
+            "{error}"
+        );
+
+        // Read from text too, where a list's length is not known ahead.
+        let mut snapshot = serde_json::to_value(bare()).unwrap();
+        snapshot["cpu"]["per_cpu"] = json!(vec![json!({"id": 0, "usage": 0.0}); 8193]);
+        let text = serde_json::to_string(&snapshot).unwrap();
+        let error = serde_json::from_str::<Snapshot>(&text).unwrap_err();
+        assert!(error.to_string().contains("more than 8192 CPUs"), "{error}");
     }
 
     #[test]

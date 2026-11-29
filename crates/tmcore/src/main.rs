@@ -105,8 +105,8 @@ fn events(args: &EventsArgs, since_ms: u64, until_ms: u64) -> io::Result<()> {
     }
     if log.truncated {
         missing.push(
-            "that period holds more events than are read at once; these are the earliest, \
-             and --since and --until choose a shorter period"
+            "that period holds more events than are read at once; these are the first of \
+             them, and --since and --until choose a shorter period"
                 .to_owned(),
         );
     }

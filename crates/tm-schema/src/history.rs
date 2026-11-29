@@ -5,7 +5,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{Snapshot, finite, from_name, open_string_enum};
+use crate::{Snapshot, bounded, finite, from_name, open_string_enum};
 
 /// Smallest, mean and largest value of a ratio over a window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -45,11 +45,11 @@ pub struct Rollup {
     pub pressure: RollupPressure,
     /// The processes that used the most CPU or held the most memory during
     /// the window, busiest first. Not every process.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded::rollup_entries")]
     pub processes: Vec<RollupProcess>,
     /// The cgroups that used the most CPU or memory, busiest first. The root
     /// cgroup is left out; the host figures cover it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded::rollup_entries")]
     pub cgroups: Vec<RollupCgroup>,
 }
 
@@ -76,7 +76,7 @@ pub struct RollupProcess {
     pub uid: u32,
     pub name: String,
     /// As last seen in the window; redacted if the snapshots were.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded::args")]
     pub cmdline: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cgroup: Option<String>,

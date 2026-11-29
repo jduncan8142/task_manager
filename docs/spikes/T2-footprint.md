@@ -3,7 +3,7 @@
 Date: 2026-11-28. Phase 1. Question from PLAN.md: can the core stay under
 about 15 MB of memory and 0.5% of one CPU at its default interval?
 
-**Answer so far: memory yes (about 4 MB sampling, 9 MB recording), CPU
+**Answer so far: memory yes (about 4 MB sampling, 8 to 9 MB recording), CPU
 not yet (0.6 to 0.8% at the 5 second default).**
 
 ## Setup
@@ -79,8 +79,10 @@ build measured twice differs by as much: single runs here vary by 10 to
 At the 5 s default, on a quiet machine. Three sets of runs. Between the
 first and the second, an hour apart, the recorder was changed to compress
 snapshots as they arrive instead of holding a minute of them. The third
-is of the code as merged, after the review rounds added the limits of ADR
-0004 (about 575 processes and 192 cgroups that day).
+was taken a day later, in the third review round, after the limits of ADR
+0004 were added (about 575 processes and 192 cgroups that day). The last
+changes of the review, to how events wait to be written and to what a
+command-line read is charged, came after it.
 
 | What | First set (150 s runs) | Second set (130 s runs) | Third set (130 s runs) |
 |---|---|---|---|
@@ -92,8 +94,8 @@ The sampling-only runs range from 0.61% to 0.79%,
 and in the second set recording came out cheaper than not recording. **The
 honest figure for the 5 s default is 0.6 to 0.8% of one core, recording or
 not**; these runs cannot resolve what recording adds. The 0.5% target is
-not met. Memory is steadier: recording costs about 5 MB more than
-sampling with segment files and 7 MB more with SQLite. Run from the
+not met. Memory is steadier: recording costs 4 to 5 MB more than
+sampling with segment files and about 7 MB more with SQLite. Run from the
 shipped unit's options at a 1 s interval, the recorder's whole cgroup
 peaked at 7.4 MB (the second set's build; not repeated since).
 

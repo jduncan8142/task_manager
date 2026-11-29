@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 /// Largest payload accepted after decompression. The writer ends a record
 /// well below this (see `MAX_CHUNK_BYTES`); it only stops a corrupt or
 /// hostile record from exhausting memory.
-pub const MAX_DECODED_BYTES: u64 = 256 << 20;
+pub const MAX_DECODED_BYTES: u64 = 64 << 20;
 
 const LEVEL: i32 = 3;
 /// Largest decompression window accepted: 2^24 bytes, 16 MiB.
@@ -71,6 +71,7 @@ pub fn encode<T: Serialize>(items: &[T]) -> io::Result<Vec<u8>> {
     writer.finish()
 }
 
+#[cfg(test)]
 pub fn decode<T: DeserializeOwned>(payload: &[u8]) -> io::Result<Vec<T>> {
     decode_within(payload, MAX_DECODED_BYTES).map(|(items, _)| items)
 }
@@ -78,6 +79,24 @@ pub fn decode<T: DeserializeOwned>(payload: &[u8]) -> io::Result<Vec<T>> {
 /// [`decode`] with the limit on the decompressed size given. Also returns
 /// that size.
 pub fn decode_within<T: DeserializeOwned>(payload: &[u8], limit: u64) -> io::Result<(Vec<T>, u64)> {
+    let text = decompress(payload, limit)?;
+    let items = lines(&text).map(parse).collect::<io::Result<_>>()?;
+    Ok((items, text.len() as u64))
+}
+
+/// The items of a decompressed record, each still as text.
+pub fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+}
+
+/// Reads one item.
+pub fn parse<T: DeserializeOwned>(line: &[u8]) -> io::Result<T> {
+    serde_json::from_slice(line).map_err(invalid)
+}
+
+/// The text of a record, if it is no more than `limit` bytes.
+pub fn decompress(payload: &[u8], limit: u64) -> io::Result<Vec<u8>> {
     // Whatever goes wrong here, the cause is the record's content.
     let mut text = Vec::new();
     let mut decoder = zstd::stream::Decoder::new(payload).map_err(invalid)?;
@@ -91,15 +110,10 @@ pub fn decode_within<T: DeserializeOwned>(payload: &[u8], limit: u64) -> io::Res
     if text.len() as u64 > limit {
         return Err(invalid("record is larger than the decoding limit"));
     }
-    let items = text
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_slice(line).map_err(invalid))
-        .collect::<io::Result<_>>()?;
-    Ok((items, text.len() as u64))
+    Ok(text)
 }
 
-fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+pub fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 

@@ -27,10 +27,10 @@ RestartSec=10
 # Stay out of the way of the work being observed.
 Nice=10
 IOSchedulingClass=idle
-# A ceiling far above normal use (about 10 MB), so a fault cannot eat the
-# machine, and above the most that a machine crowded on purpose has been
-# seen to cost (about 220 MB). Ignored if the memory controller is not
-# delegated to the user.
+# A ceiling far above normal use (under 10 MiB), so a fault cannot eat the
+# machine, and above what a machine crowded on purpose has been seen to
+# cost since the limits were last tightened (about 190 MiB; see ADR
+# 0004). Ignored if the memory controller is not delegated to the user.
 MemoryMax=384M
 
 # History holds command lines: owner-only files.

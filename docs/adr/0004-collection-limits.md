@@ -26,7 +26,10 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    start is the useful part.
 2. **A sample reads at most 8 MiB of command lines, and a snapshot holds
    at most that** (one option of the sampler). Reading and redacting are
-   what a long command line costs, and both stop at the budget. No more
+   what a long command line costs, and both stop at the budget. A read is
+   charged for its bytes or for what is kept of it, whichever is more:
+   64 arguments of one byte take 128 bytes to read and about 3 KB to
+   hold. No more
    than 16 KiB of one command line is read, four times what is kept of
    one, so a single process cannot use much of the budget; an argument the
    read stopped inside of is shown as an ellipsis, since half a secret is
@@ -59,7 +62,8 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    left for them, so one cgroup with a million children costs no more
    than the limit.
 4. **A snapshot holds at most 32,768 processes and 20,000 cgroups** (two
-   options of the sampler). Each costs a few hundred bytes however little
+   options of the sampler, which cannot be set above the 65,536 that the
+   schema's types accept when read). Each costs a few hundred bytes however little
    it says, and whoever may start processes or make cgroups decides how
    many there are. Past the limit the processes with the lowest pids and
    the cgroups nearest the root are kept, and the collector's status says
@@ -75,12 +79,17 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    one exception: a process or cgroup that is missing from a snapshot
    and back in a later one (a read that failed, a list cut at its limit)
    is counted from when it came back, unless it was among those leaders.
-6. **Events are bounded in a record and in an answer.** A record is ended
-   once it holds 16,384 events, because one snapshot can bring an event
-   for every cgroup, each with its path. A reader accepts 32 MiB of
-   events from one record and reads 64 MiB for one question; a period
-   that holds more is answered with its earliest events and an error
-   that says so.
+6. **Events are bounded in a record and in an answer.** No snapshot is
+   added to a record that already holds 16,384 events or 4 MiB of them,
+   because one snapshot can bring an event for every cgroup, each with
+   its path. A record so holds less than that and the events of one more
+   snapshot, about 10 MiB at the very most, and the events wait
+   compressed, like the snapshots. A reader accepts 32 MiB of events
+   from one record and 64 KiB for one event, and counts a record beyond
+   either as damaged. For one question it takes 64 MiB of events into
+   memory, counted as text or as held, whichever is more; a period that
+   holds more is answered with the events of the records that start
+   earliest and an error that says so.
 7. **OOM kills are settled from the leaves up.** What is known to have
    happened below a cgroup (its children's kills, and what they in turn
    know) is passed to its parent, and a cgroup owes its parent's view only
@@ -99,26 +108,31 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
   starts tens of thousands of processes or makes that many cgroups still
   costs the recorder memory. With 40,000 processes and 25,000 cgroups
   made up for the purpose (`crates/tmcore/tests/footprint.rs`, which
-  says how to run it), three runs of each case on the dev workstation
-  (release build, Rust 1.100) peaked at:
+  says how to run it), three or four runs of each case on the dev
+  workstation (release build, Rust 1.100) peaked at:
 
   | Case | Peak, MiB |
   |---|---|
-  | long command lines, nothing changing | 137 to 149 |
-  | long command lines, everything new at every sample | 120 to 140 |
-  | thousands of one-byte arguments, everything new | 129 to 162 |
-  | control characters, an OOM kill in every cgroup at every sample | 133 to 137 |
+  | 64 one-byte arguments each, nothing changing | 166 to 191 |
+  | 64 one-byte arguments each, everything new, a kill in every cgroup | 168 to 186 |
+  | long command lines, nothing changing | 137 to 166 |
+  | long command lines, everything new at every sample | 120 to 150 |
+  | thousands of one-byte arguments, everything new | 118 to 132 |
+  | control characters, an OOM kill in every cgroup at every sample | 135 to 138 |
   | 10,000 processes and 2,000 cgroups, everything new | 50 to 51 |
-  | a made-up desktop: 600 processes, 150 cgroups | 8 to 9 |
+  | a made-up desktop: 600 processes, 150 cgroups | 9 |
 
-  The spread is the allocator's, and it differs between machines: a
-  reviewer's runs of the previous commit ranged 116 to 174 MiB where
-  the same commit gave 104 to 137 here, and a harsher mix of the
-  reviewer's own, under a real 256 MiB limit, reached 207 to 223 MiB
-  without being killed (that was before events were bounded). Run here
-  in a scope with `MemoryMax=256M` and no swap, the four crowd cases
-  completed with the same peaks as without a limit. The shipped unit
-  allows 384 MB, to leave room for what was not tried.
+  These are one machine's figures. Run to run they vary with the
+  allocator, and other machines gave more: reviewers saw up to 188 MiB
+  for the third case where the same commit gave 149 here. They are the
+  process's own peak; a memory limit also counts what the kernel holds
+  on the process's behalf, which a reviewer saw add about a fifth. And
+  they are for cases someone thought of: the first two were added after
+  a reviewer found that many short arguments, which the budget then
+  charged only for the bytes read, took the recorder to 463 MiB and got
+  it killed under the unit's limit. Run here in scopes with
+  `MemoryMax=256M` and with `MemoryMax=384M`, no swap, the crowd cases
+  all completed. The shipped unit allows 384 MiB.
 - Remembering the redaction of identical command lines. With the budget in
   place it would only save CPU in the benign case of many identical
   workers, which is already cheap.

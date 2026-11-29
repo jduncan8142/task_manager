@@ -167,7 +167,7 @@ fn backends_store_and_find_records() {
         assert_eq!(latest(Tier::Rollup, 5000).as_deref(), Some(&b"rollup"[..]));
         assert_eq!(latest(Tier::Events, 5000), None);
 
-        let range = |from, to| backend.range(Tier::Full, from, to).unwrap();
+        let range = |from, to| backend.range_all(Tier::Full, from, to).unwrap();
         assert_eq!(payloads(&range(1500, 2100)), [b"one", b"two"]);
         assert_eq!(payloads(&range(1900, 1999)), [b"one"]);
         assert_eq!(payloads(&range(2900, 9000)), [b"two"]);
@@ -212,7 +212,7 @@ fn six_hours(kind: BackendKind) -> (TempDir, Box<dyn Backend>) {
 
 fn hours_left(backend: &dyn Backend) -> Vec<u8> {
     backend
-        .range(Tier::Full, 0, u64::MAX / 2)
+        .range_all(Tier::Full, 0, u64::MAX / 2)
         .unwrap()
         .iter()
         .map(|record| record.payload[0])
@@ -295,7 +295,7 @@ fn a_torn_frame_ends_a_segment_for_readers_and_is_cut_off_by_the_next_writer() {
     writer
         .append(Tier::Full, T0 + 4, T0 + 5, b"second")
         .unwrap();
-    let records = reader.range(Tier::Full, 0, u64::MAX).unwrap();
+    let records = reader.range_all(Tier::Full, 0, u64::MAX).unwrap();
     assert_eq!(payloads(&records), [&b"first"[..], b"second"]);
 }
 
@@ -552,6 +552,107 @@ fn a_question_about_more_events_than_are_read_at_once_gets_the_earliest_and_says
 }
 
 #[test]
+fn events_with_long_paths_end_a_record_by_their_size() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir, kind);
+        // Six snapshots in one minute, each with 500 kills in cgroups whose
+        // paths are as long as paths get: 2 MiB of events apiece.
+        let path = format!("/{}", "x".repeat(4090));
+        for second in [5, 10, 15, 20, 25, 30] {
+            let mut snapshot = snapshot(T0 + second * SECOND);
+            let event = Event {
+                at_ms: T0 + second * SECOND,
+                kind: EventKind::OomKill {
+                    cgroup: path.clone(),
+                },
+            };
+            snapshot.events = vec![event; 500];
+            store.record(snapshot).unwrap();
+        }
+        store.flush().unwrap();
+        let reader = reader(&dir);
+
+        let log = reader.events(T0, T0 + 60 * SECOND).unwrap();
+
+        // A record was ended once it held 4 MiB of them, after three
+        // snapshots, so none grew towards what a reader refuses, and none
+        // is taken for damaged.
+        assert_eq!(reader.stats().unwrap().events.records, 2);
+        assert_eq!((log.events.len(), log.damaged_records), (3000, 0));
+    });
+}
+
+#[test]
+fn an_event_longer_than_any_written_here_makes_its_record_damaged_not_read() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir, kind);
+        let mut snapshot = snapshot(T0 + 5 * SECOND);
+        snapshot.events.push(oom_kill(T0 + 5 * SECOND));
+        store.record(snapshot).unwrap();
+        store.flush().unwrap();
+        drop(store);
+        // A record from elsewhere: one event of a kind not known here,
+        // with a member that would take megabytes to read.
+        let padded = serde_json::json!({
+            "at_ms": T0 + 70 * SECOND,
+            "kind": "later",
+            "padding": vec![0; 40_000],
+        });
+        let payload = codec::encode(&[padded]).unwrap();
+        let mut backend = open_backend(&dir.path().join("history"), kind, true).unwrap();
+        backend
+            .append(Tier::Events, T0 + 70 * SECOND, T0 + 70 * SECOND, &payload)
+            .unwrap();
+        drop(backend);
+
+        let log = reader(&dir).events(T0, T0 + 120 * SECOND).unwrap();
+
+        assert_eq!((log.events.len(), log.damaged_records), (1, 1));
+    });
+}
+
+#[test]
+fn a_record_larger_than_its_tier_allows_is_neither_written_nor_read() {
+    let dir = TempDir::new().unwrap();
+    let mut backend = open_backend(dir.path(), BackendKind::Segments, true).unwrap();
+    backend.append(Tier::Events, T0, T0, b"small").unwrap();
+    let too_large = vec![0u8; Tier::Events.max_payload_bytes() + 1];
+    let refused = backend.append(Tier::Events, T0, T0, &too_large);
+    assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    drop(backend);
+    // A frame that claims such a payload, in a file that is mostly a hole:
+    // it takes no room on disk, and must take none in memory either.
+    let path = fs::read_dir(dir.path().join("events"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let mut header = Vec::new();
+    header.extend_from_slice(b"TMS1");
+    header.extend_from_slice(&(T0 + 1).to_le_bytes());
+    header.extend_from_slice(&(T0 + 1).to_le_bytes());
+    header.extend_from_slice(&(too_large.len() as u32).to_le_bytes());
+    file.write_all(&header).unwrap();
+    let len = file.metadata().unwrap().len();
+    file.set_len(len + too_large.len() as u64).unwrap();
+    drop(file);
+
+    let backend = open_backend(dir.path(), BackendKind::Segments, false).unwrap();
+
+    let found = backend.range_all(Tier::Events, 0, u64::MAX / 2).unwrap();
+    assert_eq!(payloads(&found), [b"small".as_slice()]);
+    let latest = backend
+        .latest_at(Tier::Events, T0 + SECOND)
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.payload, b"small");
+}
+
+#[test]
 fn events_can_be_queried_by_time() {
     each_backend(|kind| {
         let dir = TempDir::new().unwrap();
@@ -771,7 +872,7 @@ fn a_range_finds_records_filed_after_a_step_back_under_a_later_name() {
         .unwrap();
     assert_eq!(fs::read_dir(dir.path().join("full")).unwrap().count(), 2);
 
-    let found = backend.range(Tier::Full, minute(4), minute(6)).unwrap();
+    let found = backend.range_all(Tier::Full, minute(4), minute(6)).unwrap();
 
     assert_eq!(payloads(&found), [b"early".as_slice()]);
 }
@@ -1290,6 +1391,9 @@ impl CountedInFull {
 fn a_rollup_of_a_crowded_minute_is_what_counting_everything_gives() {
     let mut summary = rollup::Summary::default();
     let mut counted = CountedInFull::default();
+    // By path: sum and number of CPU readings, largest memory.
+    let mut cgroups_counted: std::collections::HashMap<String, (f64, u32, u64)> =
+        std::collections::HashMap::new();
     let samples = 30u32;
     for sample in 0..samples {
         let mut snapshot = snapshot(T0 + u64::from(sample) * 2 * SECOND);
@@ -1321,11 +1425,54 @@ fn a_rollup_of_a_crowded_minute_is_what_counting_everything_gives() {
             .collect();
         cgroups.extend((0..10).map(|n| cgroup(&format!("/steady-{n}"), Some(0.2), Some(1))));
         cgroups.extend((0..15).map(|n| cgroup(&format!("/late-{n}"), Some(late), Some(1))));
+        // A hundred that are there for one sample only: one of them busy,
+        // one of them large.
+        cgroups.extend((0..100u32).map(|n| {
+            let cpu = if n == 0 {
+                0.5 + f64::from(sample) / 1e3
+            } else {
+                0.01
+            };
+            let memory = if n == 1 {
+                1_000_000 + u64::from(sample)
+            } else {
+                2
+            };
+            cgroup(&format!("/brief-{sample}-{n}"), Some(cpu), Some(memory))
+        }));
         snapshot.cgroups = cgroups;
 
         summary.add(&snapshot);
         counted.add(&snapshot);
+        for cgroup in &snapshot.cgroups {
+            let seen = cgroups_counted.entry(cgroup.path.clone()).or_default();
+            seen.0 += cgroup.cpu.unwrap();
+            seen.1 += 1;
+            seen.2 = seen.2.max(cgroup.memory_current.unwrap());
+        }
     }
+    let mut rows: Vec<(String, f64, u64)> = cgroups_counted
+        .into_iter()
+        .map(|(path, (sum, readings, memory))| {
+            let mean = tm_schema::round_ratio(sum / f64::from(readings));
+            (path, mean, memory)
+        })
+        .collect();
+    let mut cgroups_leading = std::collections::BTreeMap::new();
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+    cgroups_leading.extend(
+        rows.iter()
+            .take(10)
+            .cloned()
+            .map(|row| (row.0, (row.1, row.2))),
+    );
+    rows.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    cgroups_leading.extend(
+        rows.iter()
+            .take(10)
+            .cloned()
+            .map(|row| (row.0, (row.1, row.2))),
+    );
 
     let rollup = summary.finish().unwrap();
 
@@ -1339,18 +1486,14 @@ fn a_rollup_of_a_crowded_minute_is_what_counting_everything_gives() {
     assert_eq!(rollup.processes[0].pid, 50);
     assert_eq!(rollup.processes[0].samples, 10);
     assert_eq!(rollup.processes[0].cmdline, ["proc50", "--flag"]);
-    // Two samples of hard work at the end do not outweigh a steady minute.
-    let by_cpu: Vec<&str> = rollup
+    // The same for cgroups, most of which had gone by the end.
+    let listed: std::collections::BTreeMap<String, (f64, u64)> = rollup
         .cgroups
         .iter()
-        .take(10)
-        .map(|c| c.path.as_str())
+        .map(|c| (c.path.clone(), (c.cpu_avg, c.memory_max)))
         .collect();
-    assert!(
-        by_cpu.iter().all(|path| path.starts_with("/steady-")),
-        "{by_cpu:?}"
-    );
-    assert!(rollup.cgroups.iter().take(10).all(|c| c.cpu_avg == 0.2));
+    assert_eq!(listed, cgroups_leading);
+    assert!(listed.keys().any(|path| path.starts_with("/brief-")));
 }
 
 #[test]
