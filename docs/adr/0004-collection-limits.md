@@ -44,8 +44,9 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    in JSON (a control character takes six bytes there), plus 48 bytes for
    each argument, which is about what an argument costs in memory however
    short it is. What `tmcore` prints is escaped further, for the terminal
-   it may go to, and can be larger than the budget for that reason. If the command lines known do not fit, the
-   longest are shortened until they do: whoever has the most to say gives
+   it may go to, and can be larger than the budget for that reason. If
+   the command lines known do not fit, the longest are shortened until
+   they do: whoever has the most to say gives
    way first. The same holds for what is remembered between samples.
    Whenever a command line shown is not a fresh and whole one for any of
    these reasons, the `proc` collector's status says the list is
@@ -60,9 +61,11 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    which is 256 bytes for each of 32,768 processes; on container hosts
    they run to about 200. When they do not fit, the longest are left
    out, of names as long as each other those of the higher pids, and no
-   more than it takes, so the same processes keep their names from one
-   sample to the next. A name cut short would be another cgroup's, so a
-   name goes whole. To leave out the longest they must first be read,
+   more than it takes, so that while the crowd stands the same processes
+   keep their names from one sample to the next. (When processes that
+   had names exit, those left out get theirs as they are next read,
+   which takes up to twelve samples.) A name cut short would be another
+   cgroup's, so a name goes whole. To leave out the longest they must first be read,
    and a crowd of processes each in a cgroup with a name of kilobytes
    would be a gigabyte held for a moment, so a sample also reads at most
    8 MiB of processes' cgroup names. Past that a process shows the name
@@ -140,8 +143,9 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
   no swap, the crowd cases all completed.
 
   These are one machine's figures for cases someone thought of, and
-  both of those matter. Other machines gave more, and not for the same
-  cases: on reviewers' machines, one commit earlier, single cases
+  both of those matter. Run to run they vary by tens of MiB with the
+  allocator, also where the table shows one figure. Other machines gave
+  more, and not for the same cases: on reviewers' machines, one commit earlier, single cases
   reached 214 MiB, everything hostile at once 225 MiB, and a run of
   1,700 samples that cycled through all of it 287 MiB, after which it
   stayed level. The last change before this version (room for 8 MiB of
@@ -161,7 +165,10 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
   the files under /proc and /sys that the recorder has looked at: with
   real processes a reviewer saw the count ride up to the limit, at 256
   and at 384 MiB, while the recorder's own memory stayed between 60 and
-  176 MiB. The kernel gives that memory back when the limit is reached,
+  176 MiB (one commit before the room for names grew; on the code as it
+  is, 14,000 real processes with long names took 185 to 194 MiB at 256,
+  384 and 512 MiB, and a run of 600 samples through everything hostile
+  settled at 231 MiB). The kernel gives that memory back when the limit is reached,
   and in some thirty such runs nothing was killed. Someone watching the
   service's memory will see it at its limit on a crowded machine; that
   is not a leak. The shipped unit allows 512 MiB.

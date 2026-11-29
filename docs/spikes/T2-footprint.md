@@ -4,9 +4,9 @@ Date: 2026-11-28. Phase 1. Question from PLAN.md: can the core stay under
 about 15 MB of memory and 0.5% of one CPU at its default interval?
 
 Memory figures in this write-up are resident set sizes in MiB (what
-`scripts/footprint.sh` prints, divided by 1024), written MB.
+`scripts/footprint.sh` prints, divided by 1024).
 
-**Answer so far: memory yes (about 4 MB sampling, 8 to 9 MB recording), CPU
+**Answer so far: memory yes (about 4 MiB sampling, 8 to 9 MiB recording), CPU
 not yet (0.6 to 0.8% at the 5 second default).**
 
 ## Setup
@@ -28,14 +28,14 @@ not yet (0.6 to 0.8% at the 5 second default).**
 
 | What | Interval | CPU (one core) | Memory |
 |---|---|---|---|
-| tmcore, first version | 5 s | 1.23% | 3.8 MB |
-| tmcore, first version | 2 s | 2.60% | 3.7 MB |
-| tmcore, first version | 1 s | 4.47% | 3.8 MB |
-| **tmcore, after the changes below** | **5 s** | **0.73%** | **4.1 MB** |
-| tmcore, after the changes below | 2 s | 1.83% | 4.0 MB |
-| tmcore, after the changes below | 1 s | 3.73% | 4.1 MB |
-| htop | 1.5 s (default) | 7.30% | 9.0 MB |
-| btop | 2 s (default) | 0.93% | 7.4 MB |
+| tmcore, first version | 5 s | 1.23% | 3.8 MiB |
+| tmcore, first version | 2 s | 2.60% | 3.7 MiB |
+| tmcore, first version | 1 s | 4.47% | 3.8 MiB |
+| **tmcore, after the changes below** | **5 s** | **0.73%** | **4.1 MiB** |
+| tmcore, after the changes below | 2 s | 1.83% | 4.0 MiB |
+| tmcore, after the changes below | 1 s | 3.73% | 4.1 MiB |
+| htop | 1.5 s (default) | 7.30% | 9.0 MiB |
+| btop | 2 s (default) | 0.93% | 7.4 MiB |
 
 One sample now costs about 37 ms of CPU, nearly all of it kernel time spent
 generating `/proc` and cgroup files. Per sample, the first version made about
@@ -56,7 +56,7 @@ listed in the order they were taken:
 | 1 s | 60 s | | | 4.12% |
 | 1 s, quiet machine | 30 s | earlier, final, final, earlier, twice | 3.87%, 2.87%, 2.83%, 2.83% | 3.17%, 2.90%, 3.03%, 2.90% |
 
-Memory was 3.9 to 4.1 MB throughout. A disk-image build unrelated to this
+Memory was 3.9 to 4.1 MiB throughout. A disk-image build unrelated to this
 project was running on the machine during the first three rows; the last
 row was taken after it finished.
 
@@ -90,18 +90,18 @@ and kept.
 
 | What | First set (150 s runs) | Second set (130 s runs) | Third set (130 s runs) |
 |---|---|---|---|
-| sampling only (`--no-store`) | 0.61% and 0.79%, 4.3 MB | 0.78%, 4.2 MB | 0.65%, 4.1 MB |
-| recording, segment files | 0.70%, 11.6 MB | 0.62%, 8.9 MB | 0.64%, 8.4 MB |
-| recording, SQLite | 0.81%, 14.5 MB | 0.66%, 11.6 MB | 0.64%, 10.9 MB |
+| sampling only (`--no-store`) | 0.61% and 0.79%, 4.3 MiB | 0.78%, 4.2 MiB | 0.65%, 4.1 MiB |
+| recording, segment files | 0.70%, 11.6 MiB | 0.62%, 8.9 MiB | 0.64%, 8.4 MiB |
+| recording, SQLite | 0.81%, 14.5 MiB | 0.66%, 11.6 MiB | 0.64%, 10.9 MiB |
 
 The sampling-only runs range from 0.61% to 0.79%,
 and in the second set recording came out cheaper than not recording. **The
 honest figure for the 5 s default is 0.6 to 0.8% of one core, recording or
 not**; these runs cannot resolve what recording adds. The 0.5% target is
-not met. Memory is steadier: recording costs 4 to 5 MB more than
-sampling with segment files and about 7 MB more with SQLite. Run from the
+not met. Memory is steadier: recording costs 4 to 5 MiB more than
+sampling with segment files and about 7 MiB more with SQLite. Run from the
 shipped unit's options at a 1 s interval, the recorder's whole cgroup
-peaked at 7.4 MB (the second set's build; not repeated since).
+peaked at 7.4 MiB (the second set's build; not repeated since).
 
 ## Where the time goes
 

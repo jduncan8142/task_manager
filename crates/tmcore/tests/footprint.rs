@@ -36,6 +36,13 @@ struct Made {
     /// Every process is in a cgroup of its own whose name is as long as
     /// names get, in characters of three bytes.
     long_cgroups: bool,
+    /// Every process is in a cgroup of its own with a name of 250 bytes,
+    /// which is as long as all of them can be and still be kept.
+    full_names: bool,
+    /// Every name and number is as long as it can be: process names of
+    /// control characters, counters of twenty digits, pressure reported
+    /// for every cgroup.
+    widest: bool,
     /// Every cgroup reports another OOM kill at each sample.
     kills: bool,
     /// The command line every process has.
@@ -72,24 +79,47 @@ impl Source for Made {
                     let (pid, file) = rest.split_once('/').ok_or_else(missing)?;
                     let pid: u32 = pid.parse().map_err(|_| missing())?;
                     match file {
+                        "stat" if self.widest => {
+                            let (name, most) = ("\u{1}".repeat(15), u64::MAX / 2);
+                            let ticks = most / 1_000_000;
+                            format!(
+                                "{pid} ({name}) R 1 {pid} {pid} 0 -1 0 0 0 0 0 {ticks} {ticks} 0 0 20 0 4000000000 0 {pid} {most} {most}"
+                            )
+                        }
                         "stat" => format!(
                             "{pid} (made{pid}) R 1 {pid} {pid} 0 -1 0 0 0 0 0 5 0 0 0 20 0 3 0 {pid} 1000000 256"
                         ),
+                        "io" if self.widest => {
+                            let most = u64::MAX - u64::from(pid);
+                            format!("rchar: 1\nread_bytes: {most}\nwrite_bytes: {most}\n")
+                        }
                         "status" => "Uid:\t1000\t1000\t0\t0\nGid:\t1000\t1000\t0\t0\n".to_owned(),
                         "cmdline" => return Ok(self.cmdline.clone()),
                         "cgroup" if self.long_cgroups => {
                             format!("0::/{}-{pid}\n", "\u{20ac}".repeat(4000))
+                        }
+                        "cgroup" if self.full_names => {
+                            format!("0::/{}-{pid:010}\n", "n".repeat(238))
                         }
                         "cgroup" => format!("0::/made.slice/{}-{pid}.scope\n", "n".repeat(24)),
                         "io" => "rchar: 1\nread_bytes: 5\nwrite_bytes: 6\n".to_owned(),
                         _ => return Err(missing()),
                     }
                 } else if let Some(rest) = path.strip_prefix("sys/fs/cgroup/") {
+                    let most = u64::MAX / 2;
                     match rest.rsplit('/').next() {
+                        Some("cpu.stat") if self.widest => format!("usage_usec {most}\n"),
+                        Some("pids.current") if self.widest => "4000000000\n".to_owned(),
+                        Some("memory.current" | "memory.max") if self.widest => format!("{most}\n"),
                         Some("cpu.stat") => "usage_usec 5\n".to_owned(),
                         Some("pids.current") => "7\n".to_owned(),
                         Some("memory.current") => "1048576\n".to_owned(),
                         Some("memory.max") => "max\n".to_owned(),
+                        Some(file) if self.widest && file.ends_with(".pressure") => {
+                            let line =
+                                "avg10=99.99 avg60=99.99 avg300=99.99 total=18446744073709551615";
+                            format!("some {line}\nfull {line}\n")
+                        }
                         Some("memory.events") => {
                             let kills = if self.kills {
                                 self.sample.load(Ordering::Relaxed)
@@ -178,6 +208,8 @@ fn machine(processes: u32, cgroups: u32, turnover: bool, cmdline: &[u8]) -> Made
         cgroups,
         turnover,
         long_cgroups: false,
+        full_names: false,
+        widest: false,
         kills: false,
         cmdline: cmdline.to_vec(),
         sample: AtomicU64::new(0),
@@ -255,6 +287,43 @@ fn crowd_of_short_arguments_turning_over() {
         "40000 processes, 25000 cgroups, 64 one-byte arguments, all new each sample, kills",
         machine,
     );
+}
+
+/// The largest snapshot the collector makes at its default limits has to
+/// fit a record, or it is kept as its summary and events only.
+#[test]
+#[ignore = "a measurement; see the top of the file"]
+fn largest_snapshot_fits_a_record() {
+    // Arguments of control characters, which take six bytes each written.
+    let cmdline = [vec![1u8; 500], vec![0]].concat().repeat(40);
+    let mut machine = machine(40_000, 25_000, false, &cmdline);
+    machine.full_names = true;
+    machine.widest = true;
+    machine.kills = true;
+    let facts = HostFacts {
+        clock_ticks_per_s: 100,
+        page_size: 4096,
+        arch: "x86_64".to_owned(),
+        mode: Mode::User,
+    };
+    let mut sampler = Sampler::new(facts, Options::default());
+    let mut largest = 0;
+    for sample in 0..4u64 {
+        machine.sample.store(sample, Ordering::Relaxed);
+        let wall_ms = 1_700_000_100_000 + sample * 5000;
+        let mono = Duration::from_secs(sample * 5);
+        if let Some(snapshot) = sampler.sample(&machine, wall_ms, mono).unwrap() {
+            let named = snapshot.processes.iter().filter(|p| p.cgroup.is_some());
+            assert_eq!(named.count(), snapshot.processes.len());
+            largest = largest.max(serde_json::to_vec(&snapshot).unwrap().len());
+        }
+    }
+    println!(
+        "largest snapshot: {:.1} MiB of JSON; a record holds {} MiB",
+        largest as f64 / f64::from(1 << 20),
+        tm_store::MAX_CHUNK_BYTES >> 20
+    );
+    assert!((largest as u64) < tm_store::MAX_CHUNK_BYTES);
 }
 
 #[test]

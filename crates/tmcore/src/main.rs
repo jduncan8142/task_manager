@@ -145,10 +145,13 @@ fn run(args: &RunArgs) -> io::Result<()> {
     let stop = stop_signal()?;
     let mut probe = Probe::new(args.redact);
     let mut due = Instant::now();
+    // Snapshots too large to keep in full, as last reported, and when.
+    let mut not_kept = (0, None::<Instant>);
     let outcome = loop {
         if let Err(error) = sample_once(&mut probe, store.as_mut(), args.jsonl) {
             break Err(error);
         }
+        report_not_kept(store.as_ref(), &mut not_kept);
         due += args.interval;
         let wait = due
             .checked_duration_since(Instant::now())
@@ -165,6 +168,26 @@ fn run(args: &RunArgs) -> io::Result<()> {
     };
     let flushed = store.as_mut().map_or(Ok(()), Store::flush);
     outcome.and(flushed)
+}
+
+/// Says on standard error, at most once a minute, that snapshots were too
+/// large to keep in full. Their absence from the history would otherwise
+/// look like data that has aged out.
+fn report_not_kept(store: Option<&Store>, reported: &mut (u64, Option<Instant>)) {
+    let Some(count) = store.map(Store::snapshots_not_kept) else {
+        return;
+    };
+    let quiet = reported
+        .1
+        .is_some_and(|at| at.elapsed() < Duration::from_secs(60));
+    if count > reported.0 && !quiet {
+        eprintln!(
+            "tmcore: {} snapshot(s) so far were too large to keep in full; \
+             their summaries and events were recorded",
+            count
+        );
+        *reported = (count, Some(Instant::now()));
+    }
 }
 
 fn sample_once(probe: &mut Probe, store: Option<&mut Store>, jsonl: bool) -> io::Result<()> {

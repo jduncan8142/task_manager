@@ -41,14 +41,15 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 - [x] Event log: OOM kills, PSI threshold crossings; `tmcore events`
 - [x] `tmcore run` records history; `tmcore query --at`; `tmcore history`
 - [x] systemd user unit for the recorder (`dist/systemd/user/tmcore.service`; shipped, not installed)
-- [ ] Phase 2 PR through the review gate and merged
+- [x] Phase 2 PR through the review gate and merged (seven rounds)
+- [x] Follow-up: a record of snapshots holds 60 MiB, above the largest snapshot the collector makes, and `tmcore run` says so when one is not kept
 - [ ] Store format spike (T1): 24h run with both formats, then decide and remove the loser (docs/spikes/T1-store-format.md). If SQLite goes, the minimum Rust version can go back to 1.88.
 - [ ] 24h recording shown to stay within the disk cap (phase exit criterion). A run at the defaults cannot show it, nor retention: it needs the extra recorders of item 4 in docs/spikes/T1-store-format.md
 - [x] Limits on what a crowded machine can cost the recorder: processes and cgroups per snapshot, rollup in the making, events per record and per answer, command-line reads (ADR 0004); measured with `crates/tmcore/tests/footprint.rs`
 - [x] Compress and summarize snapshots as they arrive instead of buffering a minute in memory (recorder uses 8 to 9 MiB, 4 MiB without history)
 - [x] Limits on what a reader takes into memory from a history directory: one record at a time, a size per kind of record, lists no longer than the schema allows (ADR 0003 item 2)
 - [ ] Carried from the reviews of the Phase 2 PR, none of them blocking:
-  - Tests still missing: each list limit of the schema beyond the three that are tested, and the sampler's clamp to them; the size limits per kind of record with SQLite on reading, and with either backend on decompressing (rollup 4 MiB, events 32 MiB, snapshots 64 MiB); the order of records that start at the same time; `tmcore events` cut short (message and exit status, at the command line); the open segment dropped after a failed write (needs a full disk); the ownership checks and the step-by-step directory creation (need a second user); a departed process that leads by memory only; rollup text "as last seen" with names that change; the flag for a cgroup name dropped from what is remembered
+  - Tests still missing: each list limit of the schema beyond the three that are tested, and the sampler's clamp to them; the size limits per kind of record with SQLite on reading, and with either backend on decompressing (rollup 4 MiB, events 32 MiB, snapshots 64 MiB); the order of records that start at the same time; `tmcore events` cut short (message and exit status, at the command line); the open segment dropped after a failed write (needs a full disk); the ownership checks and the step-by-step directory creation (need a second user); a departed process that leads by memory only; rollup text "as last seen" with names that change; that the largest snapshot fits a record is checked only by a measurement that is run by hand (`largest_snapshot_fits_a_record` in `crates/tmcore/tests/footprint.rs`)
   - Four `tmcore run` tests assume a sample takes well under a second and fail on a machine crowded with tens of thousands of processes
   - `tmcore events` and `tmcore query --at` build their whole output before printing it; streaming would halve what they hold
   - A reader still takes a few hundred MiB for a directory made to be expensive (figures in ADR 0003, under its consequences); a lower limit on decompressed snapshots and streaming output would bring that down
@@ -56,6 +57,9 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
   - A record larger than its kind allows is skipped by readers without being counted as damaged
   - `/proc/stat` is read up to 256 KiB and refused if cut short, which a machine with several thousand CPUs would reach: recording would stop there; and CPUs past 8,192 are dropped without the snapshot saying so
   - The list of pids is read whole before it is cut to the process limit (harmless short of millions of tasks)
+  - When processes that had cgroup names exit on a machine with more names than fit, those left out get theirs only as they are next read (up to twelve samples); putting them in the waiting line would do it at once
+  - The wording of `tmcore events` when an answer is cut short, and of the `proc` collector's reason when a snapshot is incomplete, changed during review without a note anywhere but the code
+  - A rollup does not say when the full snapshots of its minute were too large to keep; only the recorder's log does
 
 ## Phase 3 — API + remote
 - [ ] RAM ring buffer for live queries and subscribers

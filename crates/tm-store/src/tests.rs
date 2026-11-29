@@ -1075,6 +1075,8 @@ fn a_snapshot_too_large_for_any_record_is_summarized_only() {
     store.record(huge).unwrap();
     store.record(snapshot(T0 + 6 * SECOND)).unwrap();
     store.flush().unwrap();
+    // The store says how many it could not keep, for its user to report.
+    assert_eq!(store.snapshots_not_kept(), 1);
 
     let reader = reader(&dir);
     let stats = reader.stats().unwrap();

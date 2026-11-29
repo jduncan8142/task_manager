@@ -29,10 +29,14 @@ on-disk format to a spike.
    the same text, which is where the compression comes from (about 6 KB
    per snapshot on the dev workstation, against about 300 KB of JSON).
    Sizes are bounded on both sides. The writer adds no snapshot to a
-   record that holds 48 MiB of snapshots before compression, 16,384
-   events or 4 MiB of events, so a minute too large for one record
-   becomes several, and a single snapshot larger than 48 MiB is not kept
-   in full (its summary and events are). A reader takes one record into
+   record that would then hold 60 MiB of snapshots before compression,
+   or that holds 16,384 events or 4 MiB of events, so a minute too large
+   for one record becomes several. A single snapshot of 60 MiB or more is
+   not kept in full (its summary and events are, and `tmcore run` says so
+   on standard error, at most once a minute). The largest the collector
+   makes at its default limits is about 53 MiB, on a machine where every
+   name and number is as long as it can be; an ordinary one at every
+   limit makes about 42 MiB. A reader takes one record into
    memory at a time, and does not take what no writer here produces. It
    passes over a record of more than 64 MiB of snapshots, 4 MiB of a
    summary or 16 MiB of events as stored (without, so far, counting it

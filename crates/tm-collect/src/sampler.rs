@@ -23,6 +23,7 @@ const MAX_CGROUP_PATH_BYTES: usize = 4 << 20;
 /// a name of 256 bytes for each of the 32,768 processes a snapshot holds
 /// by default. Names in container hosts run to about 200 bytes.
 const MAX_PROCESS_CGROUP_BYTES: usize = 8 << 20;
+const _: () = assert!(MAX_PROCESS_CGROUP_BYTES == 256 * 32_768);
 /// Most bytes of processes' cgroup names read in one sample. A name can be
 /// 4,096 characters and whoever makes the cgroup chooses it, so the names
 /// of a crowd of processes are not all read and held before those that do
@@ -630,11 +631,10 @@ fn read_processes(
     pids.truncate(most);
     // In pid order, except that processes whose command line or cgroup
     // name could not be read for lack of budget come first, the longest
-    // wait first. A
-    // process that is read leaves the line. One that makes itself new
-    // again (by renaming itself, say) while it waits is read at the place
-    // it had, once, and joins at the end after that, so nobody is starved
-    // by those who use the budget up.
+    // wait first. A process that is read leaves the line. One that makes
+    // itself new again (by renaming itself, say) while it waits is read at
+    // the place it had, once, and joins at the end after that, so nobody
+    // is starved by those who use the budget up.
     pids.sort_by_key(|pid| {
         identities
             .get(pid)
@@ -2410,7 +2410,7 @@ mod tests {
         assert_eq!(last(&first), None);
         let reason = collector(&first, "proc").reason.clone().unwrap();
         assert!(reason.starts_with("incomplete"), "{reason}");
-        // Then it was among the first. The long names are what gives way
+        // At the next sample it is read. The long names are what gives way
         // in a snapshot, not this one.
         assert_eq!(last(&second).as_deref(), Some("/user.slice/app.scope"));
     }
@@ -2594,7 +2594,11 @@ mod tests {
         // the higher pids that go.
         let equal = vec![(40, 7), (40, 3), (40, 9), (40, 5)];
         assert_eq!(names_to_drop(equal.clone(), 100), [7, 9]);
-        assert_eq!(names_to_drop(equal, 39), [3, 5, 7, 9]);
+        assert_eq!(names_to_drop(equal.clone(), 39), [3, 5, 7, 9]);
+        // Names that fit exactly all stay, and with no room at all a
+        // process without a cgroup still loses nothing.
+        assert_eq!(names_to_drop(equal, 160), [0u32; 0]);
+        assert_eq!(names_to_drop(vec![(0, 1), (5, 2)], 0), [2]);
     }
 
     #[test]

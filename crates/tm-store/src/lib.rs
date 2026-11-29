@@ -71,11 +71,13 @@ const MAX_EVENT_QUERY_BYTES: u64 = 64 << 20;
 /// written here is about a megabyte at the very most.
 const MAX_ROLLUP_RECORD_BYTES: u64 = 4 << 20;
 /// Most uncompressed bytes of snapshots in one record. A minute that holds
-/// more is written as several records, and a single snapshot larger than
-/// this is not kept in full (its rollup and events are). Keeps what a
-/// reader must hold to decode a record inside its own limit of 64 MiB, and
-/// the compressed record inside the backend's.
-const MAX_CHUNK_BYTES: u64 = 48 << 20;
+/// more is written as several records, and a single snapshot as large as
+/// this is not kept in full (its rollup and events are, and
+/// [`Store::snapshots_not_kept`] counts it). Above the largest snapshot the
+/// collector makes at its default limits, which is about 53 MiB when
+/// every name and number on the machine is as long as it can be, and
+/// below what a reader accepts of one record, 64 MiB.
+pub const MAX_CHUNK_BYTES: u64 = 60 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -131,6 +133,9 @@ pub struct Store {
     config: Config,
     /// The record in progress.
     minute: Option<Minute>,
+    /// Snapshots too large for any record, of which only the summary and
+    /// the events were kept.
+    not_kept: u64,
     /// Held for as long as the store lives; the lock goes when it closes.
     _lock: File,
 }
@@ -184,6 +189,7 @@ impl Store {
             backend: open_backend(&config.dir, config.backend, true)?,
             config,
             minute: None,
+            not_kept: 0,
             _lock: lock,
         })
     }
@@ -207,7 +213,16 @@ impl Store {
             Some(minute) => minute,
             empty => empty.insert(Minute::new(number)?),
         };
-        minute.add(&snapshot, &json)
+        if !minute.add(&snapshot, &json)? {
+            self.not_kept += 1;
+        }
+        Ok(())
+    }
+
+    /// How many snapshots this store was given that were too large to keep
+    /// in full. Their summaries and events were recorded.
+    pub fn snapshots_not_kept(&self) -> u64 {
+        self.not_kept
     }
 
     /// Writes out the record in progress (snapshots, their rollup and their
@@ -306,7 +321,8 @@ impl Minute {
         })
     }
 
-    fn add(&mut self, snapshot: &Snapshot, json: &[u8]) -> io::Result<()> {
+    /// Adds a snapshot. Whether it was kept in full.
+    fn add(&mut self, snapshot: &Snapshot, json: &[u8]) -> io::Result<bool> {
         self.summary.add(snapshot);
         self.summary_samples += 1;
         for event in &snapshot.events {
@@ -314,12 +330,13 @@ impl Minute {
             self.events.push_json(&json)?;
         }
         // A snapshot too large for any record is summarized only.
-        if (json.len() as u64) < MAX_CHUNK_BYTES {
+        let fits = (json.len() as u64) < MAX_CHUNK_BYTES;
+        if fits {
             self.snapshots.push_json(json)?;
             let taken = snapshot.taken_at_ms;
             self.kept = (self.kept.0.min(taken), self.kept.1.max(taken));
         }
-        Ok(())
+        Ok(fits)
     }
 }
 
