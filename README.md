@@ -19,25 +19,36 @@ progress, and [docs/adr](docs/adr) for recorded decisions.
 
 ## Build
 
-Requires Rust 1.85 or newer.
+Developed and tested with Rust 1.100. The declared minimum is 1.88, which
+nothing checks yet.
 
 ```sh
 cargo build
 cargo run -p tmcore -- schema   # print the JSON Schema of the data model
-./scripts/ci.sh                 # fmt, clippy, tests, cargo-deny
 ```
 
 ## Development
 
-CI is local for now. Enable the pre-push hook once per clone so every push
-runs it:
+CI is local for now: `scripts/ci.sh` runs rustfmt, clippy, the tests and
+cargo-deny. It needs the `rustfmt` and `clippy` components and `cargo-deny`
+(tested with 0.22; `cargo install cargo-deny --locked`).
 
 ```sh
-git config core.hooksPath .githooks
+./scripts/ci.sh
+./scripts/install-hooks.sh   # once per clone: run CI before every push
 ```
 
-`scripts/ci.sh` needs `cargo-deny` (`cargo install cargo-deny --locked`).
+The hook refuses to push unless the working tree is clean and the commit
+being pushed is the one checked out, because that is what CI tested. It is
+copied into `.git/hooks` rather than enabled through `core.hooksPath`, so
+that checking out someone else's branch cannot activate hooks from it. Run
+the install script again when `scripts/hooks/pre-push` changes.
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+Copyright (C) 2026 the task_manager authors.
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version. It comes with no warranty. See [LICENSE](LICENSE).

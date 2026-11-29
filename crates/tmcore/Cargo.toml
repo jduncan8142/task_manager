@@ -13,3 +13,6 @@ workspace = true
 
 [dependencies]
 tm-schema = { path = "../tm-schema" }
+
+[dev-dependencies]
+serde_json = "1.0.154"

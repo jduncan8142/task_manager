@@ -1,6 +1,6 @@
 # Task Manager — Development Plan
 
-Status: v3, 2026-11-28. Phase 0 in progress. Names: `tmcore` (core), `tm` (cli/tui), `tm-gui`, `tm-mcp`, `tm-helper`; crates prefixed `tm-`. No clash with binaries installed or packaged on Ubuntu 26.04; crates.io availability not yet checked.
+Status: v4, 2026-11-28. Phase 0 in review. Names: `tmcore` (core), `tm` (cli/tui), `tm-gui`, `tm-mcp`, `tm-helper`; crates prefixed `tm-`. No clash with binaries installed or packaged on Ubuntu 26.04; On crates.io, `tm` and `tm-store` belong to unrelated projects (see open questions).
 
 ## 1. Goal
 
@@ -26,7 +26,8 @@ A Linux task manager that is easy to read at a glance, deep enough for real trou
 | MCP transport | stdio by default. Optional HTTP service mode for remote/cloud AI clients, off unless the user enables it |
 | Support floor | Kernel 5.10+. cgroup v2 is the target; cgroup v1 is best-effort. |
 | Test hardware | AMD iGPU (dev workstation), an NVIDIA box, a Raspberry Pi. No Intel GPU yet |
-| CI | Local only for now (`scripts/ci.sh` + pre-push hook). No GitHub Actions yet. |
+| CI | Local only for now (`scripts/ci.sh` + a pre-push hook installed by `scripts/install-hooks.sh`). No GitHub Actions yet. |
+| Unsafe code | Denied workspace-wide. A crate that needs it (eBPF helper, runtime loading of NVML) allows it explicitly at crate level. |
 
 Reference dev workstation: Ubuntu 26.04.1, kernel 7.0, KDE Plasma Wayland, cgroup v2, PSI enabled, systemd 259, Ryzen 9 6900HX, Radeon 680M, Rust 1.100. `unprivileged_bpf_disabled=2`, `ptrace_scope=1`, `perf_event_paranoid=4`, so eBPF and cross-user inspection need explicit privilege.
 
@@ -65,13 +66,13 @@ Principles:
 
 | # | Crate | Responsibility | Notes |
 |---|---|---|---|
-| C1 | `tm-schema` | Versioned data model: host, process, cgroup, unit, gpu, sensor, event, capability, query/response types | Additive changes within a major version. Generates JSON Schema. |
+| C1 | `tm-schema` | Versioned data model: host, process, cgroup, event, capability types. Unit, gpu and sensor types arrive with their collectors (phase 6), query/response types with the protocol (phase 3). | Version 0 is unstable; additive changes within a major version after that. Generates a JSON Schema that accepts the same additions. |
 | C2 | `tm-collect` | One collector per source behind a cargo feature and a runtime probe | See collector list below |
 | C3 | sampler (in `tmcore`) | Tiered schedule, on-demand detail, self-footprint budget and back-off under pressure | Proposed defaults: host 1s, processes/cgroups 5s recorded, slow items (SMART, fs usage) 60s. Live subscribers may request faster. To be tuned by measurement. |
 | C4 | `tm-store` | RAM ring buffer; on-disk full-res tier (24h) and rollup tier (7d); retention and hard size cap; event log | Format chosen by spike (section 7, T1) |
 | C5 | api (in `tmcore`) | Unix socket server, `--stdio` mode, request/response + subscribe stream, one-shot `tmcore query --json [--at T]` | v1 wire: newline-delimited JSON-RPC. Binary encoding negotiable later if measured overhead warrants. |
 | C6 | `tm-analyze` | "Why is it slow": PSI → responsible cgroups/units → processes → evidence. Deterministic, no LLM. | Library, used by core so every front end gets the same answer |
-| C7 | actions | Post-v1. Kill/renice/unit control through a polkit-gated one-shot helper, audit logged | API reserves the capability flag now |
+| C7 | actions | Post-v1. Kill/renice/unit control through a polkit-gated one-shot helper, audit logged | The protocol reserves a capability flag for actions when it lands (phase 3) |
 | C8 | `tm-helper` | Optional separate binary: eBPF per-process network and I/O latency, with CAP_BPF/CAP_PERFMON only | Installed and enabled explicitly |
 | C9 | `tm-export` | Sends rollups/events to an existing external time-series server, user-configured | Section 6 |
 
@@ -137,7 +138,7 @@ Non-systemd and container hosts: `systemd`/`journal` collectors report unavailab
 - Local socket in `$XDG_RUNTIME_DIR`, mode 0600, peer credentials checked. System mode: dedicated service user, narrow capabilities, systemd sandboxing (`NoNewPrivileges`, `ProtectSystem=strict`, etc.).
 - System-mode visibility is decided per caller from socket peer credentials (uid, gid, supplementary groups): full detail for processes the caller owns or whose group is one of the caller's groups; root sees everything; for all other processes only what `/proc` already exposes to that user.
 - Remote: recommend a dedicated key with a forced command (`command="tmcore --stdio"`) so the key cannot open a shell.
-- Input is untrusted: `/proc` text from remote hosts and process names/command lines are attacker-controllable. Parsers get fuzz targets; all strings are length-capped.
+- Input is untrusted: `/proc` text from remote hosts and process names/command lines are attacker-controllable. Parsers get fuzz targets, and collectors clip all strings to the limits published in `tm-schema`. A reader of snapshots from another host cannot assume the sender did so: it bounds sizes and counts itself, treats the hostname as a claim rather than an identity, and re-applies its own redaction (phase 3).
 - Redaction: secret-looking command-line arguments are masked before they reach history, export or MCP. On by default, configurable (patterns, per-sink override, off). Environment variables are never collected.
 - AI interface: process names and command lines can carry prompt-injection text. MCP returns structured fields and caps and escapes free text. Read-only in v1.
 - MCP HTTP mode is the largest attack surface in the project and is off by default. It binds to loopback, refuses to start without authentication configured, checks Host/Origin (DNS rebinding), rate-limits and logs every call. Reaching it from a cloud AI means the user deliberately puts a tunnel or reverse proxy in front, and process data then leaves the machine; turning redaction off for this mode needs a separate explicit setting.
@@ -147,7 +148,7 @@ Non-systemd and container hosts: `systemd`/`journal` collectors report unavailab
 
 ## 9. Phases
 
-Each phase ends with something usable and a measured footprint.
+Each phase ends with something usable. From phase 1 on, each also ends with a measured footprint.
 
 | Phase | Deliverable | Exit criteria |
 |---|---|---|
@@ -157,7 +158,7 @@ Each phase ends with something usable and a measured footprint.
 | 3 API + remote | Socket + stdio protocol, subscribe, capability handshake, `tm-client`, SSH, agentless probe, musl/aarch64 builds | Same query works local, over SSH, and against a host with nothing installed |
 | 4 CLI/TUI | `tm` | Live + time-scrub + multi-host in terminal |
 | 5 Analysis + MCP | `tm-analyze`, `tm-mcp` read-only: stdio first, HTTP mode after T7 | "Why was it slow at 14:05?" answered from CLI and from an MCP client with cited evidence |
-| 6 Depth | `systemd`, `gpu`, `hwmon`, `containers`, `journal`, `detail`, `tm-helper` | Each collector behind a feature, degrades cleanly; T4, T5 decided |
+| 6 Depth | `disk`, `net`, `systemd`, `gpu`, `hwmon`, `containers`, `journal`, `detail`, `tm-helper` | Each collector behind a feature, degrades cleanly; T4, T5 decided |
 | 7 Export | `tm-export`: stdout export, then first push sink (T8) | A week of rollups lands on the existing records server and backfills after a gap |
 | 8 GUI | Toolkit spike (T6), then `tm-gui` | Overview, process/app list, why-slow, time slider, host switcher on Plasma Wayland |
 | 9 Release | deb packages per component, static tarballs, docs, security review | Clean install on Ubuntu, a Pi, and Alpine |
@@ -167,7 +168,7 @@ Each phase ends with something usable and a measured footprint.
 
 1. Records server and protocol: unknown for now. Decide at phase 7; until then export stays behind the sink trait.
 2. Intel GPU: no test hardware, so Intel support ships untested until a box or a contributor turns up.
-3. crates.io availability of the `tm-*` crate names (only matters if publishing crates).
+3. Crate names: `tm` and `tm-store` are taken on crates.io by unrelated projects. Harmless while the crates are unpublished path dependencies (`publish = false`); rename before ever publishing, and never tell users to `cargo install tm`.
 4. When to move CI from local to GitHub Actions (needed before accepting outside contributions).
 
 Resolved 2026-11-28: names, license wording, hosting, records server is external, no-install tiers, redaction default, MCP transports, kernel floor 5.10, cgroup v1 best-effort, system-mode visibility rule, NVIDIA and Pi test hardware, local-only CI.

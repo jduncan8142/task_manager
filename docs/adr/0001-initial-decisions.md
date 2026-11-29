@@ -16,8 +16,9 @@ feeding several front ends, with history. PLAN.md has the full design.
    history store and JSON API. `tm` (CLI/TUI), `tm-gui` and `tm-mcp` are
    separate add-ons that talk to it through a shared client library. A system
    installs only what it needs; collectors are cargo features.
-2. **Rust**, for memory safety and a small footprint. `unsafe` is forbidden
-   workspace-wide; a crate that needs it (the eBPF helper) opts out explicitly.
+2. **Rust**, for memory safety and a small footprint. `unsafe` is denied
+   workspace-wide. A crate that needs it (the eBPF helper, runtime loading of
+   NVML) allows it explicitly at crate level.
 3. **GPL-3.0-or-later**, developed in public on GitHub. This allows reuse of
    GPL code from existing monitors.
 4. **Unprivileged by default.** The core runs as a user service. An optional
@@ -29,7 +30,8 @@ feeding several front ends, with history. PLAN.md has the full design.
 6. **Remote access over SSH only**, using the system `ssh(1)`:
    `ssh host tmcore --stdio`. The core never listens on the network. Hosts
    without the core are reached by an ephemeral static binary in the user's
-   cache directory, or by a probe that writes nothing to the host.
+   cache directory, or by a probe that writes nothing to the host. Remote
+   targets are x86_64 and ARM64, with or without systemd.
 7. **History**: 24 hours at full detail and 7 days of one-minute rollups on
    disk by default, configurable, with a hard size cap.
 8. **Long-term export** goes to an existing external time-series server that
@@ -45,10 +47,12 @@ feeding several front ends, with history. PLAN.md has the full design.
     v1 hosts get best-effort support without cgroup features.
 13. **The schema is the contract.** One versioned set of Rust types
     (`tm-schema`) defines the JSON output, the wire protocol payloads, the
-    MCP tool results and the history records. Changes within a major version
-    are additive only.
-14. **CI runs locally** for now (`scripts/ci.sh` and a pre-push hook), not on
-    GitHub Actions.
+    MCP tool results and the history records. Version 0 is unstable; from
+    version 1 on, changes within a major version are additive only. The types
+    need a self-describing encoding with named fields (JSON, CBOR,
+    MessagePack), which rules out positional formats such as postcard.
+14. **CI runs locally** for now (`scripts/ci.sh` and a pre-push hook copied
+    into `.git/hooks`), not on GitHub Actions.
 15. **The GUI toolkit is undecided.** It will be chosen by a measured spike
     when the GUI phase starts.
 
@@ -56,6 +60,13 @@ feeding several front ends, with history. PLAN.md has the full design.
 
 - The schema has to be designed early and changed carefully, since everything
   depends on it.
+- A component that only relays snapshots forwards the original JSON. Reading
+  into the typed model and writing it back would drop anything a newer
+  writer added.
+- Text in a snapshot (process names, command lines, cgroup paths, hostname)
+  is chosen by whatever runs on the host. The redaction flag on a command
+  line is the writer's claim; every sink applies its own redaction to data
+  it did not collect.
 - Parsers are kept separate from file readers so the same code can parse
   `/proc` text captured from a remote host. That text is untrusted input, so
   parsers get fuzz targets.

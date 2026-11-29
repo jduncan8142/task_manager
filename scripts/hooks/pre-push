@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Runs local CI before a push. Install with scripts/install-hooks.sh.
+#
+# CI checks the working tree, so the push is refused unless the tree is clean
+# and every commit being pushed is the one checked out.
+set -euo pipefail
+unset CDPATH
+
+root=$(git rev-parse --show-toplevel)
+if [ -n "$(git -C "$root" status --porcelain)" ]; then
+    echo "pre-push: the working tree is not clean; commit or stash first." >&2
+    exit 1
+fi
+
+head=$(git -C "$root" rev-parse HEAD)
+while read -r local_ref local_sha _remote_ref _remote_sha; do
+    # An all-zero id means a remote branch is being deleted.
+    if [[ "$local_sha" =~ ^0+$ ]]; then
+        continue
+    fi
+    if [ "$local_sha" != "$head" ]; then
+        echo "pre-push: $local_ref is not the checked-out commit; check it out and push from there." >&2
+        exit 1
+    fi
+done
+
+exec "$root/scripts/ci.sh"
