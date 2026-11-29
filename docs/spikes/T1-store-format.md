@@ -25,7 +25,7 @@ code as it is now):
 | | no history | segments | sqlite |
 |---|---|---|---|
 | CPU, share of one core | 0.65% | 0.64% | 0.64% |
-| Memory (RSS) | 4.1 MB | 8.4 MB | 10.9 MB |
+| Memory (RSS) | 4.1 MiB | 8.4 MiB | 10.9 MiB |
 | Binary size (stripped release, Rust 1.100) | | 2.2 MB | 4.3 MB |
 | `query --at` (1 and 2 minutes ago) | | about 10 ms | about 10 ms |
 

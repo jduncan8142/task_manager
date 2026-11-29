@@ -19,14 +19,15 @@ const MAX_CGROUP_DEPTH: usize = 64;
 /// Most bytes of cgroup paths in one snapshot's cgroup list. Whoever may
 /// make cgroups chooses their names, up to 255 bytes a level.
 const MAX_CGROUP_PATH_BYTES: usize = 4 << 20;
-/// Most bytes of cgroup names over all processes of a snapshot.
-const MAX_PROCESS_CGROUP_BYTES: usize = 1 << 20;
+/// Most bytes of cgroup names over all processes of a snapshot: room for
+/// a name of 256 bytes for each of the 32,768 processes a snapshot holds
+/// by default. Names in container hosts run to about 200 bytes.
+const MAX_PROCESS_CGROUP_BYTES: usize = 8 << 20;
 /// Most bytes of processes' cgroup names read in one sample. A name can be
 /// 4,096 characters and whoever makes the cgroup chooses it, so the names
-/// of a crowd of processes are not all read and held before the longest
-/// are left out. More than is kept, so that it is the long ones that go,
-/// not whoever was read last.
-const PROCESS_CGROUP_READ_BYTES: usize = 4 * MAX_PROCESS_CGROUP_BYTES;
+/// of a crowd of processes are not all read and held before those that do
+/// not fit are left out.
+const PROCESS_CGROUP_READ_BYTES: usize = MAX_PROCESS_CGROUP_BYTES;
 /// How much of a command line is read. Four times what is kept of one: the
 /// rest could only ever be dropped, and reading it is what a process with
 /// a huge command line would make everyone else pay for.
@@ -336,10 +337,12 @@ impl Sampler {
         let mut proc = status("proc", true, "");
         if cmdlines_cut {
             proc.reason = Some(format!(
-                "incomplete: there are more than {} processes, or some command lines \
-                 were not read afresh or were shortened, or cgroup names left out, to \
-                 keep within {} bytes per sample",
-                self.options.max_processes, self.options.max_cmdline_bytes
+                "incomplete: there are more than {} processes, or more than {} bytes of \
+                 command lines or {MAX_PROCESS_CGROUP_BYTES} bytes of cgroup names in a \
+                 sample: some command lines were shortened and some cgroup names left \
+                 out, or they are from an earlier sample",
+                self.options.max_processes.min(limits::MAX_PROCESSES),
+                self.options.max_cmdline_bytes
             ));
         }
         Capabilities {
@@ -548,20 +551,25 @@ fn cgroup_name_bytes(name: &Option<String>) -> usize {
     name.as_deref().map_or(0, parse::json_bytes)
 }
 
-/// Drops the longest cgroup names of processes until all are within
-/// `budget` bytes together. A name cut short would name another cgroup, so
-/// it goes whole. Whether any was dropped.
-fn fit_cgroup_names(mut names: Vec<&mut Option<String>>, budget: usize) -> bool {
-    let sizes = names.iter().map(|name| cgroup_name_bytes(name)).collect();
-    let Some(allowance) = allowance(sizes, budget) else {
-        return false;
-    };
-    for name in &mut names {
-        if cgroup_name_bytes(name) > allowance {
-            **name = None;
-        }
-    }
-    true
+/// Which processes' cgroup names to leave out so that the rest are within
+/// `budget` bytes together: the longest, and of those as long as each
+/// other the higher pids, and no more of them than it takes. A name cut
+/// short would name another cgroup, so it goes whole. Given the size of
+/// each name with its pid.
+fn names_to_drop(mut names: Vec<(usize, u32)>, budget: usize) -> Vec<u32> {
+    names.sort_unstable();
+    let mut left = budget;
+    let kept = names
+        .iter()
+        .take_while(|(size, _)| {
+            let fits = *size <= left;
+            if fits {
+                left -= size;
+            }
+            fits
+        })
+        .count();
+    names[kept..].iter().map(|(_, pid)| *pid).collect()
 }
 
 /// Keeps what is remembered between samples within the budgets, marking
@@ -579,16 +587,14 @@ fn fit_identities(identities: &mut HashMap<u32, Identity>, cmdline_budget: usize
             }
         }
     }
-    let sizes = identities
-        .values()
-        .map(|identity| cgroup_name_bytes(&identity.cgroup))
+    let names = identities
+        .iter()
+        .map(|(pid, identity)| (cgroup_name_bytes(&identity.cgroup), *pid))
         .collect();
-    if let Some(allowance) = allowance(sizes, MAX_PROCESS_CGROUP_BYTES) {
-        for identity in identities.values_mut() {
-            if cgroup_name_bytes(&identity.cgroup) > allowance {
-                identity.cgroup = None;
-                identity.text_cut = true;
-            }
+    for pid in names_to_drop(names, MAX_PROCESS_CGROUP_BYTES) {
+        if let Some(identity) = identities.get_mut(&pid) {
+            identity.cgroup = None;
+            identity.text_cut = true;
         }
     }
 }
@@ -597,7 +603,8 @@ fn fit_identities(identities: &mut HashMap<u32, Identity>, cmdline_budget: usize
 struct ProcessList {
     processes: Vec<Process>,
     counters: HashMap<u32, ProcCounters>,
-    /// Whether some command lines were not read, the budget being spent.
+    /// Whether the list is cut, or some command line or cgroup name in it
+    /// is shortened, left out or from an earlier sample.
     cmdlines_cut: bool,
 }
 
@@ -621,8 +628,9 @@ fn read_processes(
     let most = context.options.max_processes.min(limits::MAX_PROCESSES);
     let too_many = pids.len() > most;
     pids.truncate(most);
-    // In pid order, except that processes whose command line could not be
-    // read for lack of budget come first, the longest wait first. A
+    // In pid order, except that processes whose command line or cgroup
+    // name could not be read for lack of budget come first, the longest
+    // wait first. A
     // process that is read leaves the line. One that makes itself new
     // again (by renaming itself, say) while it waits is read at the place
     // it had, once, and joins at the end after that, so nobody is starved
@@ -652,8 +660,13 @@ fn read_processes(
     fit_identities(identities, budget);
     let shown = processes.iter_mut().map(|process| &mut process.cmdline);
     let mut cmdlines_cut = too_many | fit_command_lines(shown.collect(), budget);
-    let shown = processes.iter_mut().map(|process| &mut process.cgroup);
-    cmdlines_cut |= fit_cgroup_names(shown.collect(), MAX_PROCESS_CGROUP_BYTES);
+    // The cgroup names are copied only now, when those that do not fit
+    // have gone: a crowd's are not held twice in the meantime.
+    for process in &mut processes {
+        process.cgroup = identities
+            .get(&process.pid)
+            .and_then(|identity| identity.cgroup.clone());
+    }
     cmdlines_cut |= identities
         .values()
         .any(|identity| identity.cmdline_pending.is_some() || identity.text_cut);
@@ -759,7 +772,8 @@ fn read_process(
         cpu: cpu_fraction,
         cpu_time_us: ticks_to(stat.cpu_ticks, 1_000_000, ticks_per_s),
         rss: stat.rss_pages.saturating_mul(context.facts.page_size),
-        cgroup: identity.cgroup,
+        // Filled in once it is known which names fit.
+        cgroup: None,
         io,
     };
     let counters = ProcCounters {
@@ -2568,18 +2582,123 @@ mod tests {
     }
 
     #[test]
-    fn cgroup_names_of_processes_that_do_not_fit_are_dropped_longest_first() {
-        let mut short = Some("/a".to_owned());
-        let mut long = Some("/".to_owned() + &"x".repeat(100));
-        let mut none = None;
+    fn of_cgroup_names_that_do_not_fit_only_as_many_go_as_it_takes() {
+        // All fit: none goes.
+        assert_eq!(
+            names_to_drop(vec![(2, 1), (101, 2), (0, 3)], 200),
+            [0u32; 0]
+        );
+        // The long one goes and the short one stays.
+        assert_eq!(names_to_drop(vec![(2, 1), (101, 2), (0, 3)], 50), [2]);
+        // Of names as long as each other, as many stay as fit, and it is
+        // the higher pids that go.
+        let equal = vec![(40, 7), (40, 3), (40, 9), (40, 5)];
+        assert_eq!(names_to_drop(equal.clone(), 100), [7, 9]);
+        assert_eq!(names_to_drop(equal, 39), [3, 5, 7, 9]);
+    }
 
-        assert!(!fit_cgroup_names(
-            vec![&mut short, &mut long, &mut none],
-            200
-        ));
-        assert!(fit_cgroup_names(vec![&mut short, &mut long, &mut none], 50));
+    #[test]
+    fn a_large_machine_keeps_the_cgroup_names_that_fit_and_the_same_ones_each_time() {
+        let mut source = host();
+        let mut sampler = Sampler::new(facts(), Options::default());
+        sample(&mut sampler, &source, 0);
+        // More names than fit a snapshot, all as long as each other.
+        let long = "x".repeat(4000);
+        let size = long.len() + 6;
+        let fit = MAX_PROCESS_CGROUP_BYTES / size;
+        let crowd = fit + 150;
+        for pid in 10_000..10_000 + crowd as u32 {
+            set_process(
+                &mut source,
+                Proc {
+                    pid,
+                    ..Proc::default()
+                },
+            );
+            source.insert(&format!("proc/{pid}/cgroup"), format!("0::/{long}{pid}\n"));
+        }
+        let named = |second: u64, sampler: &mut Sampler| -> Vec<u32> {
+            let snapshot = sample(sampler, &source, second).unwrap();
+            assert!(collector(&snapshot, "proc").reason.is_some());
+            let named = snapshot.processes.iter().filter(|p| p.cgroup.is_some());
+            named.map(|process| process.pid).collect()
+        };
 
-        assert_eq!((short.as_deref(), long, none), (Some("/a"), None, None));
+        // The first sample reads as many as its budget allows; from the
+        // second, all have been read and those that fit are shown.
+        named(1, &mut sampler);
+        let second = named(2, &mut sampler);
+        let later: Vec<Vec<u32>> = (3..16).map(|at| named(at, &mut sampler)).collect();
+
+        // As many as fit, not none; the lowest pids; and the same ones at
+        // every sample, also as names are read again in their turn.
+        let lowest: Vec<u32> = (10_000..10_000 + fit as u32).collect();
+        assert_eq!(second, lowest);
+        assert!(later.iter().all(|pids| *pids == lowest));
+    }
+
+    #[test]
+    fn a_process_waiting_for_its_cgroup_name_shows_the_one_it_had_if_it_is_the_same_process() {
+        let mut source = host();
+        let options = Options {
+            // Everything is read again at every sample.
+            identity_refresh: 1,
+            ..Options::default()
+        };
+        let mut sampler = Sampler::new(facts(), options);
+        for pid in [60_000, 60_001] {
+            set_process(
+                &mut source,
+                Proc {
+                    pid,
+                    ..Proc::default()
+                },
+            );
+            source.insert(&format!("proc/{pid}/cgroup"), "0::/before\n");
+        }
+        sample(&mut sampler, &source, 0);
+        sample(&mut sampler, &source, 1);
+        // A crowd with lower pids uses up the budget for reading names.
+        // Meanwhile one process has moved to another cgroup, and the pid
+        // of the other now belongs to a new process.
+        let long = "x".repeat(4000);
+        let crowd = PROCESS_CGROUP_READ_BYTES / long.len() + 50;
+        for pid in 100..100 + crowd as u32 {
+            set_process(
+                &mut source,
+                Proc {
+                    pid,
+                    ..Proc::default()
+                },
+            );
+            source.insert(&format!("proc/{pid}/cgroup"), format!("0::/{long}{pid}\n"));
+        }
+        source.insert("proc/60000/cgroup", "0::/after\n");
+        set_process(
+            &mut source,
+            Proc {
+                pid: 60_001,
+                start_ticks: 9_999_999,
+                ..Proc::default()
+            },
+        );
+        source.insert("proc/60001/cgroup", "0::/after\n");
+        let shown = |snapshot: &Snapshot, pid: u32| {
+            let process = snapshot.processes.iter().find(|p| p.pid == pid).unwrap();
+            process.cgroup.clone()
+        };
+
+        let waiting = sample(&mut sampler, &source, 2).unwrap();
+        let read = sample(&mut sampler, &source, 3).unwrap();
+
+        // The name it had, said to be possibly out of date; and for the
+        // new process no name, not its predecessor's.
+        assert_eq!(shown(&waiting, 60_000).as_deref(), Some("/before"));
+        assert_eq!(shown(&waiting, 60_001), None);
+        assert!(collector(&waiting, "proc").reason.is_some());
+        // Both were then at the head of the line.
+        assert_eq!(shown(&read, 60_000).as_deref(), Some("/after"));
+        assert_eq!(shown(&read, 60_001).as_deref(), Some("/after"));
     }
 
     #[test]

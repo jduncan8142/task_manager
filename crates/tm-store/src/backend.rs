@@ -39,7 +39,7 @@ impl Tier {
     /// nor read beyond it: a reader holds one payload at a time, and what
     /// it holds should not depend on what a file claims to contain.
     /// Summaries and events are small next to snapshots (at most about a
-    /// megabyte and ten megabytes before compression).
+    /// megabyte and eleven megabytes before compression).
     pub fn max_payload_bytes(self) -> usize {
         match self {
             Tier::Full => MAX_RECORD_BYTES,

@@ -14,7 +14,7 @@
 //! a limit holds, run a case under that limit:
 //!
 //! ```text
-//! systemd-run --user --scope -p MemoryMax=384M -p MemorySwapMax=0 <test binary> --ignored --nocapture --exact crowd_standing
+//! systemd-run --user --scope -p MemoryMax=512M -p MemorySwapMax=0 <test binary> --ignored --nocapture --exact crowd_standing
 //! ```
 //! The figures are in `docs/adr/0004-collection-limits.md`.
 

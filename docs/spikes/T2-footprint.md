@@ -84,8 +84,9 @@ first and the second, an hour apart, the recorder was changed to compress
 snapshots as they arrive instead of holding a minute of them. The third
 was taken a day later, in the third review round, after the limits of ADR
 0004 were added (about 575 processes and 192 cgroups that day). The last
-changes of the review, to how events wait to be written and to what a
-command-line read is charged, came after it.
+changes of the review came after it: how events wait to be written, what
+a command-line read is charged, and how processes' cgroup names are read
+and kept.
 
 | What | First set (150 s runs) | Second set (130 s runs) | Third set (130 s runs) |
 |---|---|---|---|

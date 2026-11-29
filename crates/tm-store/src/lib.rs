@@ -62,9 +62,10 @@ const MAX_EVENT_RECORD_BYTES: u64 = 32 << 20;
 /// Longest event a reader accepts, as written. An event names one cgroup,
 /// whose path is at most 4,096 characters of at most six bytes each.
 const MAX_EVENT_LINE_BYTES: usize = 64 << 10;
-/// How much one query for events takes into memory: the events' text, or
-/// what they take once read if that is more. Past this the answer is cut
-/// short and says so.
+/// How much of events one query counts: the events' text, or what they
+/// take once read if that is more. Past this the answer is cut short and
+/// says so. What is in memory is about twice the count (the record being
+/// read, and each event's own allocation).
 const MAX_EVENT_QUERY_BYTES: u64 = 64 << 20;
 /// Most decompressed bytes of one rollup record that a reader accepts. One
 /// written here is about a megabyte at the very most.

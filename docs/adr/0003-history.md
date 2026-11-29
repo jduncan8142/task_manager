@@ -146,9 +146,9 @@ on-disk format to a spike.
   sampling alone, and it does not grow with a shorter interval. It does
   grow with the size of a snapshot, which ADR
   [0004](0004-collection-limits.md) bounds: on a machine made to look as
-  large as is read at all, the recorder peaked between 118 and 191 MiB
-  here and up to 214 MiB elsewhere (the figures and their spread are in
-  that ADR). The shipped unit allows 384 MiB.
+  large as is read at all, the recorder peaked between 127 and 211 MiB
+  here and at up to 287 MiB elsewhere (the figures, and what they do and
+  do not cover, are in that ADR). The shipped unit allows 512 MiB.
 - Up to a minute of history is lost if the recorder is killed without a
   chance to flush (SIGKILL, the OOM killer), or loses power.
 - If a write fails (a full disk), what was not written of that minute is
@@ -177,11 +177,12 @@ on-disk format to a spike.
 - A directory made to be expensive costs a reader more than its size.
   Before the limits in item 2, a reviewer made `tmcore events` use
   1.5 GiB with a directory of 112 KB and `tmcore query --at` 2.3 GiB
-  with one of 40 KB. With them, the same reviewer's worst were 307 MiB
-  for `tmcore query --at` (a snapshot at every list limit, 172 KB on
-  disk) and 208 MiB for `tmcore events` (two million tiny records,
-  128 MB on disk); nothing grew with what a file claimed to hold
-  instead of what it held.
+  with one of 40 KB. With them, reviewers' worst were 335 MiB for
+  `tmcore query --at`, and 396 MiB with `--pretty` (a snapshot at every
+  list limit, 6 KB on disk), and 259 MiB for `tmcore events` (176 KB on
+  disk); nothing grew with what a file claimed to hold instead of what
+  it held. A record at the limit on decompressed size could cost more
+  than the first figure; that was not tried.
 - SQLite does not return freed pages to the filesystem, so the database
   file stays at its high-water mark, plus a write-ahead log that is cut
   back to 8 MiB after each checkpoint; the cap counts pages in use.
