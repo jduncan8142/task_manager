@@ -57,7 +57,7 @@ fn query(args: &QueryArgs) -> io::Result<()> {
     } else {
         serde_json::to_string(&snapshot)
     };
-    print_line(&json.map_err(io::Error::other)?)
+    print_line(&terminal_safe(json.map_err(io::Error::other)?))
 }
 
 /// Prints a snapshot per interval until the reader goes away or sampling
@@ -67,10 +67,11 @@ fn run(args: &RunArgs) -> io::Result<()> {
     let mut due = Instant::now();
     loop {
         if let Some(snapshot) = probe.sample()? {
-            let mut line = serde_json::to_vec(&snapshot).map_err(io::Error::other)?;
-            line.push(b'\n');
+            let json = serde_json::to_string(&snapshot).map_err(io::Error::other)?;
+            let mut line = terminal_safe(json);
+            line.push('\n');
             let mut out = io::stdout().lock();
-            out.write_all(&line)?;
+            out.write_all(line.as_bytes())?;
             out.flush()?;
         }
         due += args.interval;
@@ -131,6 +132,42 @@ fn print_line(text: &str) -> io::Result<()> {
     writeln!(out, "{text}")
 }
 
+/// Whether a character can change what a terminal shows beyond its own
+/// place: the C1 controls and DEL, and the characters that reorder or hide
+/// text. (serde_json already escapes the C0 controls.)
+fn steers_terminal(c: char) -> bool {
+    matches!(
+        c,
+        '\u{7f}'..='\u{9f}'
+            | '\u{61c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// Rewrites such characters in serialized JSON as `\uXXXX` escapes. Process
+/// names and command lines are chosen by whoever runs the process, and the
+/// output is often read in a terminal. The JSON means the same: outside
+/// strings it is ASCII, so these only occur inside them, where the escape
+/// is the same character.
+fn terminal_safe(json: String) -> String {
+    if !json.contains(steers_terminal) {
+        return json;
+    }
+    let mut safe = String::with_capacity(json.len() + 16);
+    for c in json.chars() {
+        if steers_terminal(c) {
+            // All of them are in the basic plane: one escape each.
+            safe.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            safe.push(c);
+        }
+    }
+    safe
+}
+
 /// Reports a command-line mistake. Exit status 2, like most Unix tools.
 fn usage_error(message: &str) -> ExitCode {
     // stderr may be closed; there is nowhere left to report that.
@@ -155,4 +192,28 @@ fn printable(text: &str) -> String {
                 .chain((!c.is_control()).then_some(c))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_steering_characters_are_escaped_in_json() {
+        let name = "a\u{9b}31mb\u{202e}c\u{7f}d\u{2066}e\u{feff}f é 名";
+        let json = serde_json::to_string(name).unwrap();
+
+        let safe = terminal_safe(json);
+
+        assert_eq!(safe, r#""a\u009b31mb\u202ec\u007fd\u2066e\ufefff é 名""#);
+        // It is the same string to a JSON reader.
+        assert_eq!(serde_json::from_str::<String>(&safe).unwrap(), name);
+    }
+
+    #[test]
+    fn ordinary_json_is_left_alone() {
+        let json = r#"{"name":"bash","cmdline":["bash","-c","echo \u001b[31m é"]}"#;
+
+        assert_eq!(terminal_safe(json.to_owned()), json);
+    }
 }

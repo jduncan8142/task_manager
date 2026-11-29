@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::ops::Bound;
+use std::path::{Component, Path, PathBuf};
 
 /// Largest file a collector reads; longer content is truncated. The kernel
 /// files of interest are far smaller, so the cap only bounds memory when a
@@ -28,6 +29,11 @@ pub trait Source {
 }
 
 /// The filesystem of the machine this process runs on.
+///
+/// Meant for trees whose content the kernel generates (`/proc`, `/sys`).
+/// Reading follows symbolic links, as it must for files like
+/// `/etc/os-release`, so pointing it with [`LocalFs::with_root`] at a
+/// directory someone else can write to would let them redirect reads.
 #[derive(Debug, Clone)]
 pub struct LocalFs {
     root: PathBuf,
@@ -42,6 +48,22 @@ impl LocalFs {
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
+
+    /// The location of `path` below the root. Refuses a path that would
+    /// leave it: an absolute one, or one with `..` in it.
+    fn locate(&self, path: &str) -> io::Result<PathBuf> {
+        let inside = Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)));
+        if inside {
+            Ok(self.root.join(path))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path leaves the source's root",
+            ))
+        }
+    }
 }
 
 impl Default for LocalFs {
@@ -52,7 +74,7 @@ impl Default for LocalFs {
 
 impl Source for LocalFs {
     fn read(&self, path: &str) -> io::Result<Vec<u8>> {
-        let file = fs::File::open(self.root.join(path))?;
+        let file = fs::File::open(self.locate(path)?)?;
         // Sized so that a typical kernel file arrives in one read call;
         // starting empty costs two extra system calls per file.
         let mut content = Vec::with_capacity(4096);
@@ -62,13 +84,15 @@ impl Source for LocalFs {
 
     fn dirs(&self, path: &str) -> io::Result<Vec<String>> {
         let mut names = Vec::new();
-        for entry in fs::read_dir(self.root.join(path))? {
+        for entry in fs::read_dir(self.locate(path)?)? {
             let entry = entry?;
-            // Symlinks are not followed, so a walk cannot leave the tree.
-            if entry.file_type()?.is_dir()
-                && let Ok(name) = entry.file_name().into_string()
-            {
-                names.push(name);
+            // Links to directories are not listed, so a walk stays in the
+            // tree it started in.
+            if entry.file_type()?.is_dir() {
+                // A name that is not UTF-8 is listed in lossy form: it shows
+                // that the directory exists, though nothing in it can then
+                // be read.
+                names.push(entry.file_name().to_string_lossy().into_owned());
             }
         }
         Ok(names)
@@ -111,12 +135,15 @@ impl Source for MemSource {
         let prefix = format!("{path}/");
         let mut exists = false;
         let mut names = BTreeSet::new();
-        for file in self.files.keys() {
-            if let Some(rest) = file.strip_prefix(&prefix) {
-                exists = true;
-                if let Some((dir, _)) = rest.split_once('/') {
-                    names.insert(dir.to_owned());
-                }
+        // Keys are sorted, so everything below `path` is one contiguous run.
+        let below = self
+            .files
+            .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+            .take_while(|(file, _)| file.starts_with(&prefix));
+        for (file, _) in below {
+            exists = true;
+            if let Some((dir, _)) = file[prefix.len()..].split_once('/') {
+                names.insert(dir.to_owned());
             }
         }
         if exists {
@@ -149,6 +176,23 @@ mod tests {
             source.dirs("sys").unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn local_paths_cannot_leave_the_root() {
+        let source = LocalFs::with_root("/proc");
+
+        assert!(source.read("self/stat").is_ok());
+        for path in [
+            "/etc/hostname",
+            "../etc/hostname",
+            "self/../../etc/hostname",
+            "./self",
+        ] {
+            let error = source.read(path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{path}");
+            assert!(source.dirs(path).is_err(), "{path}");
+        }
     }
 
     #[test]

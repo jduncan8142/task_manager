@@ -9,14 +9,31 @@
 //!   `--env=DB_PASSWORD=x`, `--set=db.password=x`
 //! - a header: `Authorization: Bearer x`, `--header=X-Api-Key: x`
 //! - form or query data: `user=bob&password=x`, `https://host/?token=x`
+//! - a quoted name and its value, as in JSON: `{"password": "x"}`
 //! - the user part of a URL: `scheme://user:x@host`, `scheme://x@host`
 //! - `user:password` after `-u`, `--user` or `--proxy-user`
 //! - all of the above inside a command line passed as one argument, as to
 //!   `sh -c`
 //!
-//! It cannot recognise a secret passed as a bare positional argument, glued
-//! to a short option (`-pSECRET`), or as a value that begins with a dash.
-//! It errs towards masking too much.
+//! A few programs take a secret under an option whose name says nothing.
+//! Those it knows by name: `sshpass -p`, `docker login -p` (and `podman`,
+//! `nerdctl`), `redis-cli -a`, and `-pSECRET` for the `mysql` and `mariadb`
+//! clients.
+//!
+//! What it cannot recognise:
+//!
+//! - a secret passed as a bare positional argument (`login hunter2`)
+//! - a secret glued to a short option, or under an uninformative option,
+//!   of any program not listed above
+//! - a secret under a name that does not say so (`--pin`, `--otp`, `-k`)
+//! - a value that looks like an option itself: one starting with `--`, or
+//!   a dash and one letter
+//! - a URL user part with no colon that contains a `/`
+//! - a secret in a file, in the environment or on standard input, which
+//!   never appears on a command line at all (and is the better place)
+//!
+//! It errs towards masking too much, so a harmless value under a
+//! secret-sounding name is hidden too.
 
 /// What a masked value is replaced with.
 pub const MASK: &str = "***";
@@ -45,9 +62,73 @@ const SECRET_WORDS: &[&str] = &[
 ];
 
 /// Short words that mark a secret only as the last word of a name:
-/// `--db-pass`, `MYSQL_PWD`, `--api-key`, but not `--key-file` or
-/// `--pass-through`.
-const SECRET_LAST_WORDS: &[&str] = &["pass", "pwd", "pw", "key", "auth", "sig"];
+/// `--api-key`, `GH_PAT`, but not `--key-file`.
+const SECRET_LAST_WORDS: &[&str] = &["pw", "key", "auth", "sig", "pat"];
+
+/// Endings that mark a secret on the last word of a name: `--db-pass`,
+/// `--dbpass`, `MYSQL_PWD`, but not `--pass-through`.
+const SECRET_LAST_ENDINGS: &[&str] = &["pass", "pwd"];
+
+/// Words with one of those endings that are not secrets.
+const NOT_SECRET_WORDS: &[&str] = &["bypass", "compass"];
+
+/// A program that takes a secret under an option whose name says nothing.
+struct Program {
+    names: &'static [&'static str],
+    /// The option counts only after this argument (a subcommand).
+    after: Option<&'static str>,
+    option: &'static str,
+    /// The secret may be the argument after the option.
+    separate: bool,
+    /// The secret may be glued to the option.
+    glued: bool,
+    /// The program's own options end at the first argument that is not
+    /// one; the rest is another program's command line.
+    wraps: bool,
+}
+
+const PROGRAMS: &[Program] = &[
+    Program {
+        names: &["sshpass"],
+        after: None,
+        option: "-p",
+        separate: true,
+        glued: true,
+        wraps: true,
+    },
+    Program {
+        names: &["docker", "podman", "nerdctl"],
+        after: Some("login"),
+        option: "-p",
+        separate: true,
+        glued: true,
+        wraps: false,
+    },
+    Program {
+        names: &["redis-cli", "valkey-cli"],
+        after: None,
+        option: "-a",
+        separate: true,
+        glued: false,
+        wraps: false,
+    },
+    // `-p` on its own asks for the password; what follows is not it.
+    Program {
+        names: &[
+            "mysql",
+            "mysqldump",
+            "mysqladmin",
+            "mariadb",
+            "mariadb-dump",
+            "mariadb-admin",
+        ],
+        after: None,
+        option: "-p",
+        separate: false,
+        glued: true,
+        wraps: false,
+    },
+];
 
 /// Options whose value has the form `user:password`.
 const USER_OPTIONS: &[&str] = &["-u", "--user", "--proxy-user"];
@@ -90,7 +171,19 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
     let mut out: Vec<String> = Vec::new();
     let mut next = Next::Ordinary;
     let mut swallowing: Option<Until> = None;
+    // The known program whose options are being read, and whether its
+    // subcommand, if it needs one, has been seen.
+    let mut program: Option<(&Program, bool)> = None;
     for item in items {
+        // A quoted name and value can contain spaces, so this has to see
+        // the argument whole. The words of a command line already were.
+        let unquoted;
+        let item = if words {
+            item
+        } else {
+            unquoted = mask_quoted_pairs(item);
+            unquoted.as_str()
+        };
         if let Some(until) = swallowing {
             // Still inside a value that has already been replaced by a mask.
             if let Until::Quote(quote) = until
@@ -104,8 +197,13 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
             out.push(String::new());
             continue;
         }
+        if words && item.is_empty() {
+            // A run of spaces. Whatever is expected next is still expected.
+            out.push(String::new());
+            continue;
+        }
         match std::mem::replace(&mut next, Next::Ordinary) {
-            Next::Secret if !item.starts_with('-') => {
+            Next::Secret if !is_option(item) => {
                 if words {
                     swallowing = open_quote(item).map(Until::Quote);
                 }
@@ -119,6 +217,37 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
                 }
             }
             _ => {}
+        }
+        match program {
+            None => {
+                let name = item.rsplit('/').next().unwrap_or(item);
+                program = PROGRAMS
+                    .iter()
+                    .find(|program| program.names.contains(&name))
+                    .map(|program| (program, program.after.is_none()));
+            }
+            Some((known, false)) => {
+                if known.after == Some(item) {
+                    program = Some((known, true));
+                }
+            }
+            Some((known, true)) => {
+                if known.separate && item == known.option {
+                    next = Next::Secret;
+                    program = None;
+                    out.push(item.to_owned());
+                    continue;
+                }
+                if known.glued && item.len() > known.option.len() && item.starts_with(known.option)
+                {
+                    program = None;
+                    out.push(format!("{}{MASK}", known.option));
+                    continue;
+                }
+                if known.wraps && !item.starts_with('-') {
+                    program = None;
+                }
+            }
         }
         if !words && item.contains(' ') {
             // A whole command line in one argument, as given to `sh -c`, or
@@ -204,6 +333,15 @@ fn redact_word(word: &str, next: &mut Next, nesting: usize) -> (String, Option<U
     (text, None)
 }
 
+/// Whether a secret option's "value" is really the next option: `--name`,
+/// or a dash and one letter. Anything else after a secret option is taken
+/// as its value, including a value that starts with a dash.
+fn is_option(item: &str) -> bool {
+    let bytes = item.as_bytes();
+    item.starts_with("--")
+        || (bytes.len() == 2 && bytes[0] == b'-' && bytes[1].is_ascii_alphabetic())
+}
+
 /// The quote character `text` opens and does not close.
 fn open_quote(text: &str) -> Option<char> {
     let quote = text.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
@@ -225,9 +363,18 @@ fn is_secret_name(name: &str) -> bool {
     words
         .iter()
         .any(|word| SECRET_WORDS.iter().any(|secret| word.ends_with(secret)))
-        || words
-            .last()
-            .is_some_and(|last| SECRET_LAST_WORDS.contains(&last.as_str()))
+        || words.last().is_some_and(|last| {
+            // A public key is the one kind that is not a secret.
+            let public_key = last == "key"
+                && words
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|before| before == "public");
+            (SECRET_LAST_WORDS.contains(&last.as_str()) && !public_key)
+                || (SECRET_LAST_ENDINGS.iter().any(|end| last.ends_with(end))
+                    && !NOT_SECRET_WORDS.contains(&last.as_str()))
+        })
 }
 
 /// The lowercase words of a name, split at anything that is not a letter or
@@ -259,18 +406,103 @@ fn mask_user_password(arg: &str) -> Option<String> {
         .then(|| format!("{user}:{MASK}"))
 }
 
-/// `name=value&name=value`, as in form data or a URL query string, where a
-/// name is secret.
+/// The ways a quote is written: plain, or escaped inside another string.
+const QUOTES: [&str; 3] = ["\\\"", "\"", "'"];
+
+/// `"name": "value"` where the name is secret, as in JSON given to
+/// `curl -d`. The value may also be a number or a bare word.
+fn mask_quoted_pairs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let opening = QUOTES
+            .iter()
+            .filter_map(|quote| rest.find(quote).map(|at| (at, *quote)))
+            .min_by_key(|(at, _)| *at);
+        let Some((at, quote)) = opening else {
+            break;
+        };
+        let name_start = at + quote.len();
+        let name_end = rest[name_start..]
+            .find(quote)
+            .map(|len| name_start + len)
+            .filter(|end| is_name(&rest[name_start..*end]));
+        let Some(name_end) = name_end else {
+            // Not the start of a quoted name. Look again after this quote.
+            out.push_str(&rest[..name_start]);
+            rest = &rest[name_start..];
+            continue;
+        };
+        let after_name = name_end + quote.len();
+        let value = rest[after_name..]
+            .trim_start()
+            .strip_prefix(':')
+            .map(str::trim_start)
+            .filter(|_| is_secret_name(&rest[name_start..name_end]));
+        let Some(value) = value else {
+            out.push_str(&rest[..after_name]);
+            rest = &rest[after_name..];
+            continue;
+        };
+        out.push_str(&rest[..rest.len() - value.len()]);
+        rest = value;
+        if value.is_empty() || value.starts_with(['{', '[']) {
+            // Nothing to mask, or names of its own inside.
+            continue;
+        }
+        match QUOTES.iter().find(|quote| value.starts_with(**quote)) {
+            Some(quote) => {
+                let inside = &value[quote.len()..];
+                let end = closing_quote(inside, quote);
+                out.push_str(quote);
+                // An empty string is left to say that it is empty.
+                if end != Some(0) {
+                    out.push_str(MASK);
+                }
+                // Never closed: the value is everything that is left.
+                rest = end.map_or("", |end| &inside[end..]);
+            }
+            None => {
+                out.push_str(MASK);
+                let end = value
+                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']'))
+                    .unwrap_or(value.len());
+                rest = &value[end..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where the quote that closes a string is, given the text after the one
+/// that opened it.
+fn closing_quote(inside: &str, quote: &str) -> Option<usize> {
+    if quote != "\"" {
+        return inside.find(quote);
+    }
+    // In a plain double-quoted string, a backslash escapes what follows.
+    let mut escaped = false;
+    inside.char_indices().find_map(|(at, c)| {
+        let closes = c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        closes.then_some(at)
+    })
+}
+
+/// `name=value&name=value`, as in form data or a URL query string or
+/// fragment, where a name is secret.
 fn mask_pairs(text: &mut String) {
-    if !text.contains(['&', '?']) {
+    if !text.contains(['&', '?', '#']) {
         return;
     }
     let mut changed = false;
     let pairs: Vec<String> = text
         .split('&')
         .map(|piece| {
-            // The first pair of a query string follows the '?'.
-            let (head, pair) = match piece.rfind('?') {
+            // The first pair follows the '?' of a query string or the '#'
+            // of a fragment.
+            let (head, pair) = match piece.rfind(['?', '#']) {
                 Some(mark) => piece.split_at(mark + 1),
                 None => ("", piece),
             };
@@ -297,20 +529,39 @@ fn mask_url_userinfo(text: &mut String) {
     let mut searched = 0;
     while let Some(found) = text[searched..].find("://") {
         let authority_start = searched + found + 3;
-        let authority_len = text[authority_start..]
-            .find(['/', '?', '#', ' '])
-            .unwrap_or(text.len() - authority_start);
-        let authority = &text[authority_start..authority_start + authority_len];
         searched = authority_start;
-        let Some(at) = authority.rfind('@') else {
-            continue;
+        let rest = &text[authority_start..];
+        let authority = &rest[..rest.find(['/', '?', '#', ' ']).unwrap_or(rest.len())];
+        let secret = match authority.rfind('@') {
+            Some(at) => {
+                let start = authority[..at].find(':').map_or(0, |colon| colon + 1);
+                Some(start..at)
+            }
+            None => unescaped_password(rest, authority),
         };
-        let secret_start = match authority[..at].find(':') {
-            Some(colon) => colon + 1,
-            None => 0,
-        };
-        text.replace_range(authority_start + secret_start..authority_start + at, MASK);
+        if let Some(secret) = secret {
+            text.replace_range(
+                authority_start + secret.start..authority_start + secret.end,
+                MASK,
+            );
+        }
     }
+}
+
+/// A password that contains `/`, `?` or `#` without escaping them, which
+/// cuts the authority short: `scheme://user:pa/ss@host`. Taken to be one
+/// when what follows the colon is not a port and an `@` comes later.
+fn unescaped_password(rest: &str, authority: &str) -> Option<std::ops::Range<usize>> {
+    let colon = authority.find(':')?;
+    let port = &authority[colon + 1..];
+    if authority.starts_with('[') || port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // This URL ends at a space, or where another one starts.
+    let url = &rest[..rest.find(' ').unwrap_or(rest.len())];
+    let url = &url[..url.find("://").unwrap_or(url.len())];
+    let at = url.rfind('@')?;
+    Some(colon + 1..at)
 }
 
 #[cfg(test)]
@@ -358,6 +609,18 @@ mod tests {
             redacted(&["app", "--password", "--verbose", "file"]),
             ["app", "--password", "--verbose", "file"]
         );
+        assert_eq!(
+            redacted(&["app", "--password", "-v", "file"]),
+            ["app", "--password", "-v", "file"]
+        );
+    }
+
+    #[test]
+    fn a_value_may_start_with_a_dash() {
+        assert_eq!(
+            redacted(&["app", "--password", "-hunter2", "--token", "-1", "x"]),
+            ["app", "--password", "***", "--token", "***", "x"]
+        );
     }
 
     #[test]
@@ -377,6 +640,10 @@ mod tests {
             "--auth",
             "aws_secret_access_key",
             "oauth2Token",
+            "--dbpass",
+            "DBPWD",
+            "GH_PAT",
+            "--pat",
         ] {
             assert_eq!(
                 one(&format!("{name}=value")),
@@ -396,6 +663,12 @@ mod tests {
             "--secrets-dir",
             "--signal",
             "monkey_count",
+            "--bypass",
+            "--compass",
+            "--trial-public-key",
+            "publicKey",
+            "--pattern",
+            "--path",
         ] {
             assert_eq!(
                 one(&format!("{name}=value")),
@@ -491,6 +764,108 @@ mod tests {
             one("env DB_PASSWORD=x psql postgres://bob:pw@db/app"),
             "env DB_PASSWORD=*** psql postgres://bob:***@db/app"
         );
+        // A connection string is a command line of assignments.
+        assert_eq!(
+            redacted(&["psql", "host=db user=bob password=hunter2"]),
+            ["psql", "host=db user=bob password=***"]
+        );
+        // Extra spaces do not push the value out from under its option.
+        assert_eq!(
+            one("mysql --password  hunter2  -h db"),
+            "mysql --password  ***  -h db"
+        );
+    }
+
+    #[test]
+    fn masks_secret_values_in_json() {
+        assert_eq!(
+            redacted(&["curl", "-d", r#"{"user":"bob","password":"hunter2"}"#]),
+            ["curl", "-d", r#"{"user":"bob","password":"***"}"#]
+        );
+        assert_eq!(
+            one(r#"{"password": "two words, a } and \" too", "n": 1}"#),
+            r#"{"password": "***", "n": 1}"#
+        );
+        assert_eq!(
+            one(r#"{"auth": {"token": "abc", "ttl": 60}, "pin_key": 1234}"#),
+            r#"{"auth": {"token": "***", "ttl": 60}, "pin_key": ***}"#
+        );
+        assert_eq!(one("{'api_key': 'abc'}"), "{'api_key': '***'}");
+        // Inside a command line passed as one argument, escaped or not.
+        assert_eq!(
+            one(r#"curl -d '{"token":"a b"}' https://example.com/x"#),
+            r#"curl -d '{"token":"***"}' https://example.com/x"#
+        );
+        assert_eq!(
+            one(r#"curl -d "{\"token\":\"abc\"}" https://example.com/x"#),
+            r#"curl -d "{\"token\":\"***\"}" https://example.com/x"#
+        );
+        // A value that never closes is masked to the end.
+        assert_eq!(one(r#"{"password":"hunter2"#), r#"{"password":"***"#);
+        // Stray quotes before the pair do not hide it.
+        assert_eq!(
+            one(r#"it's {"password":"x"} isn't it"#),
+            r#"it's {"password":"***"} isn't it"#
+        );
+        // A secret word as a value, or with no value, changes nothing.
+        let plain = r#"{"kind":"password","token":"","note":"the token is elsewhere"}"#;
+        assert_eq!(one(plain), plain);
+    }
+
+    #[test]
+    fn masks_secrets_under_options_of_known_programs() {
+        assert_eq!(
+            redacted(&["sshpass", "-p", "hunter2", "ssh", "-p", "2222", "host"]),
+            ["sshpass", "-p", "***", "ssh", "-p", "2222", "host"]
+        );
+        assert_eq!(
+            redacted(&["/usr/bin/sshpass", "-phunter2", "ssh", "host"]),
+            ["/usr/bin/sshpass", "-p***", "ssh", "host"]
+        );
+        // -f names a file; the -p after the wrapped command is ssh's port.
+        assert_eq!(
+            redacted(&["sshpass", "-f", "file", "ssh", "-p", "2222", "host"]),
+            ["sshpass", "-f", "file", "ssh", "-p", "2222", "host"]
+        );
+        assert_eq!(
+            redacted(&["docker", "login", "-u", "bob", "-p", "hunter2", "ghcr.io"]),
+            ["docker", "login", "-u", "bob", "-p", "***", "ghcr.io"]
+        );
+        // Without the subcommand, -p is a port mapping.
+        assert_eq!(
+            redacted(&["docker", "run", "-p", "8080:80", "nginx"]),
+            ["docker", "run", "-p", "8080:80", "nginx"]
+        );
+        assert_eq!(
+            redacted(&["redis-cli", "-h", "db", "-a", "hunter2", "-p", "6379"]),
+            ["redis-cli", "-h", "db", "-a", "***", "-p", "6379"]
+        );
+        assert_eq!(
+            redacted(&["mysql", "-uroot", "-phunter2", "-P", "3306", "app"]),
+            ["mysql", "-uroot", "-p***", "-P", "3306", "app"]
+        );
+        // -p alone prompts; the next argument is the database.
+        assert_eq!(
+            redacted(&["mysqldump", "-p", "app"]),
+            ["mysqldump", "-p", "app"]
+        );
+        // Behind another program, and inside a command line.
+        assert_eq!(
+            redacted(&[
+                "sudo", "-u", "deploy", "sshpass", "-p", "hunter2", "ssh", "host"
+            ]),
+            [
+                "sudo", "-u", "deploy", "sshpass", "-p", "***", "ssh", "host"
+            ]
+        );
+        assert_eq!(
+            redacted(&[
+                "sh",
+                "-c",
+                "sshpass -p 'two words' ssh host && mysql -phunter2"
+            ]),
+            ["sh", "-c", "sshpass -p ***' ssh host && mysql -p***"]
+        );
     }
 
     #[test]
@@ -515,6 +890,31 @@ mod tests {
     }
 
     #[test]
+    fn masks_url_passwords_that_contain_separators() {
+        assert_eq!(
+            redacted(&["psql", "postgres://bob:p/ss@db/app"]),
+            ["psql", "postgres://bob:***@db/app"]
+        );
+        assert_eq!(
+            one("https://bob:a?b#c/d@host.example/path"),
+            "https://bob:***@host.example/path"
+        );
+        assert_eq!(
+            one("x://bob:p/ss@db/app?next=http://v:w@b.example/"),
+            "x://bob:***@db/app?next=http://v:***@b.example/"
+        );
+        // A port, an IPv6 address, and an '@' further along are not that.
+        for url in [
+            "http://example.com:8080/users/@bob",
+            "http://[::1]:8080/users/@bob",
+            "http://example.com:/users/@bob",
+            "http://example.com:x/users",
+        ] {
+            assert_eq!(one(url), url);
+        }
+    }
+
+    #[test]
     fn masks_secret_form_and_query_values() {
         assert_eq!(
             redacted(&["curl", "https://api.example/v1?user=bob&token=abc&page=2"]),
@@ -527,6 +927,10 @@ mod tests {
         assert_eq!(
             one("https://s3.example/o?X-Amz-Signature=abcdef&X-Amz-Date=1"),
             "https://s3.example/o?X-Amz-Signature=***&X-Amz-Date=1"
+        );
+        assert_eq!(
+            one("https://app.example/cb#access_token=abc&state=1"),
+            "https://app.example/cb#access_token=***&state=1"
         );
     }
 
@@ -579,12 +983,22 @@ mod tests {
     /// starts passing, update the documentation.
     #[test]
     fn known_limits() {
-        assert_eq!(redacted(&["mysql", "-phunter2"]), ["mysql", "-phunter2"]);
-        assert_eq!(redacted(&["login", "hunter2"]), ["login", "hunter2"]);
-        assert_eq!(
-            redacted(&["app", "--password", "-starts-with-dash"]),
-            ["app", "--password", "-starts-with-dash"]
-        );
+        for args in [
+            // A positional argument.
+            vec!["login", "hunter2"],
+            // Glued to, or after, an option of a program with no rule.
+            vec!["someclient", "-phunter2"],
+            vec!["someclient", "-p", "hunter2"],
+            // A name that does not say so.
+            vec!["app", "--pin", "1234"],
+            // A value that looks like an option.
+            vec!["app", "--password", "--hunter2"],
+            vec!["app", "--password", "-h"],
+            // A token with a slash in it and no colon before it.
+            vec!["git", "clone", "https://to/ken@example.com/repo.git"],
+        ] {
+            assert_eq!(redacted(&args), args);
+        }
     }
 
     #[test]
@@ -610,6 +1024,26 @@ mod tests {
             vec![" ", "  ", " = : ", "' ' '"],
             vec!["é://ü:ß@ö/", "名前=値", "--пароль=x"],
             vec!["--a=--b=--c=--d=--e=--f=--g=--password=x"],
+            vec![
+                "\"",
+                "'",
+                "\\\"",
+                "\"\":",
+                "\"password\"",
+                "\"password\":",
+                "\"password\": ",
+            ],
+            vec![
+                "\"password\":\"",
+                "\"password\":\"\\",
+                "'key':'",
+                "\"é\":\"ü\"",
+                "\"token\":é",
+            ],
+            vec!["mysql", "-p", "", "-p"],
+            vec!["sshpass", "-p"],
+            vec!["docker", "login", "-p"],
+            vec!["x://a:b", "x://a:b/@", "x://:/@", "x://[:b/@", "://:é/ü@ö"],
         ] {
             let before = args.len();
             assert_eq!(redacted(&args).len(), before, "{args:?}");

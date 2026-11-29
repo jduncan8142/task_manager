@@ -32,18 +32,32 @@ stall information) and measured what they cost. See
    and immediately when a process's name changes (as `exec` does). Together
    with reading each file in one call instead of three, this cut the CPU
    cost of a sample by about 40%. The price is that another kind of
-   change to those three facts can take up to 12 readings to appear.
-   Decisions that depend on a process's owner being current, such as the
-   per-caller visibility rule of system mode, must read it fresh rather than
-   use this cache.
+   change to those three facts can take up to 12 readings to appear. That
+   includes a deliberate one: a process chooses its own name, so one that
+   keeps the name across an `exec`, or changes its user or cgroup without
+   one, is shown with its old owner, command line and cgroup for up to 11
+   more readings. The snapshot is therefore a view for people, not a basis
+   for decisions. Anything that depends on a process's owner being current,
+   such as the per-caller visibility rule of system mode, must read it
+   fresh rather than use this cache.
 7. **Command lines are redacted at collection**, on by default, so nothing
    downstream (history, export, MCP) ever holds the unredacted form unless
    the user turned redaction off. The rules are a heuristic: a value is
    masked when the name it is passed under sounds secret, wherever that name
    appears (an option, a nested assignment, a header, form or query data, a
-   command line given to `sh -c`), and the user part of URLs is masked. They
-   cannot recognise a secret passed as a bare argument, glued to a short
-   option, or starting with a dash, and they err towards masking too much.
+   command line given to `sh -c`, a quoted name as in JSON), and the user
+   part of URLs is masked. A short table covers programs whose secret
+   option has an uninformative name (`sshpass -p`, `docker login -p`,
+   `redis-cli -a`, `mysql -pSECRET`). Redaction sees each argument whole;
+   clipping to the published length limit happens afterwards, so a long
+   secret cannot escape by being cut in half. The rules cannot recognise a
+   secret passed as a bare argument, glued to or following an uninformative
+   option of a program not in the table, under a name that does not sound
+   secret, or as a value that itself looks like an option; the module
+   documentation of `tm_collect::redact` has the full list and a test that
+   pins it. They err towards masking too much. Redaction lowers the chance
+   of a secret reaching history or a remote reader; it does not make a
+   snapshot safe to publish.
 8. **One sampling interval for now.** A snapshot has a single `interval_ms`.
    Sampling the host more often than processes is deferred to phase 3, where
    live subscribers give it a purpose, and will need a window per tier in

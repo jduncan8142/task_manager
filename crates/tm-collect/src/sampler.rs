@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Turns consecutive readings of a system into [`Snapshot`]s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
+use tm_schema::limits::MAX_PATH_CHARS;
 use tm_schema::{
     Capabilities, Cgroup, CollectorStatus, CpuCore, CpuStat, Event, EventKind, HostInfo, Mode,
     Pressure, ProcIo, Process, Resource, SCHEMA_VERSION, Snapshot,
@@ -45,7 +46,8 @@ pub struct Options {
     /// within this many readings. `1` reads them every time.
     pub identity_refresh: u32,
     /// Most cgroups read per sample. Stops a runaway or hostile cgroup tree
-    /// from exhausting memory; the rest of the tree is left out.
+    /// from exhausting memory. The tree is read level by level, so what is
+    /// left out is the deepest part, and the snapshot says it is incomplete.
     pub max_cgroups: usize,
 }
 
@@ -162,7 +164,7 @@ impl Sampler {
         };
         let (processes, procs) = read_processes(source, &context, &mut self.identities)?;
         self.readings += 1;
-        let (cgroups, cgroup_counters) = if cgroup_v2 {
+        let (cgroups, cgroup_counters, cgroups_cut) = if cgroup_v2 {
             walk_cgroups(source, baseline, self.options.max_cgroups)
         } else {
             Default::default()
@@ -180,7 +182,7 @@ impl Sampler {
             taken_at_ms: wall_ms,
             interval_ms: baseline.window_us / 1000,
             host: self.host(source, &cpu),
-            capabilities: self.capabilities(cgroup_v2, pressure.is_some()),
+            capabilities: self.capabilities(cgroup_v2, cgroups_cut, pressure.is_some()),
             cpu: CpuStat {
                 usage: usage(baseline.reading.cpu.total, cpu.total),
                 per_cpu: per_cpu_usage(&baseline.reading.cpu, &cpu),
@@ -223,22 +225,29 @@ impl Sampler {
         }
     }
 
-    fn capabilities(&self, cgroup_v2: bool, psi: bool) -> Capabilities {
+    fn capabilities(&self, cgroup_v2: bool, cgroups_cut: bool, psi: bool) -> Capabilities {
         let status = |name: &str, available: bool, reason: &str| CollectorStatus {
             name: name.to_owned(),
             available,
             reason: (!available).then(|| reason.to_owned()),
         };
+        let mut cgroup = status(
+            "cgroup",
+            cgroup_v2,
+            "cgroup v2 is not mounted at /sys/fs/cgroup",
+        );
+        if cgroups_cut {
+            cgroup.reason = Some(format!(
+                "incomplete: only the first {} cgroups were read",
+                self.options.max_cgroups
+            ));
+        }
         Capabilities {
             mode: self.facts.mode,
             collectors: vec![
                 status("host", true, ""),
                 status("proc", true, ""),
-                status(
-                    "cgroup",
-                    cgroup_v2,
-                    "cgroup v2 is not mounted at /sys/fs/cgroup",
-                ),
+                cgroup,
                 status(
                     "psi",
                     psi,
@@ -492,6 +501,8 @@ fn read_identity(
     if redact_cmdline {
         redact::redact(&mut cmdline);
     }
+    // Only now: a secret cut in half would not have been recognised.
+    parse::clip_args(&mut cmdline);
     Some(Identity {
         start_ticks: stat.start_ticks,
         name: stat.name.clone(),
@@ -550,18 +561,29 @@ fn stalled(pressure: &Option<Pressure>, resource: Resource) -> Option<f64> {
     Some(line.avg10)
 }
 
+/// Reads the cgroup tree, nearest the root first. Returns the cgroups,
+/// their counters, and whether the tree was larger than `max_cgroups`.
 fn walk_cgroups(
     source: &dyn Source,
     baseline: Option<Baseline>,
     max_cgroups: usize,
-) -> (Vec<Cgroup>, HashMap<String, CgroupCounters>) {
+) -> (Vec<Cgroup>, HashMap<String, CgroupCounters>, bool) {
     let mut cgroups = Vec::new();
     let mut counters = HashMap::new();
-    // Paths relative to the cgroup root; the root itself is "".
-    let mut pending = vec![String::new()];
-    while let Some(relative) = pending.pop() {
+    let mut cut = false;
+    // Paths relative to the cgroup root; the root itself is "". A queue, so
+    // that if the cap is reached it is the deepest levels that are missing
+    // rather than whole top-level branches.
+    let mut pending = VecDeque::from([String::new()]);
+    while let Some(relative) = pending.pop_front() {
         if cgroups.len() >= max_cgroups {
+            cut = true;
             break;
+        }
+        // The kernel does not allow paths this long; captured input might
+        // claim them. Clipping would make different cgroups share a path.
+        if relative.chars().nth(MAX_PATH_CHARS).is_some() {
+            continue;
         }
         let dir = format!("{CGROUP_ROOT}{relative}");
         if relative.matches('/').count() < MAX_CGROUP_DEPTH
@@ -573,7 +595,7 @@ fn walk_cgroups(
         let path = if relative.is_empty() {
             "/".to_owned()
         } else {
-            parse::cgroup_path(&relative)
+            relative.clone()
         };
         let text = |file: &str| source.read_text(&format!("{dir}/{file}")).ok();
         let number = |file: &str| text(file).and_then(|text| parse::scalar_u64(&text));
@@ -612,7 +634,7 @@ fn walk_cgroups(
         );
     }
     cgroups.sort_by(|a, b| a.path.cmp(&b.path));
-    (cgroups, counters)
+    (cgroups, counters, cut)
 }
 
 /// Busy share of the CPU time that passed between two readings.
@@ -1170,6 +1192,66 @@ mod tests {
         let snapshot = sample(&mut sampler, &source, 1).unwrap();
 
         assert_eq!(snapshot.cgroups.len(), 5);
+        let status = collector(&snapshot, "cgroup");
+        assert!(status.available);
+        assert!(status.reason.as_ref().unwrap().contains("first 5 cgroups"));
+    }
+
+    #[test]
+    fn a_capped_cgroup_walk_keeps_the_levels_nearest_the_root() {
+        let mut source = host();
+        set_cgroup(&mut source, "", 0, 0);
+        // One branch far larger than the cap, listed before the others.
+        for index in 0..30 {
+            set_cgroup(&mut source, &format!("/a/deep{index}"), 0, 0);
+        }
+        for top in ["/a", "/b", "/c"] {
+            set_cgroup(&mut source, top, 0, 0);
+        }
+        let options = Options {
+            max_cgroups: 6,
+            ..Options::default()
+        };
+        let mut sampler = Sampler::new(facts(), options);
+        sample(&mut sampler, &source, 0);
+
+        let snapshot = sample(&mut sampler, &source, 1).unwrap();
+
+        let paths: Vec<&str> = snapshot.cgroups.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths[..4], ["/", "/a", "/a/deep0", "/a/deep1"]);
+        assert!(paths.contains(&"/b") && paths.contains(&"/c"), "{paths:?}");
+    }
+
+    #[test]
+    fn a_complete_cgroup_walk_reports_nothing_missing() {
+        let mut source = host();
+        set_cgroup(&mut source, "", 0, 0);
+
+        let snapshot = after_one_second(source, |_| {});
+
+        assert_eq!(collector(&snapshot, "cgroup").reason, None);
+    }
+
+    #[test]
+    fn a_long_command_line_is_redacted_before_it_is_clipped() {
+        let mut source = host();
+        // The password runs past the clipping point; the '@' that marks it
+        // as one comes after.
+        let url = format!("psql\0postgres://bob:{}@db.example/app\0", "p".repeat(600));
+        set_process(
+            &mut source,
+            Proc {
+                cmdline: url.as_bytes(),
+                ..Proc::default()
+            },
+        );
+
+        let snapshot = after_one_second(source, |_| {});
+
+        assert_eq!(
+            snapshot.processes[0].cmdline,
+            ["psql", "postgres://bob:***@db.example/app"]
+        );
     }
 
     #[test]

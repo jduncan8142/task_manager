@@ -253,17 +253,36 @@ pub fn pid_cgroup(text: &str) -> Option<String> {
         .map(|path| clip(path, MAX_PATH_CHARS))
 }
 
-/// Splits `/proc/<pid>/cmdline` (NUL-separated) into arguments.
+/// Splits `/proc/<pid>/cmdline` (NUL-separated) into at most [`MAX_ARGS`]
+/// arguments, followed by an ellipsis if there were more.
+///
+/// Arguments keep their full length here: redaction has to see a whole
+/// argument, or a secret cut in half would no longer look like one. Call
+/// [`clip_args`] afterwards.
 pub fn cmdline(bytes: &[u8]) -> Vec<String> {
     let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
     if bytes.is_empty() {
         return Vec::new();
     }
-    bytes
-        .split(|byte| *byte == 0)
+    let mut all = bytes.split(|byte| *byte == 0);
+    let mut args: Vec<String> = all
+        .by_ref()
         .take(MAX_ARGS)
-        .map(|arg| clip(&String::from_utf8_lossy(arg), MAX_ARG_CHARS))
-        .collect()
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    if all.next().is_some() {
+        args.push("\u{2026}".to_owned());
+    }
+    args
+}
+
+/// Clips each argument to [`MAX_ARG_CHARS`], marking a cut with an ellipsis.
+pub fn clip_args(args: &mut [String]) {
+    for arg in args {
+        if arg.chars().nth(MAX_ARG_CHARS).is_some() {
+            *arg = clip(arg, MAX_ARG_CHARS);
+        }
+    }
 }
 
 /// The value on the line `<key> <value>`, as in `cpu.stat` or
@@ -553,11 +572,21 @@ full avg10=5.00 avg60=0.00 avg300=0.00 total=789
         assert_eq!(cmdline(b"a\0\0b\0"), ["a", "", "b"]);
         assert!(cmdline(b"").is_empty());
 
+        let exactly = b"x\0".repeat(MAX_ARGS);
+        assert_eq!(cmdline(&exactly).len(), MAX_ARGS);
+        assert_eq!(cmdline(&exactly).last().unwrap(), "x");
+        // Arguments beyond the cap are not silently lost.
         let many = b"x\0".repeat(MAX_ARGS + 50);
-        assert_eq!(cmdline(&many).len(), MAX_ARGS);
+        assert_eq!(cmdline(&many).len(), MAX_ARGS + 1);
+        assert_eq!(cmdline(&many).last().unwrap(), "\u{2026}");
 
+        // Splitting leaves length alone; clipping is a separate step.
         let long = vec![b'y'; MAX_ARG_CHARS * 2];
-        assert_eq!(cmdline(&long)[0].chars().count(), MAX_ARG_CHARS + 1);
+        let mut args = cmdline(&long);
+        assert_eq!(args[0].chars().count(), MAX_ARG_CHARS * 2);
+        clip_args(&mut args);
+        assert_eq!(args[0].chars().count(), MAX_ARG_CHARS + 1);
+        assert!(args[0].ends_with('\u{2026}'));
     }
 
     #[test]

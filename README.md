@@ -45,10 +45,17 @@ processes.
 
 Secret-looking command-line arguments are masked by default: values passed
 under a secret-sounding name (`--password x`, `TOKEN=x`,
-`--env=DB_PASSWORD=x`, `Authorization: ...`, `?token=x`), passwords and
-tokens in URLs, and the same inside a command line given to `sh -c`. This is
-a heuristic. It cannot catch a secret passed as a bare argument or glued to
-a short option (`-pSECRET`). `--no-redact` turns it off.
+`--env=DB_PASSWORD=x`, `Authorization: ...`, `?token=x`,
+`{"password": "x"}`), passwords and tokens in URLs, the same inside a
+command line given to `sh -c`, and the password options of a few programs
+whose option name says nothing (`sshpass -p`, `docker login -p`,
+`redis-cli -a`, `mysql -pSECRET`). `--no-redact` turns it off.
+
+This is a heuristic, so treat a snapshot as you would the output of `ps`.
+It cannot catch a secret passed as a bare argument (`login hunter2`), under
+a name that does not sound secret (`--pin`), glued to or following a short
+option of a program it has no rule for, or as a value that itself looks
+like an option.
 
 ## Development
 

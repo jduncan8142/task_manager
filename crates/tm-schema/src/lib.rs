@@ -73,7 +73,8 @@ pub mod limits {
     pub const MAX_NAME_CHARS: usize = 64;
     /// Cgroup path.
     pub const MAX_PATH_CHARS: usize = 4096;
-    /// Command-line arguments kept per process.
+    /// Command-line arguments kept per process. If there were more, one
+    /// further argument, an ellipsis, marks the cut.
     pub const MAX_ARGS: usize = 64;
     /// One command-line argument.
     pub const MAX_ARG_CHARS: usize = 512;
@@ -154,7 +155,8 @@ pub struct CollectorStatus {
     /// Collector name, e.g. `proc`, `cgroup`, `systemd`, `gpu`.
     pub name: String,
     pub available: bool,
-    /// Why the collector is unavailable, for display.
+    /// Why the collector is unavailable, or what is missing from what it
+    /// collected, for display.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
