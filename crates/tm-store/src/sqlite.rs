@@ -24,6 +24,8 @@ pub struct Sqlite {
     connection: Connection,
     /// Where the last record appended to each tier starts.
     last_start: [Option<i64>; 3],
+    /// The row last written to each tier.
+    last_row: [Option<i64>; 3],
 }
 
 impl Sqlite {
@@ -88,6 +90,7 @@ impl Sqlite {
         Ok(Self {
             connection,
             last_start: [None; 3],
+            last_row: [None; 3],
         })
     }
 }
@@ -137,6 +140,7 @@ impl Backend for Sqlite {
             )
             .map_err(other)?;
         self.last_start[tier_id(tier) as usize] = Some(signed(start_ms));
+        self.last_row[tier_id(tier) as usize] = Some(self.connection.last_insert_rowid());
         Ok(())
     }
 
@@ -191,15 +195,19 @@ impl Backend for Sqlite {
         // The record last written stays, whatever its time says about its
         // age (a clock that was ahead leaves rows from the future). Before
         // anything is written, the newest stands in for it.
-        let kept = match self.last_start[tier as usize] {
+        // It is told apart by its row, not its time: with a clock that
+        // stands still every record has the same time.
+        let kept = match self.last_row[tier as usize] {
             Some(last) => Some(last),
             None => self
                 .connection
                 .query_row(
-                    "SELECT MAX(start_ms) FROM records WHERE tier = ?1",
+                    "SELECT rowid FROM records WHERE tier = ?1
+                     ORDER BY start_ms DESC, rowid DESC LIMIT 1",
                     params![tier],
-                    |row| row.get::<_, Option<i64>>(0),
+                    |row| row.get::<_, i64>(0),
                 )
+                .optional()
                 .map_err(other)?,
         };
         let Some(kept) = kept else {
@@ -223,7 +231,7 @@ impl Backend for Sqlite {
             None => self
                 .connection
                 .query_row(
-                    "SELECT MIN(start_ms) FROM records WHERE tier = ?1 AND start_ms <> ?2",
+                    "SELECT MIN(start_ms) FROM records WHERE tier = ?1 AND rowid <> ?2",
                     params![tier, kept],
                     |row| row.get(0),
                 )
@@ -236,7 +244,7 @@ impl Backend for Sqlite {
             .connection
             .execute(
                 "DELETE FROM records
-                 WHERE tier = ?1 AND start_ms >= ?2 AND start_ms < ?3 AND start_ms <> ?4",
+                 WHERE tier = ?1 AND start_ms >= ?2 AND start_ms < ?3 AND rowid <> ?4",
                 params![tier, oldest, oldest.saturating_add(DROP_SPAN_MS), kept],
             )
             .map_err(other)?;

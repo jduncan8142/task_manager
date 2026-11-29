@@ -276,10 +276,11 @@ pub fn cmdline(bytes: &[u8]) -> Vec<String> {
     args
 }
 
-/// How many bytes `text` takes inside a JSON string as this project writes
-/// it: a quote, a backslash and the common control characters take two,
-/// other control characters six. Limits on text are counted this way, so
-/// that they bound what a snapshot takes once written.
+/// How many bytes `text` takes inside a JSON string as it is stored: a
+/// quote, a backslash and the common control characters take two, other
+/// control characters six. Limits on text are counted this way, so that
+/// they bound what a snapshot takes in a record. Printed for a terminal,
+/// more characters are escaped, and the same text can take more.
 pub fn json_bytes(text: &str) -> usize {
     text.bytes()
         .map(|byte| match byte {

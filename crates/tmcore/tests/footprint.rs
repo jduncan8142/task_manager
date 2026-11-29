@@ -1,12 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! How much memory collecting and recording takes when a machine has as
 //! many processes and cgroups as are read at all. Not run with the other
 //! tests: each case reports the peak memory of the process it runs in, so
-//! each is run on its own, e.g.
+//! each is run on its own, one command per case:
 //!
 //! ```text
-//! cargo test --release -p tmcore --test footprint -- --ignored --nocapture crowd
+//! cargo test --release -p tmcore --test footprint -- --ignored --nocapture --exact crowd_standing
 //! ```
 //!
+//! Two cases in one process would each report the larger of the two.
 //! The figures are in `docs/adr/0004-collection-limits.md`.
 
 use std::io;
@@ -24,6 +26,8 @@ struct Made {
     cgroups: u32,
     /// Every process and cgroup is a new one at each sample.
     turnover: bool,
+    /// Every cgroup reports another OOM kill at each sample.
+    kills: bool,
     /// The command line every process has.
     cmdline: Vec<u8>,
     sample: AtomicU64,
@@ -73,7 +77,14 @@ impl Source for Made {
                         Some("pids.current") => "7\n".to_owned(),
                         Some("memory.current") => "1048576\n".to_owned(),
                         Some("memory.max") => "max\n".to_owned(),
-                        Some("memory.events") => "oom_kill 0\n".to_owned(),
+                        Some("memory.events") => {
+                            let kills = if self.kills {
+                                self.sample.load(Ordering::Relaxed)
+                            } else {
+                                0
+                            };
+                            format!("oom_kill {kills}\n")
+                        }
                         _ => return Err(missing()),
                     }
                 } else {
@@ -153,6 +164,7 @@ fn machine(processes: u32, cgroups: u32, turnover: bool, cmdline: &[u8]) -> Made
         processes,
         cgroups,
         turnover,
+        kills: false,
         cmdline: cmdline.to_vec(),
         sample: AtomicU64::new(0),
     }
@@ -206,6 +218,19 @@ fn crowd_of_many_arguments() {
     measure(
         "40000 processes, 25000 cgroups, many arguments, all new each sample",
         machine(40_000, 25_000, true, &many_arguments()),
+    );
+}
+
+#[test]
+#[ignore = "a measurement; see the top of the file"]
+fn crowd_with_kills() {
+    // Arguments of control characters, which take six bytes each written.
+    let cmdline = [vec![1u8; 500], vec![0]].concat().repeat(40);
+    let mut machine = machine(40_000, 25_000, false, &cmdline);
+    machine.kills = true;
+    measure(
+        "40000 processes, 25000 cgroups, control characters, a kill in every cgroup at every sample",
+        machine,
     );
 }
 

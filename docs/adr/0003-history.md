@@ -29,9 +29,9 @@ on-disk format to a spike.
    the same text, which is where the compression comes from (about 6 KB
    per snapshot on the dev workstation, against about 300 KB of JSON).
    Sizes are bounded on both sides. The writer ends a record once it holds
-   48 MiB of snapshots before compression, so a minute too large for one
-   record becomes several, and a single snapshot larger than that is not
-   kept in full (its summary and events are). A reader refuses a record
+   48 MiB of snapshots before compression, or 16,384 events, so a minute
+   too large for one record becomes several, and a single snapshot larger
+   than that is not kept in full (its summary and events are). A reader refuses a record
    over 64 MiB, one that decompresses to more than 256 MiB, and one whose
    compression window is over 16 MiB (this writer's is 2 MiB).
 3. **Two backends behind one trait, until T1 decides.** `segments`
@@ -131,11 +131,13 @@ on-disk format to a spike.
 ## Consequences and known limits
 
 - The recorder holds the compressed minute in progress, its summary, and
-  one snapshot at a time: about 9 MB at the 5 s default against 4 MB for
+  one snapshot at a time: 8 to 9 MB at the 5 s default against 4 MB for
   sampling alone, and it does not grow with a shorter interval. It does
   grow with the size of a snapshot, which ADR
   [0004](0004-collection-limits.md) bounds: on a machine made to look as
-  large as is read at all, the recorder peaked between 105 and 135 MB.
+  large as is read at all, the recorder peaked between 120 and 165 MB
+  here, and more elsewhere (the figures and their spread are in that
+  ADR). The shipped unit allows 384 MB.
 - Up to a minute of history is lost if the recorder is killed without a
   chance to flush (SIGKILL, the OOM killer), or loses power.
 - If a write fails (a full disk), what was not written of that minute is
@@ -155,6 +157,9 @@ on-disk format to a spike.
   exits with an error that says how many were left out.
 - A minute written as several records has several rollups, each covering
   part of it.
+- `tmcore events` reads at most 64 MiB of events for one question. A
+  period that holds more is answered with its earliest events and an
+  error that says so; `--since` and `--until` choose a shorter one.
 - SQLite does not return freed pages to the filesystem, so the database
   file stays at its high-water mark, plus a write-ahead log that is cut
   back to 8 MiB after each checkpoint; the cap counts pages in use.

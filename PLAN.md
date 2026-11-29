@@ -110,7 +110,7 @@ Non-systemd and container hosts: `systemd`/`journal` collectors report unavailab
 
 ## 6. History and export
 
-- Local store: full-resolution tier for 24h, 1-minute rollup tier for 7d, discrete events (OOM kills, unit failures, PSI threshold crossings) kept for the rollup window. All limits configurable, with a disk cap that the store enforces by trimming oldest data, full detail before summaries. Trimming is by segment and the segment being written in each tier stays, so the cap has a floor (64 MiB is the smallest accepted).
+- Local store: full-resolution tier for 24h, 1-minute rollup tier for 7d, discrete events (OOM kills and PSI threshold crossings now; unit failures once the systemd collector exists, phase 6) kept for the rollup window. All limits configurable, with a disk cap that the store enforces by trimming oldest data, full detail before summaries. Trimming is by segment and the segment being written in each tier stays, so the cap has a floor (64 MiB is the smallest accepted).
 - Files are owner-only (0600); they contain command lines.
 - Export (C9), user-configured, off by default. The records server is an existing TSDB outside this project, so core is only ever a client:
   - **Push sinks**, one cargo feature each behind a common sink trait. Candidates: Prometheus remote-write, OTLP, InfluxDB line protocol. The first sink is whichever the server in use speaks (open question 1).
@@ -123,7 +123,7 @@ Non-systemd and container hosts: `systemd`/`journal` collectors report unavailab
 
 | # | Question | Method | When |
 |---|---|---|---|
-| T1 | Store format: SQLite with compressed time-chunk blobs vs below-style append-only compressed frames | Record 24h on the dev workstation with both; compare bytes/day, write CPU, `--at` query latency. Both are implemented; short smoke runs only so far ([docs/spikes/T1-store-format.md](docs/spikes/T1-store-format.md)). **Open until the 24h run.** | Phase 2 |
+| T1 | Store format: SQLite with compressed time-chunk blobs vs below-style append-only compressed frames | Record 24h on the dev workstation with both; compare bytes/day, write CPU, `--at` query latency. Both are implemented; short smoke runs only so far ([docs/spikes/T1-store-format.md](docs/spikes/T1-store-format.md), which also says what the run must include to show retention and the cap). **Open until the 24h run.** | Phase 2 |
 | T2 | Footprint budget: is core < ~15 MB RSS and < ~0.5% of one core at default intervals achievable? | Measured in phase 1 ([docs/spikes/T2-footprint.md](docs/spikes/T2-footprint.md)): 4 MB RSS, 0.6 to 0.8% of one core at 5s depending on the run. Memory target met, CPU target not yet. Recording history (phase 2) raises memory to about 9 MB; its CPU cost is not distinguishable from sampling alone in short runs. | Phase 1, re-measured each phase |
 | T3 | `procfs`/`sysinfo` crates vs hand-rolled parsers for the hot path | Decided in phase 1 ([docs/spikes/T3-parsers.md](docs/spikes/T3-parsers.md)): hand-rolled, about 30% faster at 580 processes and able to parse captured text. Not measured at 5000 processes. | Phase 1 |
 | T4 | Reuse vs rewrite for GPU: bind nvtop's C code, reuse Magpie libs, or native DRM fdinfo + NVML | Prototype on Radeon 680M and the NVIDIA box; Intel untested (no hardware) | Phase 6 |
@@ -154,7 +154,7 @@ Each phase ends with something usable. From phase 1 on, each also ends with a me
 |---|---|---|
 | 0 Foundations | Public GitHub repo, cargo workspace, GPL-3.0-or-later, local CI (fmt, clippy, test, deny), ADR log, `tm-schema` v0 | Local CI green; schema reviewed |
 | 1 Core MVP | `host`, `proc`, `cgroup` collectors; redaction; sampler; `tmcore query` and `tmcore run --jsonl` | JSON snapshot agrees with `ps`, `/proc` and `systemd-cgtop` (`scripts/crosscheck.sh`, recorded in [docs/spikes/crosscheck.md](docs/spikes/crosscheck.md)); T2, T3 measured |
-| 2 History | `tm-store`, rollups, retention, events, `--at`, systemd user unit | T1 decided; 24h recording within disk cap; replay query works. The code is merged first with both formats; the 24h run that decides T1 and shows the cap holding follows it, and the phase is not closed until then. |
+| 2 History | `tm-store`, rollups, retention, events, `--at`, systemd user unit | T1 decided; 24h recording within disk cap; replay query works. The code is merged first with both formats; the 24h run that decides T1 and shows the cap holding follows it, and the phase is not closed until then. A run at the defaults shows neither retention nor the cap; what it takes is item 4 of the T1 write-up. |
 | 3 API + remote | RAM ring buffer and sampling tiers, socket + stdio protocol, subscribe, capability handshake, `tm-client`, SSH, agentless probe, musl/aarch64 builds | Same query works local, over SSH, and against a host with nothing installed |
 | 4 CLI/TUI | `tm` | Live + time-scrub + multi-host in terminal |
 | 5 Analysis + MCP | `tm-analyze`, `tm-mcp` read-only: stdio first, HTTP mode after T7 | "Why was it slow at 14:05?" answered from CLI and from an MCP client with cited evidence |

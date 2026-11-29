@@ -84,7 +84,8 @@ pub mod limits {
     pub const MAX_ARGS: usize = 64;
     /// One command-line argument.
     pub const MAX_ARG_CHARS: usize = 512;
-    /// All arguments of one process together, in bytes of UTF-8. Arguments
+    /// All arguments of one process together, in bytes as written in JSON
+    /// (an escaped character counts for what its escape takes). Arguments
     /// past it are dropped, and an ellipsis marks the cut.
     pub const MAX_CMDLINE_BYTES: usize = 4096;
     /// Hostname, kernel release and distribution name.

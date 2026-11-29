@@ -17,14 +17,14 @@ same records (a zstd-compressed minute of JSON, see
 
 ## What is known so far
 
-Short smoke runs (130 s each, 5 s interval, dev workstation, about 580
-processes and 176 cgroups, release build, `scripts/footprint.sh`; the
-second set in [T2](T2-footprint.md)):
+Short smoke runs (130 s each, 5 s interval, dev workstation, about 575
+processes and 192 cgroups, release build of the code as merged,
+`scripts/footprint.sh`; the third set in [T2](T2-footprint.md)):
 
 | | no history | segments | sqlite |
 |---|---|---|---|
-| CPU, share of one core | 0.78% | 0.62% | 0.66% |
-| Memory (RSS) | 4.2 MB | 8.9 MB | 11.6 MB |
+| CPU, share of one core | 0.65% | 0.64% | 0.64% |
+| Memory (RSS) | 4.1 MB | 8.4 MB | 10.9 MB |
 | Binary size (stripped release, Rust 1.100) | | 2.2 MB | 4.3 MB |
 | `query --at` (1 and 2 minutes ago) | | about 10 ms | about 10 ms |
 
@@ -34,11 +34,12 @@ rollups: about 140 MB for the default retention, well inside the 512 MiB
 default cap.
 
 These runs are far too short to choose on. Two minutes means two or three
-writes, and the run without history came out dearer than either run with
-it, which only shows that single runs vary by more than the backends
-differ (see [T2](T2-footprint.md)): the first row says nothing about which
-is cheaper. The query latency is from an earlier build and has not been
-measured again since. The
+writes, and the three CPU figures are within what single runs vary by
+(in an earlier set the run without history came out dearer than either
+run with it, see [T2](T2-footprint.md)): the first row says nothing about
+which is cheaper. The query latency and the sizes per snapshot and per
+rollup are from an earlier build and have not been measured again since.
+The
 extrapolated sizes assume the first minutes of a run are typical of a day,
 and query latency over a day of data is not measured at all.
 

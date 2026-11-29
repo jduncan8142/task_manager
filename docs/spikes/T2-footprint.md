@@ -76,24 +76,26 @@ build measured twice differs by as much: single runs here vary by 10 to
 
 ## Measured again in phase 2
 
-At the 5 s default, on a quiet machine. Two sets of runs, an hour apart;
-between them the recorder was changed to compress snapshots as they arrive
-instead of holding a minute of them.
+At the 5 s default, on a quiet machine. Three sets of runs. Between the
+first and the second, an hour apart, the recorder was changed to compress
+snapshots as they arrive instead of holding a minute of them. The third
+is of the code as merged, after the review rounds added the limits of ADR
+0004 (about 575 processes and 192 cgroups that day).
 
-| What | First set (150 s runs) | Second set (130 s runs) |
-|---|---|---|
-| sampling only (`--no-store`) | 0.61% and 0.79%, 4.3 MB | 0.78%, 4.2 MB |
-| recording, segment files | 0.70%, 11.6 MB | 0.62%, 8.9 MB |
-| recording, SQLite | 0.81%, 14.5 MB | 0.66%, 11.6 MB |
+| What | First set (150 s runs) | Second set (130 s runs) | Third set (130 s runs) |
+|---|---|---|---|
+| sampling only (`--no-store`) | 0.61% and 0.79%, 4.3 MB | 0.78%, 4.2 MB | 0.65%, 4.1 MB |
+| recording, segment files | 0.70%, 11.6 MB | 0.62%, 8.9 MB | 0.64%, 8.4 MB |
+| recording, SQLite | 0.81%, 14.5 MB | 0.66%, 11.6 MB | 0.64%, 10.9 MB |
 
-The sampling-only runs, same code throughout, range from 0.61% to 0.79%,
+The sampling-only runs range from 0.61% to 0.79%,
 and in the second set recording came out cheaper than not recording. **The
 honest figure for the 5 s default is 0.6 to 0.8% of one core, recording or
 not**; these runs cannot resolve what recording adds. The 0.5% target is
 not met. Memory is steadier: recording costs about 5 MB more than
 sampling with segment files and 7 MB more with SQLite. Run from the
 shipped unit's options at a 1 s interval, the recorder's whole cgroup
-peaked at 7.4 MB.
+peaked at 7.4 MB (the second set's build; not repeated since).
 
 ## Where the time goes
 

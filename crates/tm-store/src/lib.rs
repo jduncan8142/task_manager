@@ -48,6 +48,18 @@ const STALE_AFTER_MS: u64 = 5 * MINUTE_MS;
 /// Ends a record even if the minute never changes (a stuck clock), so that
 /// one record cannot grow without bound.
 const MAX_PENDING: usize = 1024;
+/// A record is ended once it holds this many events. One snapshot can
+/// bring an event for every cgroup, each with the cgroup's path, and a
+/// minute of those is not to be held in memory, nor handed to a reader in
+/// one piece.
+const MAX_RECORD_EVENTS: usize = 16_384;
+/// Most decompressed bytes of one record of events that a reader accepts.
+/// A record written here stays well below: its events come from few
+/// snapshots, and a snapshot's cgroup paths are bounded.
+const MAX_EVENT_RECORD_BYTES: u64 = 32 << 20;
+/// Most decompressed bytes of events that one query reads. Past this the
+/// answer is cut short and says so.
+const MAX_EVENT_QUERY_BYTES: u64 = 64 << 20;
 /// Most uncompressed bytes of snapshots in one record. A minute that holds
 /// more is written as several records, and a single snapshot larger than
 /// this is not kept in full (its rollup and events are). Keeps what a
@@ -85,9 +97,9 @@ pub struct Config {
     /// up to a day longer.
     pub rollup_retention: Duration,
     /// Disk space the store may use. When it is exceeded the oldest data
-    /// goes, full snapshots first. What is being written stays (a segment
-    /// file of a few megabytes per tier, or with SQLite the last record of
-    /// each tier), and that is how far the store can be over.
+    /// goes, full snapshots first. What is being written stays (per tier
+    /// a segment file of up to 8 MiB and one record, or with SQLite the
+    /// last record), and that is how far the store can be over.
     pub max_bytes: u64,
 }
 
@@ -174,6 +186,7 @@ impl Store {
         let ended = self.minute.as_ref().is_some_and(|minute| {
             minute.number != number
                 || minute.summary_samples >= MAX_PENDING
+                || minute.events.len() >= MAX_RECORD_EVENTS
                 || minute.snapshots.raw_bytes() + json.len() as u64 >= MAX_CHUNK_BYTES
         });
         if ended {
@@ -301,6 +314,9 @@ pub struct EventLog {
     pub events: Vec<Event>,
     /// Records of the period that were damaged and left out.
     pub damaged_records: usize,
+    /// There were more events in the period than one query reads. Those
+    /// here are the earliest.
+    pub truncated: bool,
 }
 
 /// Read-only access to a history directory.
@@ -397,15 +413,31 @@ impl Reader {
 
     /// Events that happened in `from_ms..=to_ms`. A damaged record is left
     /// out and counted, so that one bad minute does not hide a week.
+    ///
+    /// A period that holds more than a reader should take into memory at
+    /// once (tens of megabytes of events) is answered with its earliest
+    /// events, marked as cut short.
     pub fn events(&self, from_ms: u64, to_ms: u64) -> io::Result<EventLog> {
+        self.events_within(from_ms, to_ms, MAX_EVENT_QUERY_BYTES)
+    }
+
+    fn events_within(&self, from_ms: u64, to_ms: u64, budget: u64) -> io::Result<EventLog> {
         let mut log = EventLog::default();
+        let mut left = budget;
         for record in self.backend.range(Tier::Events, from_ms, to_ms)? {
-            match codec::decode::<Event>(&record.payload) {
-                Ok(events) => log.events.extend(
-                    events
-                        .into_iter()
-                        .filter(|event| (from_ms..=to_ms).contains(&event.at_ms)),
-                ),
+            match codec::decode_within::<Event>(&record.payload, MAX_EVENT_RECORD_BYTES) {
+                Ok((_, size)) if size > left => {
+                    log.truncated = true;
+                    break;
+                }
+                Ok((events, size)) => {
+                    left -= size;
+                    log.events.extend(
+                        events
+                            .into_iter()
+                            .filter(|event| (from_ms..=to_ms).contains(&event.at_ms)),
+                    );
+                }
                 Err(_) => log.damaged_records += 1,
             }
         }

@@ -454,6 +454,30 @@ fn once_snapshots_age_out_a_query_returns_the_rollup() {
 }
 
 #[test]
+fn the_instant_a_rollup_window_begins_at_belongs_to_the_one_before() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut config = config(&dir, kind);
+        config.full_retention = Duration::from_secs(3600);
+        let mut store = Store::open(config).unwrap();
+        record_minute(&mut store, T0);
+        record_minute(&mut store, T0 + 60 * SECOND);
+        record_minute(&mut store, T0 + 4 * HOUR);
+        store.flush().unwrap();
+        // The second window begins at the millisecond the last snapshot of
+        // the first was taken, and that snapshot is in the first.
+        let seam = T0 + 60 * SECOND - 1;
+        let window_end = |at_ms: u64| {
+            let point = reader(&dir).at(at_ms).unwrap().unwrap();
+            point.rollup.unwrap().end_ms
+        };
+
+        assert_eq!(window_end(seam), seam);
+        assert_eq!(window_end(seam + 1), T0 + 120 * SECOND - 1);
+    });
+}
+
+#[test]
 fn rollups_age_out_too() {
     each_backend(|kind| {
         let dir = TempDir::new().unwrap();
@@ -471,6 +495,59 @@ fn rollups_age_out_too() {
         assert_eq!(reader.at(T0 + 30 * SECOND).unwrap(), None);
         assert!(reader.events(0, T0 + HOUR).unwrap().events.is_empty());
         assert!(reader.at(T0 + 100 * HOUR + 30 * SECOND).unwrap().is_some());
+    });
+}
+
+#[test]
+fn a_flood_of_events_is_written_in_several_records_and_read_back_whole() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir, kind);
+        // Three snapshots in one minute, each with a kill in every one of
+        // ten thousand cgroups.
+        for second in [5, 10, 15] {
+            let mut snapshot = snapshot(T0 + second * SECOND);
+            snapshot.events = (0..10_000)
+                .map(|_| oom_kill(T0 + second * SECOND))
+                .collect();
+            store.record(snapshot).unwrap();
+        }
+        store.flush().unwrap();
+        let reader = reader(&dir);
+
+        let log = reader.events(T0, T0 + 60 * SECOND).unwrap();
+
+        assert_eq!(log.events.len(), 30_000);
+        assert!(!log.truncated);
+        // The record was ended early, not held until the minute was over.
+        assert_eq!(reader.stats().unwrap().events.records, 2);
+    });
+}
+
+#[test]
+fn a_question_about_more_events_than_are_read_at_once_gets_the_earliest_and_says_so() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut store = store(&dir, kind);
+        // A hundred events in each of three minutes.
+        for minute in 0..3 {
+            let at_ms = T0 + minute * 60 * SECOND + 5 * SECOND;
+            let mut snapshot = snapshot(at_ms);
+            snapshot.events = (0..100).map(|_| oom_kill(at_ms)).collect();
+            store.record(snapshot).unwrap();
+        }
+        store.flush().unwrap();
+        let reader = reader(&dir);
+        let (from, to) = (T0, T0 + 5 * 60 * SECOND);
+
+        let whole = reader.events(from, to).unwrap();
+        // Room for two of the three records and half of the third.
+        let line = serde_json::to_vec(&oom_kill(T0)).unwrap().len() as u64 + 1;
+        let cut = reader.events_within(from, to, 250 * line).unwrap();
+
+        assert_eq!((whole.events.len(), whole.truncated), (300, false));
+        assert_eq!((cut.events.len(), cut.truncated), (200, true));
+        assert_eq!(cut.events[..], whole.events[..200]);
     });
 }
 
@@ -673,6 +750,66 @@ fn a_clock_step_back_inside_an_hour_does_not_defeat_the_cap_or_hide_records() {
         assert_eq!(point.resolution, Resolution::Full, "minute {number}");
         assert_eq!(point.snapshot.unwrap().taken_at_ms, minute(number));
     }
+}
+
+#[test]
+fn a_range_finds_records_filed_after_a_step_back_under_a_later_name() {
+    let dir = TempDir::new().unwrap();
+    let mut backend = open_backend(dir.path(), BackendKind::Segments, true).unwrap();
+    let minute = |number: u64| T0 + number * 60 * SECOND;
+    // Enough for a second file in this hour, named for when it was begun...
+    let large = vec![7u8; 3 << 20];
+    for number in [40, 41, 42, 43] {
+        let start = minute(number);
+        backend
+            .append(Tier::Full, start, start + SECOND, &large)
+            .unwrap();
+    }
+    // ...then the clock steps back, and the next record goes into it.
+    backend
+        .append(Tier::Full, minute(5), minute(5) + SECOND, b"early")
+        .unwrap();
+    assert_eq!(fs::read_dir(dir.path().join("full")).unwrap().count(), 2);
+
+    let found = backend.range(Tier::Full, minute(4), minute(6)).unwrap();
+
+    assert_eq!(payloads(&found), [b"early".as_slice()]);
+}
+
+#[test]
+fn a_record_that_reaches_past_its_hour_is_kept_until_it_has_ended() {
+    let dir = TempDir::new().unwrap();
+    let mut backend = open_backend(dir.path(), BackendKind::Segments, true).unwrap();
+    // The longest a record gets: it starts as the hour ends and covers a
+    // minute of snapshots taken at the longest interval.
+    let start = T0 + HOUR - SECOND;
+    let end = start + 6 * 60 * SECOND;
+    backend.append(Tier::Full, start, end, b"late").unwrap();
+
+    backend.prune(Tier::Full, end - SECOND).unwrap();
+    assert_eq!(backend.stats(Tier::Full).unwrap().records, 1);
+
+    backend.prune(Tier::Full, end + SECOND).unwrap();
+    assert_eq!(backend.stats(Tier::Full).unwrap().records, 0);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn with_sqlite_too_a_clock_that_stands_still_does_not_defeat_the_cap() {
+    let dir = TempDir::new().unwrap();
+    let mut config = config(&dir, BackendKind::Sqlite);
+    config.max_bytes = 2 << 20;
+    let mut store = Store::open(config).unwrap();
+    // Thirty records of about half a megabyte, all with the same time.
+    for _ in 0..30 {
+        store.record(bulky(T0 + SECOND, 500 << 10)).unwrap();
+        store.flush().unwrap();
+    }
+
+    let stats = reader(&dir).stats().unwrap();
+
+    assert!(stats.disk_bytes <= 4 << 20, "{stats:?}");
+    assert!(stats.full.records >= 1, "{stats:?}");
 }
 
 #[test]
@@ -1061,7 +1198,7 @@ fn a_link_to_nowhere_on_the_way_is_not_made_into_a_directory() {
 }
 
 #[test]
-fn a_summary_stays_small_however_many_processes_and_cgroups_come_and_go() {
+fn a_summary_holds_what_is_there_and_little_of_what_has_gone() {
     let mut summary = rollup::Summary::default();
     for sample in 0..12u32 {
         let mut snapshot = snapshot(T0 + u64::from(sample) * 5 * SECOND);
@@ -1083,18 +1220,163 @@ fn a_summary_stays_small_however_many_processes_and_cgroups_come_and_go() {
             .push(cgroup("/steady", Some(0.8), Some(1 << 30)));
         summary.add(&snapshot);
 
-        let (processes, texts, cgroups) = summary.held();
-        assert!(processes <= rollup::MAX_TRACKED, "{processes} processes");
-        assert!(texts <= 2 * rollup::TEXT_LEADERS, "{texts} command lines");
-        assert!(cgroups <= rollup::MAX_TRACKED, "{cgroups} cgroups");
+        let (processes, cgroups) = summary.held();
+        let most = 3001 + 2 * rollup::DEPARTED_KEPT;
+        assert!(processes <= most, "{processes} processes");
+        assert!(cgroups <= most, "{cgroups} cgroups");
     }
 
-    // Who mattered over the window is still there, with all its samples.
     let rollup = summary.finish().unwrap();
     let steady = rollup.processes.iter().find(|p| p.pid == 7).unwrap();
     assert_eq!(steady.samples, 12);
     assert_eq!(steady.cmdline, ["proc7", "--flag"]);
     assert!(rollup.cgroups.iter().any(|c| c.path == "/steady"));
+}
+
+/// Counts a window's processes with nothing forgotten, to compare a rollup
+/// with.
+#[derive(Default)]
+struct CountedInFull {
+    /// By pid: samples, sum and number of CPU readings, largest memory.
+    processes: std::collections::HashMap<u32, (u32, f64, u32, u64)>,
+}
+
+impl CountedInFull {
+    fn add(&mut self, snapshot: &Snapshot) {
+        for process in &snapshot.processes {
+            let seen = self.processes.entry(process.pid).or_default();
+            seen.0 += 1;
+            if let Some(cpu) = process.cpu {
+                seen.1 += cpu;
+                seen.2 += 1;
+            }
+            seen.3 = seen.3.max(process.rss);
+        }
+    }
+
+    /// By pid: samples, mean CPU and largest memory of the ten that lead
+    /// by CPU and the ten that lead by memory.
+    fn leading(&self) -> std::collections::BTreeMap<u32, (u32, f64, u64)> {
+        let mut rows: Vec<(u32, u32, f64, u64)> = self
+            .processes
+            .iter()
+            .map(|(pid, (samples, sum, readings, rss))| {
+                let mean = if *readings == 0 {
+                    0.0
+                } else {
+                    sum / f64::from(*readings)
+                };
+                (*pid, *samples, tm_schema::round_ratio(mean), *rss)
+            })
+            .collect();
+        let mut leading = std::collections::BTreeMap::new();
+        rows.sort_by(|a, b| b.2.total_cmp(&a.2).then(b.3.cmp(&a.3)).then(a.0.cmp(&b.0)));
+        leading.extend(
+            rows.iter()
+                .take(10)
+                .map(|row| (row.0, (row.1, row.2, row.3))),
+        );
+        rows.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(&b.0)));
+        leading.extend(
+            rows.iter()
+                .take(10)
+                .map(|row| (row.0, (row.1, row.2, row.3))),
+        );
+        leading
+    }
+}
+
+#[test]
+fn a_rollup_of_a_crowded_minute_is_what_counting_everything_gives() {
+    let mut summary = rollup::Summary::default();
+    let mut counted = CountedInFull::default();
+    let samples = 30u32;
+    for sample in 0..samples {
+        let mut snapshot = snapshot(T0 + u64::from(sample) * 2 * SECOND);
+        let mut processes = Vec::new();
+        // A crowd that idles all minute, each a different size.
+        processes.extend((1000..6000u32).map(|pid| process(pid, Some(0.0), u64::from(pid) << 12)));
+        // Ten at a steady few percent.
+        processes.extend((10..20u32).map(|pid| process(pid, Some(0.05 + f64::from(pid) / 1e4), 1)));
+        // Fifteen that idle until the last two samples, then work hard.
+        let late = if sample >= samples - 2 { 0.6 } else { 0.0 };
+        processes.extend((30..45u32).map(|pid| process(pid, Some(late), 1)));
+        // One that works hard for the first third and then exits.
+        if sample < 10 {
+            processes.push(process(50, Some(0.5), 1));
+        }
+        // Hundreds that are there for one sample only, one of them busy.
+        processes.extend((0..300u32).map(|n| {
+            let cpu = if n == 0 {
+                0.2 + f64::from(sample) / 1e3
+            } else {
+                0.01
+            };
+            process(100_000 + sample * 300 + n, Some(cpu), 2)
+        }));
+        snapshot.processes = processes;
+
+        let mut cgroups: Vec<Cgroup> = (0..5000)
+            .map(|n| cgroup(&format!("/idle-{n}"), Some(0.0), Some(n)))
+            .collect();
+        cgroups.extend((0..10).map(|n| cgroup(&format!("/steady-{n}"), Some(0.2), Some(1))));
+        cgroups.extend((0..15).map(|n| cgroup(&format!("/late-{n}"), Some(late), Some(1))));
+        snapshot.cgroups = cgroups;
+
+        summary.add(&snapshot);
+        counted.add(&snapshot);
+    }
+
+    let rollup = summary.finish().unwrap();
+
+    let listed: std::collections::BTreeMap<u32, (u32, f64, u64)> = rollup
+        .processes
+        .iter()
+        .map(|p| (p.pid, (p.samples, p.cpu_avg, p.rss_max)))
+        .collect();
+    assert_eq!(listed, counted.leading());
+    // The one that left early leads, with what it was last seen with.
+    assert_eq!(rollup.processes[0].pid, 50);
+    assert_eq!(rollup.processes[0].samples, 10);
+    assert_eq!(rollup.processes[0].cmdline, ["proc50", "--flag"]);
+    // Two samples of hard work at the end do not outweigh a steady minute.
+    let by_cpu: Vec<&str> = rollup
+        .cgroups
+        .iter()
+        .take(10)
+        .map(|c| c.path.as_str())
+        .collect();
+    assert!(
+        by_cpu.iter().all(|path| path.starts_with("/steady-")),
+        "{by_cpu:?}"
+    );
+    assert!(rollup.cgroups.iter().take(10).all(|c| c.cpu_avg == 0.2));
+}
+
+#[test]
+fn a_process_that_left_before_it_came_to_lead_keeps_its_command_line() {
+    let mut summary = rollup::Summary::default();
+    for sample in 0..60u32 {
+        let mut snapshot = snapshot(T0 + u64::from(sample) * SECOND);
+        // Forty-five that work flat out for a third of the minute and idle
+        // for the rest of it, and one at half that which then exits. While
+        // it was there it ranked behind all of them.
+        let busy = if sample < 20 { 1.0 } else { 0.0 };
+        snapshot.processes = (100..145u32)
+            .map(|pid| process(pid, Some(busy), 1))
+            .collect();
+        if sample < 20 {
+            snapshot.processes.push(process(7, Some(0.5), 1));
+        }
+        summary.add(&snapshot);
+    }
+
+    let rollup = summary.finish().unwrap();
+
+    let first = &rollup.processes[0];
+    assert_eq!((first.pid, first.samples, first.cpu_avg), (7, 20, 0.5));
+    assert_eq!(first.cmdline, ["proc7", "--flag"]);
+    assert_eq!(first.cgroup.as_deref(), Some("/a"));
 }
 
 #[test]

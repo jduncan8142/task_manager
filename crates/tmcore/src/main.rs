@@ -95,17 +95,29 @@ fn events(args: &EventsArgs, since_ms: u64, until_ms: u64) -> io::Result<()> {
     let reader = Reader::open(&history_dir(args.state_dir.as_deref())?)?;
     let log = reader.events(since_ms, until_ms)?;
     print_json(&log.events, args.pretty)?;
+    // What could be read has been printed; say if that is not all.
+    let mut missing = Vec::new();
     if log.damaged_records > 0 {
-        // What could be read has been printed; say that it is not all.
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{} damaged event record(s) in that period could not be read and were left out",
-                log.damaged_records
-            ),
+        missing.push(format!(
+            "{} damaged event record(s) in that period could not be read and were left out",
+            log.damaged_records
         ));
     }
-    Ok(())
+    if log.truncated {
+        missing.push(
+            "that period holds more events than are read at once; these are the earliest, \
+             and --since and --until choose a shorter period"
+                .to_owned(),
+        );
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            missing.join("; "),
+        ))
+    }
 }
 
 /// Prints how much history there is.

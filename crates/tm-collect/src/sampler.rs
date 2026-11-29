@@ -606,9 +606,10 @@ fn read_processes(
     pids.truncate(context.options.max_processes);
     // In pid order, except that processes whose command line could not be
     // read for lack of budget come first, the longest wait first. A
-    // process that is read leaves the line, and one that makes itself new
-    // again (by renaming itself, say) joins at the end, so nobody is
-    // starved by those who use the budget up.
+    // process that is read leaves the line. One that makes itself new
+    // again (by renaming itself, say) while it waits is read at the place
+    // it had, once, and joins at the end after that, so nobody is starved
+    // by those who use the budget up.
     pids.sort_by_key(|pid| {
         identities
             .get(pid)
@@ -2313,7 +2314,9 @@ mod tests {
         }
         let options = Options {
             // Each line can be read, but the three do not fit together.
-            max_cmdline_bytes: 150,
+            // Shortened, they do, so from the second sample on nothing is
+            // shortened anew: what says so is the memory of the first.
+            max_cmdline_bytes: 600,
             identity_refresh: 1000,
             ..Options::default()
         };

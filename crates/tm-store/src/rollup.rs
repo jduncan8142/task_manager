@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Summarizes a window of snapshots into a [`Rollup`].
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 use tm_schema::{
     ByteStat, Pressure, PsiResource, Rollup, RollupCgroup, RollupPressure, RollupProcess,
@@ -10,15 +12,12 @@ use tm_schema::{
 
 /// How many entries each ranking (by CPU, by memory) contributes.
 pub const TOP: usize = 10;
-/// For how many leaders of each ranking the command line and cgroup are
-/// kept while a window is summarized. More than [`TOP`], because the
-/// leaders change as snapshots are added.
-pub(crate) const TEXT_LEADERS: usize = 4 * TOP;
-/// Most processes, and most cgroups, tracked while a window is summarized.
-/// Past this, those furthest from either ranking are forgotten, so that
-/// processes or cgroups that come and go by the thousand cannot make a
-/// summary grow.
-pub(crate) const MAX_TRACKED: usize = 4096;
+/// How many of the processes, and of the cgroups, that are no longer there
+/// are remembered for each ranking. Their numbers will not change, so one
+/// that is not among the first [`TOP`] of them cannot be in the result.
+/// The rest of the margin is for one that is missing from a snapshot and
+/// comes back.
+pub(crate) const DEPARTED_KEPT: usize = 4 * TOP;
 
 /// Summarizes `snapshots`. `None` if there are none.
 pub fn summarize(snapshots: &[Snapshot]) -> Option<Rollup> {
@@ -30,9 +29,9 @@ pub fn summarize(snapshots: &[Snapshot]) -> Option<Rollup> {
 }
 
 /// A rollup in the making. Snapshots are added one at a time, so the window
-/// they come from need not be held in memory. What is kept is bounded: a
-/// few numbers for each of at most [`MAX_TRACKED`] processes and cgroups,
-/// and the command lines of the current leaders only.
+/// they come from need not be held in memory. What is kept is bounded by
+/// the size of a snapshot: everything in the latest one is followed, and of
+/// what has gone only the [`DEPARTED_KEPT`] leaders of each ranking.
 #[derive(Default)]
 pub struct Summary {
     samples: u32,
@@ -48,8 +47,6 @@ pub struct Summary {
     pressure: [Ratios; 4],
     /// Keyed by pid and start time, so a reused pid is a different process.
     processes: HashMap<ProcessKey, Tracked>,
-    /// Command line and cgroup of the processes that lead a ranking.
-    texts: HashMap<ProcessKey, (Vec<String>, Option<String>)>,
     cgroups: HashMap<String, (Rate, u64)>,
 }
 
@@ -59,37 +56,43 @@ type ProcessKey = (u32, u64);
 #[derive(Default)]
 struct Tracked {
     uid: u32,
+    /// Name, command line and cgroup as last seen.
     name: String,
+    cmdline: Vec<String>,
+    cgroup: Option<String>,
     samples: u32,
     cpu: Rate,
     rss_max: u64,
 }
 
-/// The processes that are among the `count` leaders by mean CPU use or by
-/// largest memory.
-fn leading_processes(
-    processes: &HashMap<ProcessKey, Tracked>,
-    count: usize,
-) -> HashSet<ProcessKey> {
-    let by_cpu = processes.iter().map(|(key, t)| (*key, t.cpu.mean()));
-    let by_memory = processes.iter().map(|(key, t)| (*key, t.rss_max));
-    leaders(by_cpu.collect(), count)
-        .chain(leaders(by_memory.collect(), count))
-        .collect()
+/// One candidate for the rankings: its key, mean CPU use as it will be
+/// reported, and largest memory.
+type Ranked<K> = (K, f64, u64);
+
+/// The order of the CPU ranking, the same as in the result.
+fn by_cpu<K: Ord>(a: &Ranked<K>, b: &Ranked<K>) -> Ordering {
+    (b.1.total_cmp(&a.1))
+        .then_with(|| b.2.cmp(&a.2))
+        .then_with(|| a.0.cmp(&b.0))
 }
 
-/// The `count` leaders by `rank` among `entries`, in no particular order.
-fn leaders<K: Copy, R: PartialOrd>(
-    mut entries: Vec<(K, R)>,
-    count: usize,
-) -> impl Iterator<Item = K> {
-    if entries.len() > count {
-        let descending =
-            |a: &(K, R), b: &(K, R)| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal);
-        entries.select_nth_unstable_by(count, descending);
-        entries.truncate(count);
+/// The order of the memory ranking, the same as in the result.
+fn by_memory<K: Ord>(a: &Ranked<K>, b: &Ranked<K>) -> Ordering {
+    b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0))
+}
+
+/// Those of `entries` that are among the first `count` of either ranking.
+fn leaders<K: Ord + Clone + Hash>(mut entries: Vec<Ranked<K>>, count: usize) -> HashSet<K> {
+    let mut keep = HashSet::new();
+    if entries.len() <= count {
+        keep.extend(entries.into_iter().map(|entry| entry.0));
+        return keep;
     }
-    entries.into_iter().map(|(key, _)| key)
+    entries.select_nth_unstable_by(count, by_cpu);
+    keep.extend(entries[..count].iter().map(|entry| entry.0.clone()));
+    entries.select_nth_unstable_by(count, by_memory);
+    keep.extend(entries[..count].iter().map(|entry| entry.0.clone()));
+    keep
 }
 
 impl Summary {
@@ -131,6 +134,25 @@ impl Summary {
             }
         }
 
+        // Whoever is in this snapshot is followed, however many they are:
+        // forgetting one that is still there would restart its count. Of
+        // those that have gone, only the leaders can still matter.
+        let present: HashSet<ProcessKey> = snapshot
+            .processes
+            .iter()
+            .map(|process| (process.pid, process.start_ticks))
+            .collect();
+        let gone: Vec<Ranked<ProcessKey>> = self
+            .processes
+            .iter()
+            .filter(|(key, _)| !present.contains(key))
+            .map(|(key, tracked)| (*key, tracked.cpu.avg(), tracked.rss_max))
+            .collect();
+        if gone.len() > DEPARTED_KEPT {
+            let keep = leaders(gone, DEPARTED_KEPT);
+            self.processes
+                .retain(|key, _| present.contains(key) || keep.contains(key));
+        }
         for process in &snapshot.processes {
             let tracked = self
                 .processes
@@ -139,27 +161,29 @@ impl Summary {
             // Identity fields keep the last value seen in the window.
             tracked.uid = process.uid;
             tracked.name.clone_from(&process.name);
+            tracked.cmdline.clone_from(&process.cmdline);
+            tracked.cgroup.clone_from(&process.cgroup);
             tracked.samples = tracked.samples.saturating_add(1);
             tracked.rss_max = tracked.rss_max.max(process.rss);
             tracked.cpu.add(process.cpu);
         }
-        // Who leads either ranking now. Everyone else is forgotten if
-        // there are too many, and only the leaders' text is kept.
-        if self.processes.len() > MAX_TRACKED {
-            let keep = leading_processes(&self.processes, MAX_TRACKED / 4);
-            self.processes.retain(|key, _| keep.contains(key));
-        }
-        let leading = leading_processes(&self.processes, TEXT_LEADERS);
-        self.texts.retain(|key, _| leading.contains(key));
-        for process in &snapshot.processes {
-            let key = (process.pid, process.start_ticks);
-            if leading.contains(&key) {
-                let (cmdline, cgroup) = self.texts.entry(key).or_default();
-                cmdline.clone_from(&process.cmdline);
-                cgroup.clone_from(&process.cgroup);
-            }
-        }
 
+        let present: HashSet<&str> = snapshot
+            .cgroups
+            .iter()
+            .map(|cgroup| cgroup.path.as_str())
+            .collect();
+        let gone: Vec<Ranked<&String>> = self
+            .cgroups
+            .iter()
+            .filter(|(path, _)| !present.contains(path.as_str()))
+            .map(|(path, (cpu, memory_max))| (path, cpu.avg(), *memory_max))
+            .collect();
+        if gone.len() > DEPARTED_KEPT {
+            let keep: HashSet<String> = leaders(gone, DEPARTED_KEPT).into_iter().cloned().collect();
+            self.cgroups
+                .retain(|path, _| present.contains(path.as_str()) || keep.contains(path));
+        }
         for cgroup in &snapshot.cgroups {
             if cgroup.path == "/" {
                 continue;
@@ -172,27 +196,12 @@ impl Summary {
             cpu.add(cgroup.cpu);
             *memory_max = (*memory_max).max(cgroup.memory_current.unwrap_or(0));
         }
-        if self.cgroups.len() > MAX_TRACKED {
-            let by_cpu = self
-                .cgroups
-                .iter()
-                .map(|(path, (cpu, _))| (path, cpu.mean()));
-            let by_memory = self
-                .cgroups
-                .iter()
-                .map(|(path, (_, memory))| (path, *memory));
-            let keep: HashSet<String> = leaders(by_cpu.collect(), MAX_TRACKED / 4)
-                .chain(leaders(by_memory.collect(), MAX_TRACKED / 4))
-                .cloned()
-                .collect();
-            self.cgroups.retain(|path, _| keep.contains(path));
-        }
     }
 
-    /// How many processes, command lines and cgroups are held.
+    /// How many processes and cgroups are held.
     #[cfg(test)]
-    pub(crate) fn held(&self) -> (usize, usize, usize) {
-        (self.processes.len(), self.texts.len(), self.cgroups.len())
+    pub(crate) fn held(&self) -> (usize, usize) {
+        (self.processes.len(), self.cgroups.len())
     }
 
     /// When the first and the last snapshot added were taken.
@@ -203,24 +212,21 @@ impl Summary {
     /// The rollup of everything added. `None` if nothing was.
     pub fn finish(self) -> Option<Rollup> {
         let [cpu, memory, io, irq] = self.pressure.map(|ratios| ratios.stat());
-        let mut texts = self.texts;
-        let processes = self.processes.into_iter().map(|(key, tracked)| {
-            // A process that came to lead only after it was last seen has
-            // no text; that takes a contrived window.
-            let (cmdline, cgroup) = texts.remove(&key).unwrap_or_default();
-            RollupProcess {
+        let processes = self
+            .processes
+            .into_iter()
+            .map(|(key, tracked)| RollupProcess {
                 pid: key.0,
                 start_ticks: key.1,
                 uid: tracked.uid,
                 name: tracked.name,
-                cmdline,
-                cgroup,
+                cmdline: tracked.cmdline,
+                cgroup: tracked.cgroup,
                 samples: tracked.samples,
                 cpu_avg: tracked.cpu.avg(),
                 cpu_max: tracked.cpu.max,
                 rss_max: tracked.rss_max,
-            }
-        });
+            });
         let cgroups = self
             .cgroups
             .into_iter()

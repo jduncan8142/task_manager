@@ -10,8 +10,8 @@ use std::io::{self, Read, Write};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// Largest payload accepted after decompression. A minute of snapshots from
-/// a very large host is a few megabytes; this only stops a corrupt or
+/// Largest payload accepted after decompression. The writer ends a record
+/// well below this (see `MAX_CHUNK_BYTES`); it only stops a corrupt or
 /// hostile record from exhausting memory.
 pub const MAX_DECODED_BYTES: u64 = 256 << 20;
 
@@ -72,11 +72,12 @@ pub fn encode<T: Serialize>(items: &[T]) -> io::Result<Vec<u8>> {
 }
 
 pub fn decode<T: DeserializeOwned>(payload: &[u8]) -> io::Result<Vec<T>> {
-    decode_within(payload, MAX_DECODED_BYTES)
+    decode_within(payload, MAX_DECODED_BYTES).map(|(items, _)| items)
 }
 
-/// [`decode`] with the limit on the decompressed size given.
-fn decode_within<T: DeserializeOwned>(payload: &[u8], limit: u64) -> io::Result<Vec<T>> {
+/// [`decode`] with the limit on the decompressed size given. Also returns
+/// that size.
+pub fn decode_within<T: DeserializeOwned>(payload: &[u8], limit: u64) -> io::Result<(Vec<T>, u64)> {
     // Whatever goes wrong here, the cause is the record's content.
     let mut text = Vec::new();
     let mut decoder = zstd::stream::Decoder::new(payload).map_err(invalid)?;
@@ -90,10 +91,12 @@ fn decode_within<T: DeserializeOwned>(payload: &[u8], limit: u64) -> io::Result<
     if text.len() as u64 > limit {
         return Err(invalid("record is larger than the decoding limit"));
     }
-    text.split(|byte| *byte == b'\n')
+    let items = text
+        .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
         .map(|line| serde_json::from_slice(line).map_err(invalid))
-        .collect()
+        .collect::<io::Result<_>>()?;
+    Ok((items, text.len() as u64))
 }
 
 fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -150,7 +153,8 @@ mod tests {
         assert!(payload.len() < 1000);
         let expanded = 100 * (1000 + 3) as u64;
 
-        assert_eq!(decode_within::<String>(&payload, expanded).unwrap(), items);
+        let (decoded, size) = decode_within::<String>(&payload, expanded).unwrap();
+        assert_eq!((decoded, size), (items, expanded));
         let error = decode_within::<String>(&payload, expanded - 1).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("decoding limit"), "{error}");

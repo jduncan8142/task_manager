@@ -33,13 +33,15 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    not recognised as one. A process whose command line could not be read
    shows the one last read for it under the same name (after an `exec` the
    old arguments would be wrong), or an ellipsis if there is none. Those
-   waiting are read first at the next sample, the longest wait first, and
-   a process that makes itself new again by renaming itself goes to the
-   end of the line, so processes that force a re-read every time cannot
-   starve the rest. In a snapshot the budget counts a command line as it
-   is written, in JSON (a control character takes six bytes there), plus
-   48 bytes for each argument, which is about what an argument costs in
-   memory however short it is. If the command lines known do not fit, the
+   waiting are read first at the next sample, the longest wait first. A
+   process that makes itself new again by renaming itself is read once
+   more at the place it had and from then on joins at the end of the
+   line, so processes that force a re-read every time cannot starve the
+   rest. In a snapshot the budget counts a command line as it is stored,
+   in JSON (a control character takes six bytes there), plus 48 bytes for
+   each argument, which is about what an argument costs in memory however
+   short it is. What `tmcore` prints is escaped further, for the terminal
+   it may go to, and can be larger than the budget for that reason. If the command lines known do not fit, the
    longest are shortened until they do: whoever has the most to say gives
    way first. The same holds for what is remembered between samples.
    Whenever a command line shown is not a fresh and whole one for any of
@@ -63,14 +65,23 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    the cgroups nearest the root are kept, and the collector's status says
    the list is incomplete. Ordinary machines have hundreds to a few
    thousand of each.
-5. **A rollup in the making is bounded as well.** It follows at most
-   4,096 processes and as many cgroups; when there are more, those that
-   lead by CPU or by memory so far stay and the rest are forgotten, and
-   command lines are held only for the 40 leaders of each ranking. On a
-   machine that turns over more processes in a minute than that, a
-   process that would have made the top ten only by its last samples can
-   be missed.
-6. **OOM kills are settled from the leaves up.** What is known to have
+5. **A rollup in the making is bounded by the size of a snapshot.** It
+   follows every process and cgroup in the latest snapshot, since
+   forgetting one that is still there would restart its count. Of those
+   that have gone it keeps the 40 that lead by CPU and the 40 that lead by
+   memory: their numbers no longer change, so one outside the first ten
+   of them cannot be among the ten of the result, and the rest is margin.
+   The result is therefore the same as if nothing were forgotten, with
+   one exception: a process or cgroup that is missing from a snapshot
+   and back in a later one (a read that failed, a list cut at its limit)
+   is counted from when it came back, unless it was among those leaders.
+6. **Events are bounded in a record and in an answer.** A record is ended
+   once it holds 16,384 events, because one snapshot can bring an event
+   for every cgroup, each with its path. A reader accepts 32 MiB of
+   events from one record and reads 64 MiB for one question; a period
+   that holds more is answered with its earliest events and an error
+   that says so.
+7. **OOM kills are settled from the leaves up.** What is known to have
    happened below a cgroup (its children's kills, and what they in turn
    know) is passed to its parent, and a cgroup owes its parent's view only
    until the next reading. A kill seen first in a grandchild is therefore
@@ -78,7 +89,7 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    up (non-hierarchical counters) does not swallow a later kill, and a
    cgroup whose children could not be listed marks the tree incomplete, so
    that those children are not taken for new when they reappear.
-7. **A token in the place of a user is a secret.** In a URL or after `-u`,
+8. **A token in the place of a user is a secret.** In a URL or after `-u`,
    when the password is empty or a placeholder (`x`, `x-oauth-basic`), the
    user part is masked instead; `-u :token` masks the token.
 
@@ -86,12 +97,28 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
 
 - Making the limits small enough to be invisible. A local user who
   starts tens of thousands of processes or makes that many cgroups still
-  costs the recorder memory: with 40,000 processes and 25,000 cgroups
-  made up for the purpose, long command lines, everything new at every
-  sample, recording peaked between 105 and 135 MB (release build, Rust
-  1.100, `crates/tmcore/tests/footprint.rs`, which says how to run it),
-  against 8 MB for a made-up desktop. The shipped unit allows 256 MB.
-  This was measured in a test process, not yet under the unit's limit.
+  costs the recorder memory. With 40,000 processes and 25,000 cgroups
+  made up for the purpose (`crates/tmcore/tests/footprint.rs`, which
+  says how to run it), three runs of each case on the dev workstation
+  (release build, Rust 1.100) peaked at:
+
+  | Case | Peak, MiB |
+  |---|---|
+  | long command lines, nothing changing | 137 to 149 |
+  | long command lines, everything new at every sample | 120 to 140 |
+  | thousands of one-byte arguments, everything new | 129 to 162 |
+  | control characters, an OOM kill in every cgroup at every sample | 133 to 137 |
+  | 10,000 processes and 2,000 cgroups, everything new | 50 to 51 |
+  | a made-up desktop: 600 processes, 150 cgroups | 8 to 9 |
+
+  The spread is the allocator's, and it differs between machines: a
+  reviewer's runs of the previous commit ranged 116 to 174 MiB where
+  the same commit gave 104 to 137 here, and a harsher mix of the
+  reviewer's own, under a real 256 MiB limit, reached 207 to 223 MiB
+  without being killed (that was before events were bounded). Run here
+  in a scope with `MemoryMax=256M` and no swap, the four crowd cases
+  completed with the same peaks as without a limit. The shipped unit
+  allows 384 MB, to leave room for what was not tried.
 - Remembering the redaction of identical command lines. With the budget in
   place it would only save CPU in the benign case of many identical
   workers, which is already cheap.
