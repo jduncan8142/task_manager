@@ -4,7 +4,7 @@ A Linux task manager that is easy to read at a glance and deep enough for real
 troubleshooting, with GUI, CLI/TUI and AI (MCP) front ends for local and remote
 systems.
 
-**Status: early development (Phase 0).** Nothing here is usable yet.
+**Status: early development.** The core can sample a machine and print what it sees as JSON. There is no history, remote access or front end yet.
 
 ## Design in one paragraph
 
@@ -28,12 +28,14 @@ cargo build --release
 
 ## Use
 
-So far there is only the core, which samples the machine it runs on:
+So far there is only the core, which samples the machine it runs on. After
+building, the binary is `target/release/tmcore`:
 
 ```sh
-tmcore query --pretty                # one snapshot as JSON
-tmcore run --jsonl --interval 5      # one snapshot per line, every 5 seconds
-tmcore schema                        # the JSON Schema of a snapshot
+tmcore=target/release/tmcore
+$tmcore query --pretty               # one snapshot as JSON
+$tmcore run --jsonl --interval 5     # one snapshot per line, every 5 seconds
+$tmcore schema                       # the JSON Schema of a snapshot
 ```
 
 A snapshot holds host CPU, memory and pressure, every process, and the
@@ -41,9 +43,12 @@ cgroup v2 tree. It runs unprivileged: details the kernel only shows to a
 process's owner (such as per-process I/O) are simply absent for other users'
 processes.
 
-Secret-looking command-line arguments (`--password x`, `TOKEN=x`, passwords
-in URLs) are masked by default. This is a heuristic and cannot catch a secret
-passed as a bare argument. `--no-redact` turns it off.
+Secret-looking command-line arguments are masked by default: values passed
+under a secret-sounding name (`--password x`, `TOKEN=x`,
+`--env=DB_PASSWORD=x`, `Authorization: ...`, `?token=x`), passwords and
+tokens in URLs, and the same inside a command line given to `sh -c`. This is
+a heuristic. It cannot catch a secret passed as a bare argument or glued to
+a short option (`-pSECRET`). `--no-redact` turns it off.
 
 ## Development
 

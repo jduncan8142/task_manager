@@ -86,6 +86,7 @@ fn query(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
             Long("pretty") => args.pretty = true,
             Long("no-redact") => args.redact = false,
             Long("json") => {}
+            Short('h') | Long("help") => return Ok(Command::Help),
             other => return Err(other.unexpected()),
         }
     }
@@ -106,6 +107,7 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
             }
             Long("jsonl") => jsonl = true,
             Long("no-redact") => args.redact = false,
+            Short('h') | Long("help") => return Ok(Command::Help),
             other => return Err(other.unexpected()),
         }
     }
@@ -178,6 +180,18 @@ mod tests {
                 redact: true,
             }))
         );
+    }
+
+    #[test]
+    fn help_is_available_after_a_command_too() {
+        for args in [
+            &["--help"][..],
+            &["-h"],
+            &["query", "--help"],
+            &["run", "-h"],
+        ] {
+            assert_eq!(parse_args(args), Ok(Command::Help), "{args:?}");
+        }
     }
 
     #[test]

@@ -71,6 +71,7 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 
 ## Phase 6 — Depth
 - [ ] Collectors: `disk`, `net`, `systemd`, `gpu`, `hwmon`, `containers`, `journal`, `detail`
+- [ ] A cargo feature per collector, so a build carries only what a system needs
 - [ ] GPU reuse-vs-rewrite spike (T4)
 - [ ] `tm-helper` eBPF spike (T5), then per-process net + I/O latency
 - [ ] System mode: service user, capabilities, sandboxing

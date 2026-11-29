@@ -362,8 +362,9 @@ pub struct Cgroup {
     /// and `memory_max` absent, the limit is unknown.
     #[serde(default)]
     pub memory_unlimited: bool,
-    /// OOM kills in this cgroup itself, not its descendants, since it was
-    /// created (`oom_kill` in `memory.events.local`).
+    /// OOM kills in this cgroup and its descendants since it was created
+    /// (`oom_kill` in `memory.events`). For the root cgroup, kills on the
+    /// whole system since boot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oom_kills: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -382,7 +383,9 @@ pub struct Event {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[schemars(transform = open_tagged_enum)]
 pub enum EventKind {
-    /// The kernel OOM killer acted in a cgroup.
+    /// The kernel OOM killer acted in this cgroup, or in a cgroup below it
+    /// that no longer exists. The root (`/`) also stands for kills that no
+    /// cgroup limit caused.
     OomKill { cgroup: String },
     /// Pressure on a resource crossed the configured threshold.
     PressureHigh {
@@ -903,17 +906,28 @@ mod tests {
     /// system would notice a new field that forgot the attribute.
     #[test]
     fn every_float_field_is_checked_for_finiteness() {
-        let model = include_str!("lib.rs").split("#[cfg(test)]").next().unwrap();
+        // Ten floats of the snapshot model are checked in both directions.
+        // The eleventh, `avg10` of the pressure event, appears twice, each
+        // checked one way by design: once in the enum (written by the
+        // derive) and once in the hand-written reader.
+        assert_eq!(float_checks(include_str!("lib.rs")), (10, 2, vec![]));
+    }
+
+    /// Looks at every float field declared in `source` (before its tests)
+    /// and returns how many are checked for finiteness when both written
+    /// and read, how many in one direction only, and those not at all.
+    fn float_checks(source: &str) -> (usize, usize, Vec<String>) {
+        let model = source.split("#[cfg(test)]").next().unwrap();
         let lines: Vec<&str> = model.lines().map(str::trim).collect();
         let is_field = |line: &str| {
             line.contains(": ") && line.ends_with(',') && !line.starts_with(['#', '/'])
         };
-        let mut floats = 0;
+        let (mut both, mut one) = (0, 0);
+        let mut unchecked = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             if !is_field(line) || !(line.ends_with(": f64,") || line.ends_with("<f64>,")) {
                 continue;
             }
-            floats += 1;
             // The attributes of a field are the lines since the last field.
             let attributes: Vec<&str> = lines[..index]
                 .iter()
@@ -922,14 +936,18 @@ mod tests {
                 .copied()
                 .collect();
             let attributes = attributes.join(" ");
-            assert!(
-                attributes.contains("finite::"),
-                "line {}: `{line}` is not checked for finiteness",
-                index + 1
-            );
+            let read = attributes.contains("deserialize_with = \"finite::");
+            // "deserialize_with" contains "serialize_with"; look past it.
+            let written = attributes
+                .replace("deserialize_with", "")
+                .contains("serialize_with = \"finite::");
+            match (written, read) {
+                (true, true) => both += 1,
+                (false, false) => unchecked.push(format!("line {}: {line}", index + 1)),
+                _ => one += 1,
+            }
         }
-        // 11 fields of the model, plus `avg10` in the hand-written event reader.
-        assert_eq!(floats, 12);
+        (both, one, unchecked)
     }
 
     #[test]

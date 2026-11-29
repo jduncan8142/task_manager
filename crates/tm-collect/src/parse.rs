@@ -33,7 +33,7 @@ pub struct StatFile {
 
 pub fn stat(text: &str) -> Option<StatFile> {
     let mut out = StatFile::default();
-    let mut seen_total = false;
+    let (mut seen_total, mut seen_boot_time) = (false, false);
     for line in text.lines() {
         let mut fields = line.split_ascii_whitespace();
         let Some(key) = fields.next() else { continue };
@@ -44,9 +44,12 @@ pub fn stat(text: &str) -> Option<StatFile> {
             out.per_cpu.push((id.parse().ok()?, cpu_times(fields)?));
         } else if key == "btime" {
             out.boot_time_s = fields.next()?.parse().ok()?;
+            seen_boot_time = true;
         }
     }
-    seen_total.then_some(out)
+    // Without the boot time every process start time would be wrong, so a
+    // file that lacks it (a partial capture, say) is not usable.
+    (seen_total && seen_boot_time).then_some(out)
 }
 
 /// Fields: user nice system idle iowait irq softirq steal (guest time is
@@ -345,6 +348,8 @@ processes 4242
     #[test]
     fn stat_without_a_total_line_is_rejected() {
         assert_eq!(stat("cpu0 1 2 3 4\nbtime 5\n"), None);
+        assert_eq!(stat("cpu 1 2 3 4\ncpu0 1 2 3 4\n"), None);
+        assert!(stat("cpu 1 2 3 4\nbtime 5\n").is_some());
         assert_eq!(stat("cpu 1 2 3 4\ncpux 1 2 3 4\n"), None);
         assert_eq!(stat("cpu 1 2 x 4\n"), None);
         assert_eq!(stat("cpu 1 2\n"), None);
@@ -354,7 +359,7 @@ processes 4242
     #[test]
     fn stat_saturates_instead_of_overflowing() {
         let max = u64::MAX;
-        let parsed = stat(&format!("cpu {max} {max} {max} {max}\n")).unwrap();
+        let parsed = stat(&format!("cpu {max} {max} {max} {max}\nbtime {max}\n")).unwrap();
 
         assert_eq!(parsed.total.total, u64::MAX);
     }

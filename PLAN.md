@@ -67,8 +67,8 @@ Principles:
 | # | Crate | Responsibility | Notes |
 |---|---|---|---|
 | C1 | `tm-schema` | Versioned data model: host, process, cgroup, event, capability types. Unit, gpu and sensor types arrive with their collectors (phase 6), query/response types with the protocol (phase 3). | Version 0 is unstable; additive changes within a major version after that. Generates a JSON Schema that accepts the same additions. |
-| C2 | `tm-collect` | One collector per source behind a cargo feature and a runtime probe | See collector list below |
-| C3 | sampler (in `tmcore`) | Tiered schedule, on-demand detail, self-footprint budget and back-off under pressure | Phase 1 samples everything on one interval (default 5s), and a snapshot has one `interval_ms`. Tiers (host 1s, processes/cgroups 5s, slow items 60s) come with live subscribers in phase 3; each tier will then need its own window in the schema. Slow-changing process facts are already re-read only every 12th reading. |
+| C2 | `tm-collect` | One collector per source, each with a runtime probe. Cargo features to compile them in or out come in phase 6, when there are optional ones; `host`, `proc` and `cgroup` are always built. | See collector list below |
+| C3 | sampler (in `tm-collect`) | Tiered schedule, on-demand detail, self-footprint budget and back-off under pressure | Phase 1 samples everything on one interval (default 5s), and a snapshot has one `interval_ms`. Tiers (host 1s, processes/cgroups 5s, slow items 60s) come with live subscribers in phase 3; each tier will then need its own window in the schema. Slow-changing process facts are already re-read only every 12th reading. |
 | C4 | `tm-store` | RAM ring buffer; on-disk full-res tier (24h) and rollup tier (7d); retention and hard size cap; event log | Format chosen by spike (section 7, T1) |
 | C5 | api (in `tmcore`) | Unix socket server, `--stdio` mode, request/response + subscribe stream, one-shot `tmcore query --json [--at T]` | v1 wire: newline-delimited JSON-RPC. A binary encoding is negotiable later if measured overhead warrants, but it must be self-describing with named fields (CBOR, MessagePack); the schema types rule out positional formats. |
 | C6 | `tm-analyze` | "Why is it slow": PSI → responsible cgroups/units → processes → evidence. Deterministic, no LLM. | Library, used by core so every front end gets the same answer |
@@ -76,7 +76,7 @@ Principles:
 | C8 | `tm-helper` | Optional separate binary: eBPF per-process network and I/O latency, with CAP_BPF/CAP_PERFMON only | Installed and enabled explicitly |
 | C9 | `tm-export` | Sends rollups/events to an existing external time-series server, user-configured | Section 6 |
 
-Collectors (each a feature flag): `host` (cpu, mem, swap/zram, load), `proc` (process table, tree, per-process cpu/mem/io), `cgroup` (cgroup v2 tree, PSI, memory.events/OOM), `disk` (I/O, fs usage, SMART later), `net` (interfaces; per-process via helper), `systemd` (units, slices, scopes for app grouping), `gpu` (DRM fdinfo; NVML loaded at runtime), `hwmon` (temps, fans, power, battery), `containers` (Docker/Podman via cgroup + runtime metadata), `journal` (journald lines for a time window), `detail` (on-demand threads, fds, sockets, namespaces).
+Collectors (each a feature flag from phase 6 on): `host` (cpu, mem, swap/zram, load), `proc` (process table, tree, per-process cpu/mem/io), `cgroup` (cgroup v2 tree, PSI, memory.events/OOM), `disk` (I/O, fs usage, SMART later), `net` (interfaces; per-process via helper), `systemd` (units, slices, scopes for app grouping), `gpu` (DRM fdinfo; NVML loaded at runtime), `hwmon` (temps, fans, power, battery), `containers` (Docker/Podman via cgroup + runtime metadata), `journal` (journald lines for a time window), `detail` (on-demand threads, fds, sockets, namespaces).
 
 ### Add-ons
 

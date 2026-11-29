@@ -15,7 +15,8 @@ feeding several front ends, with history. PLAN.md has the full design.
 1. **Core plus add-ons.** `tmcore` is one binary holding the collector,
    history store and JSON API. `tm` (CLI/TUI), `tm-gui` and `tm-mcp` are
    separate add-ons that talk to it through a shared client library. A system
-   installs only what it needs; collectors are cargo features.
+   installs only what it needs; optional collectors become cargo features
+   when they arrive (phase 6).
 2. **Rust**, for memory safety and a small footprint. `unsafe` is forbidden
    by the workspace lint table. A crate that needs it (the eBPF helper,
    runtime loading of NVML) declares its own lint table instead of inheriting

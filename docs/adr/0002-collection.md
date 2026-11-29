@@ -29,17 +29,21 @@ stall information) and measured what they cost. See
    through JSON text exactly.
 6. **Slow-changing process facts are reused between readings.** Owner,
    command line and cgroup are re-read every 12th reading, staggered by pid,
-   and immediately when a process's name changes (as `exec` does). This cut
-   the CPU cost of a sample by about 40%. The price is that another kind of
+   and immediately when a process's name changes (as `exec` does). Together
+   with reading each file in one call instead of three, this cut the CPU
+   cost of a sample by about 40%. The price is that another kind of
    change to those three facts can take up to 12 readings to appear.
    Decisions that depend on a process's owner being current, such as the
    per-caller visibility rule of system mode, must read it fresh rather than
    use this cache.
 7. **Command lines are redacted at collection**, on by default, so nothing
    downstream (history, export, MCP) ever holds the unredacted form unless
-   the user turned redaction off. The rules are a heuristic keyed on
-   argument names and URL shapes; they cannot recognise a secret passed as a
-   bare argument.
+   the user turned redaction off. The rules are a heuristic: a value is
+   masked when the name it is passed under sounds secret, wherever that name
+   appears (an option, a nested assignment, a header, form or query data, a
+   command line given to `sh -c`), and the user part of URLs is masked. They
+   cannot recognise a secret passed as a bare argument, glued to a short
+   option, or starting with a dash, and they err towards masking too much.
 8. **One sampling interval for now.** A snapshot has a single `interval_ms`.
    Sampling the host more often than processes is deferred to phase 3, where
    live subscribers give it a purpose, and will need a window per tier in
@@ -47,6 +51,21 @@ stall information) and measured what they cost. See
 9. **A missing cgroup v2 mount or missing pressure information is reported,
    not fatal.** The snapshot's capability list says what is unavailable and
    why.
+10. **An OOM kill is attributed to the deepest cgroup that still exists.**
+    The kernel counts a kill in a cgroup and all its ancestors. A cgroup's
+    own share is its increase minus that of its surviving children, so a
+    kill in a cgroup that was removed straight afterwards (a service that
+    died) is reported on its parent instead of being lost. The root uses the
+    system-wide counter.
+11. **A pressure event marks a crossing, with a gap before the next.** Once
+    reported, a resource must fall below three quarters of the threshold
+    before it can be reported again, so a value hovering at the threshold
+    does not raise an event on every wobble.
+12. **Two small runtime dependencies in the core.** `lexopt` parses
+    arguments (no dependencies of its own, far smaller than a full CLI
+    framework). `rustix` provides the clock tick rate, page size, machine
+    name and effective user id through safe calls, which keeps `unsafe` out
+    of this project's code.
 
 ## Consequences
 

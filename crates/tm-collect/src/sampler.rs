@@ -13,9 +13,12 @@ use crate::parse::{self, CpuTimes, StatFile};
 use crate::{Error, Source, redact};
 
 const CGROUP_ROOT: &str = "sys/fs/cgroup";
-/// Stops a runaway or hostile cgroup tree from exhausting memory.
-const MAX_CGROUPS: usize = 20_000;
 const MAX_CGROUP_DEPTH: usize = 64;
+/// Once pressure has crossed the threshold it must fall below this share of
+/// the threshold before another crossing is reported. Without the gap, a
+/// value hovering at the threshold would raise an event on every wobble.
+const PRESSURE_REARM: f64 = 0.75;
+const RESOURCES: [Resource; 4] = [Resource::Cpu, Resource::Memory, Resource::Io, Resource::Irq];
 
 /// Facts about the sampled host that are not read from files.
 #[derive(Debug, Clone)]
@@ -41,6 +44,9 @@ pub struct Options {
     /// process changes its name, as `exec` does; any other change shows up
     /// within this many readings. `1` reads them every time.
     pub identity_refresh: u32,
+    /// Most cgroups read per sample. Stops a runaway or hostile cgroup tree
+    /// from exhausting memory; the rest of the tree is left out.
+    pub max_cgroups: usize,
 }
 
 impl Default for Options {
@@ -49,6 +55,7 @@ impl Default for Options {
             redact: true,
             pressure_threshold: 0.2,
             identity_refresh: 12,
+            max_cgroups: 20_000,
         }
     }
 }
@@ -63,6 +70,9 @@ pub struct Sampler {
     identities: HashMap<u32, Identity>,
     /// Readings taken so far.
     readings: u64,
+    /// Per entry of [`RESOURCES`]: whether pressure is above the threshold
+    /// and has not yet fallen far enough to be reported again.
+    pressure_high: [bool; 4],
 }
 
 /// The slow-changing facts about a process, reused between readings.
@@ -84,7 +94,6 @@ struct Reading {
     cpu: StatFile,
     procs: HashMap<u32, ProcCounters>,
     cgroups: HashMap<String, CgroupCounters>,
-    pressure: Option<Pressure>,
 }
 
 #[derive(Debug)]
@@ -115,6 +124,7 @@ impl Sampler {
             previous: None,
             identities: HashMap::new(),
             readings: 0,
+            pressure_high: [false; 4],
         }
     }
 
@@ -153,10 +163,17 @@ impl Sampler {
         let (processes, procs) = read_processes(source, &context, &mut self.identities)?;
         self.readings += 1;
         let (cgroups, cgroup_counters) = if cgroup_v2 {
-            walk_cgroups(source, baseline)
+            walk_cgroups(source, baseline, self.options.max_cgroups)
         } else {
             Default::default()
         };
+        // Runs on the first reading too, so that pressure which is already
+        // high then is not reported as a crossing on the second.
+        let crossed = pressure_crossings(
+            &mut self.pressure_high,
+            self.options.pressure_threshold,
+            &pressure,
+        );
 
         let snapshot = baseline.map(|baseline| Snapshot {
             schema_version: SCHEMA_VERSION,
@@ -172,8 +189,8 @@ impl Sampler {
                 load15,
             },
             memory,
-            events: self.events(wall_ms, baseline.reading, &pressure, &cgroup_counters),
-            pressure: pressure.clone(),
+            events: events(wall_ms, baseline.reading, &cgroup_counters, crossed),
+            pressure,
             processes,
             cgroups,
         });
@@ -182,7 +199,6 @@ impl Sampler {
             cpu,
             procs,
             cgroups: cgroup_counters,
-            pressure,
         });
         Ok(snapshot)
     }
@@ -231,51 +247,97 @@ impl Sampler {
             ],
         }
     }
+}
 
-    fn events(
-        &self,
-        at_ms: u64,
-        before: &Reading,
-        pressure: &Option<Pressure>,
-        cgroups: &HashMap<String, CgroupCounters>,
-    ) -> Vec<Event> {
-        let mut kinds = Vec::new();
+fn events(
+    at_ms: u64,
+    before: &Reading,
+    cgroups: &HashMap<String, CgroupCounters>,
+    crossed: Vec<EventKind>,
+) -> Vec<Event> {
+    oom_kills(before, cgroups)
+        .into_iter()
+        .map(|cgroup| EventKind::OomKill { cgroup })
+        .chain(crossed)
+        .map(|kind| Event { at_ms, kind })
+        .collect()
+}
 
-        let mut killed: Vec<&String> = cgroups
-            .iter()
-            .filter(|(path, now)| {
-                let earlier = before.cgroups.get(*path).and_then(|c| c.oom_kills);
-                matches!((earlier, now.oom_kills), (Some(earlier), Some(now)) if now > earlier)
-            })
-            .map(|(path, _)| path)
-            .collect();
-        killed.sort();
-        kinds.extend(killed.into_iter().map(|path| EventKind::OomKill {
-            cgroup: path.clone(),
-        }));
-
-        // Raised when the threshold is crossed, not for as long as it holds.
-        let threshold = self.options.pressure_threshold;
-        for resource in [Resource::Cpu, Resource::Memory, Resource::Io, Resource::Irq] {
-            let now = stalled(pressure, resource);
-            let earlier = stalled(&before.pressure, resource);
-            if let (Some(now), Some(earlier)) = (now, earlier)
-                && now >= threshold
-                && earlier < threshold
-            {
-                kinds.push(EventKind::PressureHigh {
-                    resource,
-                    cgroup: None,
-                    avg10: now,
-                });
-            }
-        }
-
-        kinds
-            .into_iter()
-            .map(|kind| Event { at_ms, kind })
-            .collect()
+/// The cgroups in which the OOM killer acted since `before`, in path order.
+///
+/// A cgroup's `oom_kill` counter covers the cgroup and everything below it.
+/// Its own share is its increase minus the increases of the children that
+/// still exist, so a kill in a cgroup that has since been removed (as
+/// happens when a service dies) shows up on the nearest surviving ancestor
+/// instead of being lost. The root's counter is the system-wide one, which
+/// also covers kills that no cgroup limit caused.
+fn oom_kills(before: &Reading, now: &HashMap<String, CgroupCounters>) -> Vec<String> {
+    if before.cgroups.is_empty() {
+        // Nothing to compare against: every count would look new.
+        return Vec::new();
     }
+    let increase = |path: &str, counters: &CgroupCounters| {
+        let Some(count) = counters.oom_kills else {
+            return 0;
+        };
+        match before.cgroups.get(path) {
+            Some(earlier) => earlier
+                .oom_kills
+                .map_or(0, |earlier| count.saturating_sub(earlier)),
+            // Created since the last reading, so all it has counted is new.
+            None => count,
+        }
+    };
+    let mut below: HashMap<&str, u64> = HashMap::new();
+    for (path, counters) in now {
+        if let Some(parent) = parent(path) {
+            *below.entry(parent).or_default() += increase(path, counters);
+        }
+    }
+    let mut killed: Vec<String> = now
+        .iter()
+        .filter(|(path, counters)| {
+            increase(path, counters) > below.get(path.as_str()).copied().unwrap_or(0)
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
+    killed.sort();
+    killed
+}
+
+/// The path of the cgroup above `path`; `None` for the root.
+fn parent(path: &str) -> Option<&str> {
+    match path.rfind('/')? {
+        _ if path == "/" => None,
+        0 => Some("/"),
+        slash => Some(&path[..slash]),
+    }
+}
+
+/// Reports each resource whose pressure has just risen to the threshold,
+/// and remembers which are high.
+fn pressure_crossings(
+    high: &mut [bool; 4],
+    threshold: f64,
+    pressure: &Option<Pressure>,
+) -> Vec<EventKind> {
+    let mut crossed = Vec::new();
+    for (resource, high) in RESOURCES.into_iter().zip(high) {
+        let Some(now) = stalled(pressure, resource) else {
+            continue;
+        };
+        if *high {
+            *high = now >= threshold * PRESSURE_REARM;
+        } else if now >= threshold {
+            *high = true;
+            crossed.push(EventKind::PressureHigh {
+                resource,
+                cgroup: None,
+                avg10: now,
+            });
+        }
+    }
+    crossed
 }
 
 /// What reading a process needs besides the process itself.
@@ -332,18 +394,19 @@ fn read_process(
     let due = (context.reading + u64::from(pid)).is_multiple_of(refresh);
     let known = identities
         .get(&pid)
-        .filter(|known| !due && known.start_ticks == stat.start_ticks && known.name == stat.name)
+        .filter(|known| known.start_ticks == stat.start_ticks && known.name == stat.name)
         .cloned();
     let identity = match known {
-        Some(identity) => identity,
-        None => {
-            let Some(identity) = read_identity(source, pid, &stat, context.options.redact) else {
-                identities.remove(&pid);
-                return None;
-            };
-            identities.insert(pid, identity.clone());
-            identity
-        }
+        Some(identity) if !due => identity,
+        known => match read_identity(source, pid, &stat, context.options.redact) {
+            Some(fresh) => {
+                identities.insert(pid, fresh.clone());
+                fresh
+            }
+            // The facts cannot be read right now. Keep what is known about
+            // this same process; with nothing known, leave it out.
+            None => known?,
+        },
     };
     // Kernel threads have no readable I/O counters.
     let io_now = if stat.kernel_thread {
@@ -490,13 +553,14 @@ fn stalled(pressure: &Option<Pressure>, resource: Resource) -> Option<f64> {
 fn walk_cgroups(
     source: &dyn Source,
     baseline: Option<Baseline>,
+    max_cgroups: usize,
 ) -> (Vec<Cgroup>, HashMap<String, CgroupCounters>) {
     let mut cgroups = Vec::new();
     let mut counters = HashMap::new();
     // Paths relative to the cgroup root; the root itself is "".
     let mut pending = vec![String::new()];
     while let Some(relative) = pending.pop() {
-        if cgroups.len() >= MAX_CGROUPS {
+        if cgroups.len() >= max_cgroups {
             break;
         }
         let dir = format!("{CGROUP_ROOT}{relative}");
@@ -514,8 +578,13 @@ fn walk_cgroups(
         let text = |file: &str| source.read_text(&format!("{dir}/{file}")).ok();
         let number = |file: &str| text(file).and_then(|text| parse::scalar_u64(&text));
         let cpu_usage_us = text("cpu.stat").and_then(|text| parse::keyed_u64(&text, "usage_usec"));
-        let oom_kills =
-            text("memory.events.local").and_then(|text| parse::keyed_u64(&text, "oom_kill"));
+        // The root has no memory.events; the system-wide count stands in.
+        let oom_kills = if relative.is_empty() {
+            source.read_text("proc/vmstat").ok()
+        } else {
+            text("memory.events")
+        }
+        .and_then(|text| parse::keyed_u64(&text, "oom_kill"));
         let memory_max = text("memory.max");
 
         let cpu = baseline.and_then(|baseline| {
@@ -694,7 +763,7 @@ mod tests {
             .insert(&format!("{dir}/memory.current"), "1048576\n")
             .insert(&format!("{dir}/memory.max"), "max\n")
             .insert(
-                &format!("{dir}/memory.events.local"),
+                &format!("{dir}/memory.events"),
                 format!("low 0\noom 0\noom_kill {oom_kills}\n"),
             );
     }
@@ -992,6 +1061,118 @@ mod tests {
     }
 
     #[test]
+    fn a_known_process_whose_facts_become_unreadable_keeps_them() {
+        let mut source = host();
+        set_process(&mut source, Proc::default());
+        let options = Options {
+            identity_refresh: 1,
+            ..Options::default()
+        };
+        let mut sampler = Sampler::new(facts(), options);
+        sample(&mut sampler, &source, 0);
+        source.remove("proc/4242/status");
+
+        for second in 1..4 {
+            let snapshot = sample(&mut sampler, &source, second).unwrap();
+            assert_eq!(snapshot.processes.len(), 1);
+            assert_eq!(snapshot.processes[0].uid, 1001);
+        }
+    }
+
+    #[test]
+    fn processes_that_exit_are_forgotten() {
+        let mut source = host();
+        for pid in [10, 11, 12] {
+            set_process(
+                &mut source,
+                Proc {
+                    pid,
+                    ..Proc::default()
+                },
+            );
+        }
+        let mut sampler = Sampler::new(facts(), Options::default());
+        sample(&mut sampler, &source, 0);
+        assert_eq!(sampler.identities.len(), 3);
+
+        for file in ["stat", "status", "cmdline", "cgroup", "io"] {
+            source.remove(&format!("proc/11/{file}"));
+        }
+        sample(&mut sampler, &source, 1);
+
+        let mut cached: Vec<u32> = sampler.identities.keys().copied().collect();
+        cached.sort_unstable();
+        assert_eq!(cached, [10, 12]);
+    }
+
+    #[test]
+    fn rates_are_per_second_whatever_the_window() {
+        let mut source = host();
+        set_process(&mut source, Proc::default());
+        set_cgroup(&mut source, "", 0, 0);
+        let mut sampler = Sampler::new(facts(), Options::default());
+        sample(&mut sampler, &source, 0);
+        set_process(
+            &mut source,
+            Proc {
+                cpu_ticks: 300,
+                io: Some((5 << 20, 0)),
+                ..Proc::default()
+            },
+        );
+        set_cgroup(&mut source, "", 1_250_000, 0);
+
+        let snapshot = sample(&mut sampler, &source, 5).unwrap();
+
+        assert_eq!(snapshot.interval_ms, 5000);
+        // 250 ticks at 100 ticks/s is 2.5 CPU-seconds, over 5 seconds.
+        assert_eq!(snapshot.processes[0].cpu, Some(0.5));
+        let io = snapshot.processes[0].io.as_ref().unwrap();
+        assert_eq!(io.read_bytes_per_s, Some(1 << 20));
+        assert_eq!(io.write_bytes_per_s, Some(0));
+        assert_eq!(snapshot.cgroups[0].cpu, Some(0.25));
+    }
+
+    #[test]
+    fn each_cpu_gets_its_own_usage() {
+        let mut source = host();
+        let mut sampler = Sampler::new(facts(), Options::default());
+        sample(&mut sampler, &source, 0);
+        // cpu0 gains 30 busy and 70 idle ticks; cpu2 gains 100 busy.
+        source.insert(
+            "proc/stat",
+            "cpu  230 0 0 870 0 0 0 0\ncpu0 55 0 0 470 0 0 0 0\ncpu2 175 0 0 400 0 0 0 0\nbtime 1700000000\n",
+        );
+
+        let snapshot = sample(&mut sampler, &source, 1).unwrap();
+
+        assert_eq!(
+            snapshot.cpu.per_cpu,
+            [CpuCore { id: 0, usage: 0.3 }, CpuCore { id: 2, usage: 1.0 }]
+        );
+        assert_eq!(snapshot.cpu.usage, 0.65);
+    }
+
+    #[test]
+    fn the_number_of_cgroups_read_is_capped() {
+        let mut source = host();
+        set_cgroup(&mut source, "", 0, 0);
+        for index in 0..20 {
+            set_cgroup(&mut source, &format!("/c{index}"), 0, 0);
+        }
+        let options = Options {
+            max_cgroups: 5,
+            ..Options::default()
+        };
+        let mut sampler = Sampler::new(facts(), options);
+        sample(&mut sampler, &source, 0);
+
+        let snapshot = sample(&mut sampler, &source, 1).unwrap();
+
+        assert_eq!(snapshot.cgroups.len(), 5);
+    }
+
+    #[test]
     fn processes_are_ordered_by_pid() {
         let mut source = host();
         for pid in [30, 4, 200] {
@@ -1126,32 +1307,138 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pressure_raises_an_event_when_it_crosses_the_threshold_only() {
+    /// The OOM events of the second reading, by cgroup.
+    fn oom_events(source: MemSource, change: impl FnOnce(&mut MemSource)) -> Vec<String> {
+        after_one_second(source, change)
+            .events
+            .into_iter()
+            .map(|event| match event.kind {
+                EventKind::OomKill { cgroup } => cgroup,
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A tree with `/a` and `/a/b`, no kills yet.
+    fn tree() -> MemSource {
         let mut source = host();
-        set_pressure(&mut source, "memory", 5.0);
-        set_pressure(&mut source, "cpu", 90.0);
+        for path in ["", "/a", "/a/b"] {
+            set_cgroup(&mut source, path, 0, 0);
+        }
+        source.insert("proc/vmstat", "nr_free_pages 1\noom_kill 5\n");
+        source
+    }
+
+    #[test]
+    fn an_oom_kill_is_reported_once_at_the_deepest_cgroup() {
+        // The kernel counts a kill in every ancestor too.
+        let killed = oom_events(tree(), |source| {
+            set_cgroup(source, "/a", 0, 1);
+            set_cgroup(source, "/a/b", 0, 1);
+            source.insert("proc/vmstat", "oom_kill 6\n");
+        });
+
+        assert_eq!(killed, ["/a/b"]);
+    }
+
+    #[test]
+    fn a_kill_in_a_cgroup_that_was_then_removed_goes_to_its_parent() {
+        let killed = oom_events(tree(), |source| {
+            set_cgroup(source, "/a", 0, 1);
+            for file in [
+                "cpu.stat",
+                "pids.current",
+                "memory.current",
+                "memory.max",
+                "memory.events",
+            ] {
+                source.remove(&format!("sys/fs/cgroup/a/b/{file}"));
+            }
+            source.insert("proc/vmstat", "oom_kill 6\n");
+        });
+
+        assert_eq!(killed, ["/a"]);
+    }
+
+    #[test]
+    fn a_kill_in_a_cgroup_created_since_the_last_reading_is_reported() {
+        let killed = oom_events(tree(), |source| {
+            set_cgroup(source, "/a", 0, 2);
+            set_cgroup(source, "/a/new", 0, 2);
+            source.insert("proc/vmstat", "oom_kill 7\n");
+        });
+
+        assert_eq!(killed, ["/a/new"]);
+    }
+
+    #[test]
+    fn a_kill_outside_every_cgroup_goes_to_the_root() {
+        let killed = oom_events(tree(), |source| {
+            source.insert("proc/vmstat", "oom_kill 6\n");
+        });
+
+        assert_eq!(killed, ["/"]);
+    }
+
+    #[test]
+    fn kills_counted_before_the_first_comparison_are_not_events() {
+        // No cgroups at the baseline, then a tree with old kills appears.
+        let killed = oom_events(host(), |source| {
+            set_cgroup(source, "", 0, 0);
+            set_cgroup(source, "/a", 0, 4);
+        });
+
+        assert!(killed.is_empty());
+    }
+
+    /// Pressure events over consecutive readings of memory pressure, given
+    /// in percent. The first value is the baseline.
+    fn crossings(percent: &[f64]) -> Vec<Option<f64>> {
+        let mut source = host();
         let mut sampler = Sampler::new(facts(), Options::default());
-        sample(&mut sampler, &source, 0);
+        let mut seen = Vec::new();
+        for (second, value) in percent.iter().enumerate() {
+            set_pressure(&mut source, "memory", *value);
+            if let Some(snapshot) = sample(&mut sampler, &source, second as u64) {
+                seen.push(match snapshot.events.as_slice() {
+                    [] => None,
+                    [
+                        Event {
+                            kind:
+                                EventKind::PressureHigh {
+                                    resource: Resource::Memory,
+                                    cgroup: None,
+                                    avg10,
+                                },
+                            ..
+                        },
+                    ] => Some(*avg10),
+                    other => panic!("unexpected events {other:?}"),
+                });
+            }
+        }
+        seen
+    }
 
-        set_pressure(&mut source, "memory", 30.0);
-        let crossing = sample(&mut sampler, &source, 1).unwrap();
-        set_pressure(&mut source, "memory", 40.0);
-        let still_high = sample(&mut sampler, &source, 2).unwrap();
+    #[test]
+    fn pressure_raises_an_event_when_it_crosses_the_threshold() {
+        // The default threshold is 20%.
+        assert_eq!(crossings(&[5.0, 30.0, 40.0]), [Some(0.3), None]);
+        assert_eq!(crossings(&[5.0, 19.99, 20.0]), [None, Some(0.2)]);
+    }
 
-        // CPU pressure was already high at the baseline: no crossing.
+    #[test]
+    fn pressure_already_high_at_the_first_reading_is_not_a_crossing() {
+        assert_eq!(crossings(&[90.0, 95.0, 30.0]), [None, None]);
+    }
+
+    #[test]
+    fn pressure_hovering_at_the_threshold_is_reported_once() {
+        // It must fall below 15% (three quarters of 20%) to count again.
         assert_eq!(
-            crossing.events,
-            [Event {
-                at_ms: 1_700_000_101_000,
-                kind: EventKind::PressureHigh {
-                    resource: Resource::Memory,
-                    cgroup: None,
-                    avg10: 0.3,
-                },
-            }]
+            crossings(&[5.0, 20.0, 19.99, 20.01, 15.5, 25.0, 14.5, 20.0]),
+            [Some(0.2), None, None, None, None, None, Some(0.2)]
         );
-        assert!(still_high.events.is_empty());
     }
 
     #[test]
