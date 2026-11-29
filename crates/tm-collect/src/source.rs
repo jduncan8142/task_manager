@@ -116,9 +116,17 @@ impl Source for LocalFs {
                 break;
             }
             let entry = entry?;
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                // Gone since it was listed. /proc lists a process that is
+                // on its way out without saying what kind of entry it is,
+                // and asking then finds nothing.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             // Links to directories are not listed, so a walk stays in the
             // tree it started in.
-            if entry.file_type()?.is_dir() {
+            if kind.is_dir() {
                 // A name that is not UTF-8 is listed in lossy form: it shows
                 // that the directory exists, though nothing in it can then
                 // be read.
