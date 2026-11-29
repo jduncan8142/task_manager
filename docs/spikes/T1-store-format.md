@@ -21,9 +21,9 @@ processes and 176 cgroups, release build, `scripts/footprint.sh`):
 
 | | no history | segments | sqlite |
 |---|---|---|---|
-| CPU, share of one core | 0.61%, 0.79% | 0.70% | 0.81% |
-| Memory (RSS) | 4.3 MB | 11.6 MB | 14.5 MB |
-| Binary size (stripped release) | | 2.2 MB | 4.2 MB |
+| CPU, share of one core | 0.78% | 0.62% | 0.66% |
+| Memory (RSS) | 4.2 MB | 8.9 MB | 11.6 MB |
+| Binary size (stripped release) | | 2.0 MB | 4.1 MB |
 | `query --at` (1 and 2 minutes ago) | | about 10 ms | about 10 ms |
 
 Both wrote about 6 KB per snapshot and 3.6 KB per one-minute rollup, which
@@ -31,11 +31,12 @@ extrapolates to roughly 100 MB a day of snapshots and 5 MB a day of
 rollups: about 140 MB for the default retention, well inside the 512 MiB
 default cap.
 
-These runs are far too short to choose on. Two and a half minutes means
-three or four writes, and the two runs without history, same binary, differ
-from each other by more than either backend differs from them (see
-[T2](T2-footprint.md)): the first row says nothing about which is
-cheaper. The
+These runs are far too short to choose on. Two minutes means two or three
+writes, and the run without history came out dearer than either run with
+it, which only shows that single runs vary by more than the backends
+differ (see [T2](T2-footprint.md)): the first row says nothing about which
+is cheaper. The query latency is from an earlier build and has not been
+measured again since. The
 extrapolated sizes assume the first minutes of a run are typical of a day,
 and query latency over a day of data is not measured at all.
 
@@ -47,14 +48,23 @@ and query latency over a day of data is not measured at all.
 2. CPU and memory of the recorder over the day, for each backend.
 3. Latency of `tmcore query --at` for now, an hour ago and 23 hours ago,
    and of `tmcore events` and `tmcore history`, with a day of data.
-4. That retention and the size cap hold: a day later, the snapshot tier
-   stops growing.
+4. That retention and the size cap hold. With the defaults a 24-hour run
+   cannot show either: a segment file goes only once everything in it is
+   over 24 hours old, so the snapshot tier first shrinks at about 25 hours,
+   and at an estimated 140 MB the 512 MiB cap is never reached. So either
+   the run lasts at least 27 hours, or (better, and it can run alongside)
+   a second pair of recorders uses `--keep-full-hours 1` and a cap small
+   enough to bite, such as `--max-mb 16`.
 5. Behaviour across suspend and resume, and across a recorder restart.
 
 ## How it could be run
 
 Two recorders side by side, one per backend, each with its own
-`--state-dir`, so both see the same day. That doubles the sampling load
+`--state-dir`, so both see the same day. The segments one should run from
+the shipped systemd unit, which so far has only been tried as a transient
+unit for a few seconds, never loaded from the file. SQLite removes rows
+exactly at the cutoff and segment files go a file at a time, so sizes are
+compared over equal windows, not at one moment. That doubles the sampling load
 while it runs, which does not disturb the comparison between them but does
 mean the CPU figures are each measured, not shared. The alternative is one
 backend per day, which compares two different days.

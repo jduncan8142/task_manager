@@ -3,7 +3,7 @@
 Date: 2026-11-28. Phase 1. Question from PLAN.md: can the core stay under
 about 15 MB of memory and 0.5% of one CPU at its default interval?
 
-**Answer so far: memory yes (about 4 MB sampling, 12 MB recording), CPU
+**Answer so far: memory yes (about 4 MB sampling, 9 MB recording), CPU
 not yet (0.6 to 0.8% at the 5 second default).**
 
 ## Setup
@@ -12,7 +12,8 @@ not yet (0.6 to 0.8% at the 5 second default).**
   cgroups at the time. An ordinary desktop session was running.
 - Release build of `tmcore` (about 813 KiB then, 850 KiB at the end of
   phase 1), run as
-  `tmcore run --jsonl --interval N` with output discarded.
+  `tmcore run --jsonl --interval N` with output discarded (from phase 2
+  on, with `--no-store`, or it records history as well).
 - Measured with `scripts/footprint.sh`: CPU time (user + system) from
   `/proc/<pid>/stat` over the window, as a share of one CPU, and resident
   memory at the end. Windows were 30 seconds, 60 for the 5 second interval.
@@ -59,8 +60,8 @@ row was taken after it finished.
 What this supports:
 
 - The final build read higher than the earlier one in both 5 s pairs (by
-  0.07 and 0.08 points) and, leaving out the first run of each, by about
-  0.15 points at 1 s (3.0% against 2.85%).
+  0.08 and 0.07 points, about a tenth) and, leaving out the first run of
+  each, by 0.10 points at 1 s (2.94% against 2.84%, about a thirtieth).
 - Both builds make the same system calls (about 3,150 `open` and 5,600
   `read` per sample), and their user and system CPU time over 20 samples at
   1 s, in three alternating runs, overlapped completely (0.12 to 0.20 s
@@ -68,27 +69,31 @@ What this supports:
 - Redacting every command line on the machine takes about 0.7 ms, and only
   a twelfth of them are redacted per sample.
 
-So the review changes cost at most about 5%, and the measurements cannot
-tell that from nothing. The same build measured twice differs by more:
-single runs here vary by 10 to 15%, and by more with what else the machine
-is doing.
+So the review changes may have cost something, between nothing and about a
+tenth, and these measurements cannot say where in that range. The same
+build measured twice differs by as much: single runs here vary by 10 to
+15%, and by more with what else the machine is doing.
 
 ## Measured again in phase 2
 
-On a quiet machine, 150 s windows at the 5 s default, in this order:
+At the 5 s default, on a quiet machine. Two sets of runs, an hour apart;
+between them the recorder was changed to compress snapshots as they arrive
+instead of holding a minute of them.
 
-| What | CPU (one core) | Memory |
+| What | First set (150 s runs) | Second set (130 s runs) |
 |---|---|---|
-| sampling only (`--no-store`) | 0.61% | 4.2 MB |
-| recording, segment files | 0.70% | 11.6 MB |
-| recording, SQLite | 0.81% | 14.5 MB |
-| sampling only, again | 0.79% | 4.4 MB |
+| sampling only (`--no-store`) | 0.61% and 0.79%, 4.3 MB | 0.78%, 4.2 MB |
+| recording, segment files | 0.70%, 11.6 MB | 0.62%, 8.9 MB |
+| recording, SQLite | 0.81%, 14.5 MB | 0.66%, 11.6 MB |
 
-The two sampling-only runs, same binary, ten minutes apart, bracket the
-other two. **The honest figure for sampling at the 5 s default is 0.6 to
-0.8% of one core**, and recording adds nothing these runs can resolve. The
-0.5% target is not met. Recording keeps a minute of snapshots in memory
-before writing them, which is where the extra 7 to 10 MB go.
+The sampling-only runs, same code throughout, range from 0.61% to 0.79%,
+and in the second set recording came out cheaper than not recording. **The
+honest figure for the 5 s default is 0.6 to 0.8% of one core, recording or
+not**; these runs cannot resolve what recording adds. The 0.5% target is
+not met. Memory is steadier: recording costs about 5 MB more than
+sampling with segment files and 7 MB more with SQLite. Run from the
+shipped unit's options at a 1 s interval, the recorder's whole cgroup
+peaked at 7.4 MB.
 
 ## Where the time goes
 

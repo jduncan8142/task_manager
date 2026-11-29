@@ -42,9 +42,9 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 - [x] `tmcore run` records history; `tmcore query --at`; `tmcore history`
 - [x] systemd user unit for the recorder (`dist/systemd/user/tmcore.service`; shipped, not installed)
 - [ ] Phase 2 PR through the review gate and merged
-- [ ] Store format spike (T1): 24h run with both formats, then decide and remove the loser (docs/spikes/T1-store-format.md)
+- [ ] Store format spike (T1): 24h run with both formats, then decide and remove the loser (docs/spikes/T1-store-format.md). If SQLite goes, the minimum Rust version can go back to 1.88.
 - [ ] 24h recording shown to stay within the disk cap (phase exit criterion)
-- [ ] Compress snapshots as they arrive instead of buffering a minute in memory (recorder uses about 12 MB, 4 MB without history)
+- [x] Compress and summarize snapshots as they arrive instead of buffering a minute in memory (recorder uses about 9 MB, 4 MB without history)
 
 ## Phase 3 — API + remote
 - [ ] RAM ring buffer for live queries and subscribers

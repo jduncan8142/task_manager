@@ -11,7 +11,8 @@ pub const USAGE: &str = "\
 Usage: tmcore <command> [options]
 
 Commands:
-  schema     Print the JSON Schema of the data model
+  schema     Print the JSON Schema of a snapshot; with --history, of what
+             query --at prints (a snapshot or a one-minute rollup)
   query      Print one snapshot as JSON: of now, or from history with --at
   run        Sample this machine continuously and record its history
   events     Print recorded events (OOM kills, high pressure) as JSON
@@ -38,9 +39,10 @@ Options for run:
                             arguments, on output or in the history
   --state-dir <DIR>         Where the history is kept
   --backend <NAME>          History format: segments (default) or sqlite
-  --keep-full-hours <N>     How long full snapshots are kept (default 24)
+  --keep-full-hours <N>     How long full snapshots are kept at least
+                            (default 24; up to an hour more)
   --keep-rollup-days <N>    How long one-minute summaries and events are
-                            kept (default 7)
+                            kept at least (default 7; up to a day more)
   --max-mb <N>              Disk space the history may use (default 512)
 
 Options for events:
@@ -65,7 +67,10 @@ or else $STATE_DIRECTORY, $XDG_STATE_HOME/tm, or ~/.local/state/tm.
 pub enum Command {
     Help,
     Version,
-    Schema,
+    /// The schema of a snapshot, or (`history`) of an answer from history.
+    Schema {
+        history: bool,
+    },
     Query(QueryArgs),
     QueryAt(AtArgs),
     Run(RunArgs),
@@ -139,7 +144,7 @@ pub fn parse(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
         Some(Short('h') | Long("help")) => Command::Help,
         Some(Short('V') | Long("version")) => Command::Version,
         Some(Value(name)) => match name.to_str() {
-            Some("schema") => Command::Schema,
+            Some("schema") => return schema(parser),
             Some("query") => return query(parser),
             Some("run") => return run(parser),
             Some("events") => return events(parser),
@@ -245,6 +250,18 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
         jsonl,
         store,
     }))
+}
+
+fn schema(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
+    let mut history = false;
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Long("history") => history = true,
+            Short('h') | Long("help") => return Ok(Command::Help),
+            other => return Err(other.unexpected()),
+        }
+    }
+    Ok(Command::Schema { history })
 }
 
 fn events(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {

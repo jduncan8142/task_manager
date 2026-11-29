@@ -16,27 +16,78 @@ use serde::de::DeserializeOwned;
 pub const MAX_DECODED_BYTES: u64 = 256 << 20;
 
 const LEVEL: i32 = 3;
+/// Largest decompression window accepted: 2^24 bytes, 16 MiB.
+const MAX_WINDOW_LOG: u32 = 24;
+
+/// Builds a record payload an item at a time, compressing as it goes, so
+/// that a minute of snapshots is never held in memory uncompressed.
+pub struct Writer {
+    encoder: zstd::stream::Encoder<'static, Vec<u8>>,
+    items: usize,
+    raw_bytes: u64,
+}
+
+impl Writer {
+    pub fn new() -> io::Result<Self> {
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), LEVEL)?;
+        // The checksum lets a reader tell a damaged record from a valid one.
+        encoder.include_checksum(true)?;
+        Ok(Self {
+            encoder,
+            items: 0,
+            raw_bytes: 0,
+        })
+    }
+
+    /// Adds one item, already serialized as a line of JSON without the
+    /// line end.
+    pub fn push_json(&mut self, json: &[u8]) -> io::Result<()> {
+        self.encoder.write_all(json)?;
+        self.encoder.write_all(b"\n")?;
+        self.items += 1;
+        self.raw_bytes += json.len() as u64 + 1;
+        Ok(())
+    }
+
+    pub fn items(&self) -> usize {
+        self.items
+    }
+
+    /// What a reader will have to hold to decode the payload so far.
+    pub fn raw_bytes(&self) -> u64 {
+        self.raw_bytes
+    }
+
+    pub fn finish(self) -> io::Result<Vec<u8>> {
+        self.encoder.finish()
+    }
+}
 
 pub fn encode<T: Serialize>(items: &[T]) -> io::Result<Vec<u8>> {
-    let mut encoder = zstd::stream::Encoder::new(Vec::new(), LEVEL)?;
-    // The checksum lets a reader tell a damaged record from a valid one.
-    encoder.include_checksum(true)?;
+    let mut writer = Writer::new()?;
     for item in items {
-        serde_json::to_writer(&mut encoder, item).map_err(io::Error::other)?;
-        encoder.write_all(b"\n")?;
+        writer.push_json(&serde_json::to_vec(item).map_err(io::Error::other)?)?;
     }
-    encoder.finish()
+    writer.finish()
 }
 
 pub fn decode<T: DeserializeOwned>(payload: &[u8]) -> io::Result<Vec<T>> {
+    decode_within(payload, MAX_DECODED_BYTES)
+}
+
+/// [`decode`] with the limit on the decompressed size given.
+fn decode_within<T: DeserializeOwned>(payload: &[u8], limit: u64) -> io::Result<Vec<T>> {
     // Whatever goes wrong here, the cause is the record's content.
     let mut text = Vec::new();
-    zstd::stream::Decoder::new(payload)
-        .map_err(invalid)?
-        .take(MAX_DECODED_BYTES + 1)
+    let mut decoder = zstd::stream::Decoder::new(payload).map_err(invalid)?;
+    // The writer's level uses a window of a few megabytes. A frame that
+    // asks for a far larger one was not written here.
+    decoder.window_log_max(MAX_WINDOW_LOG).map_err(invalid)?;
+    decoder
+        .take(limit.saturating_add(1))
         .read_to_end(&mut text)
         .map_err(invalid)?;
-    if text.len() as u64 > MAX_DECODED_BYTES {
+    if text.len() as u64 > limit {
         return Err(invalid("record is larger than the decoding limit"));
     }
     text.split(|byte| *byte == b'\n')
@@ -89,6 +140,20 @@ mod tests {
             kind(&payload[..payload.len() / 3]),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn a_record_that_expands_past_the_limit_is_refused() {
+        // Small on disk, large once decompressed.
+        let items = vec!["a".repeat(1000); 100];
+        let payload = encode(&items).unwrap();
+        assert!(payload.len() < 1000);
+        let expanded = 100 * (1000 + 3) as u64;
+
+        assert_eq!(decode_within::<String>(&payload, expanded).unwrap(), items);
+        let error = decode_within::<String>(&payload, expanded - 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("decoding limit"), "{error}");
     }
 
     #[test]

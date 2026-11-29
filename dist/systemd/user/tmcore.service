@@ -27,7 +27,7 @@ RestartSec=10
 # Stay out of the way of the work being observed.
 Nice=10
 IOSchedulingClass=idle
-# A ceiling far above normal use (about 15 MB), so a fault cannot eat the
+# A ceiling far above normal use (about 10 MB), so a fault cannot eat the
 # machine. Ignored if the memory controller is not delegated to the user.
 MemoryMax=256M
 
@@ -44,7 +44,13 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+# It opens no sockets at all; this leaves the local kind for libraries.
+RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# History holds command lines, and so would a core dump.
+LimitCORE=0
 
 [Install]
 WantedBy=default.target

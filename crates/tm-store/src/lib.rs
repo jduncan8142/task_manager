@@ -2,9 +2,10 @@
 //! History on disk: full snapshots for a day, one-minute rollups and events
 //! for a week, under a hard size cap.
 //!
-//! A [`Store`] is the single writer. It buffers the snapshots of the current
-//! wall-clock minute and, when the minute ends, writes them as one compressed
-//! chunk together with their [`Rollup`](tm_schema::Rollup) and events. A
+//! A [`Store`] is the single writer. It compresses the snapshots of the
+//! current wall-clock minute as they arrive and, when the minute ends,
+//! writes them as one record together with their
+//! [`Rollup`](tm_schema::Rollup) and events. A
 //! [`Reader`] answers questions about the past and may run in another
 //! process while the store writes; it sees everything up to the last
 //! finished minute.
@@ -21,7 +22,7 @@ mod sqlite;
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -30,21 +31,29 @@ use tm_schema::{Event, HistoryPoint, Resolution, Rollup, Snapshot};
 
 use backend::Backend;
 pub use backend::{Tier, TierStats};
-pub use rollup::summarize;
+pub use rollup::{Summary, summarize};
 
 pub const DEFAULT_FULL_RETENTION: Duration = Duration::from_secs(24 * 3600);
 pub const DEFAULT_ROLLUP_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 pub const DEFAULT_MAX_BYTES: u64 = 512 << 20;
 
 const MINUTE_MS: u64 = 60_000;
+/// The file that marks a directory as holding SQLite history.
+const SQLITE_FILE: &str = "history.sqlite";
 /// Open flag: fail rather than follow a symbolic link at the final path.
 pub(crate) const NOFOLLOW: i32 = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
 /// How old the nearest stored data may be and still answer a query. Beyond
 /// this the recorder was evidently not running at the time asked about.
 const STALE_AFTER_MS: u64 = 5 * MINUTE_MS;
-/// Flushes a chunk even if the minute never changes (a stuck clock), so the
-/// buffer cannot grow without bound.
+/// Ends a record even if the minute never changes (a stuck clock), so that
+/// one record cannot grow without bound.
 const MAX_PENDING: usize = 1024;
+/// Most uncompressed bytes of snapshots in one record. A minute that holds
+/// more is written as several records, and a single snapshot larger than
+/// this is not kept in full (its rollup and events are). Keeps what a
+/// reader must hold to decode a record well inside its own limit, and the
+/// compressed record inside the backend's.
+const MAX_CHUNK_BYTES: u64 = 48 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -97,8 +106,8 @@ impl Config {
 pub struct Store {
     backend: Box<dyn Backend>,
     config: Config,
-    /// Snapshots of the minute in progress.
-    pending: Vec<Snapshot>,
+    /// The record in progress.
+    minute: Option<Minute>,
     /// Held for as long as the store lives; the lock goes when it closes.
     _lock: File,
 }
@@ -110,21 +119,7 @@ impl Store {
     /// open, and with [`io::ErrorKind::InvalidInput`] if it already holds
     /// history written by a different backend.
     pub fn open(config: Config) -> io::Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&config.dir)?;
-        // Someone who can write to the parent directory could point a link
-        // at a directory of the user's choosing. Not following it here, and
-        // owner-only permissions from here down, keep everything inside.
-        if fs::symlink_metadata(&config.dir)?.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{} is a symbolic link", config.dir.display()),
-            ));
-        }
-        // A directory that already existed keeps the mode it had.
-        fs::set_permissions(&config.dir, fs::Permissions::from_mode(0o700))?;
+        private_dir(&config.dir)?;
 
         let lock = OpenOptions::new()
             .write(true)
@@ -149,7 +144,7 @@ impl Store {
             },
         )?;
 
-        if let Some(existing) = detect(&config.dir)
+        if let Some(existing) = detect(&config.dir)?
             && existing != config.backend
         {
             return Err(io::Error::new(
@@ -164,7 +159,7 @@ impl Store {
         Ok(Self {
             backend: open_backend(&config.dir, config.backend, true)?,
             config,
-            pending: Vec::new(),
+            minute: None,
             _lock: lock,
         })
     }
@@ -172,44 +167,66 @@ impl Store {
     /// Adds a snapshot. Snapshots are written out when their minute ends;
     /// call [`Store::flush`] before exiting to keep the last ones.
     pub fn record(&mut self, snapshot: Snapshot) -> io::Result<()> {
-        let minute = |snapshot: &Snapshot| snapshot.taken_at_ms / MINUTE_MS;
-        let new_minute = self
-            .pending
-            .first()
-            .is_some_and(|first| minute(first) != minute(&snapshot));
-        if new_minute || self.pending.len() >= MAX_PENDING {
+        let json = serde_json::to_vec(&snapshot).map_err(io::Error::other)?;
+        let number = snapshot.taken_at_ms / MINUTE_MS;
+        let ended = self.minute.as_ref().is_some_and(|minute| {
+            minute.number != number
+                || minute.summary_samples >= MAX_PENDING
+                || minute.snapshots.raw_bytes() + json.len() as u64 >= MAX_CHUNK_BYTES
+        });
+        if ended {
             self.flush()?;
         }
-        self.pending.push(snapshot);
-        Ok(())
+        let minute = match &mut self.minute {
+            Some(minute) => minute,
+            empty => empty.insert(Minute::new(number)?),
+        };
+        minute.add(&snapshot, &json)
     }
 
-    /// Writes out the buffered snapshots, their rollup and their events,
-    /// then applies retention and the size cap.
+    /// Writes out the record in progress (snapshots, their rollup and their
+    /// events), then applies retention and the size cap.
     ///
-    /// If writing fails the buffered snapshots are gone: a recorder that
-    /// cannot write (a full disk, say) must not hoard them in memory.
+    /// If writing fails the snapshots of that record are gone: a recorder
+    /// that cannot write (a full disk, say) must not hoard them in memory.
     pub fn flush(&mut self) -> io::Result<()> {
-        let mut chunk = std::mem::take(&mut self.pending);
-        // In time order even if the clock stepped back within the minute.
-        chunk.sort_by_key(|snapshot| snapshot.taken_at_ms);
-        let (Some(first), Some(last)) = (chunk.first(), chunk.last()) else {
+        let Some(minute) = self.minute.take() else {
             return Ok(());
         };
-        let (start_ms, end_ms) = (first.taken_at_ms, last.taken_at_ms);
-
-        self.backend
-            .append(Tier::Full, start_ms, end_ms, &codec::encode(&chunk)?)?;
-        if let Some(rollup) = summarize(&chunk) {
-            self.backend
-                .append(Tier::Rollup, start_ms, end_ms, &codec::encode(&[rollup])?)?;
+        let Some((first_ms, last_ms)) = minute.summary.taken() else {
+            return Ok(());
+        };
+        // Each tier is written whether or not another could be: the summary
+        // of a minute is worth having without its snapshots. The first
+        // failure is what is reported.
+        let mut results = Vec::new();
+        if minute.snapshots.items() > 0 {
+            let (start_ms, end_ms) = minute.kept;
+            results.push(
+                minute.snapshots.finish().and_then(|payload| {
+                    self.backend.append(Tier::Full, start_ms, end_ms, &payload)
+                }),
+            );
         }
-        let events: Vec<&Event> = chunk.iter().flat_map(|snapshot| &snapshot.events).collect();
-        if !events.is_empty() {
-            self.backend
-                .append(Tier::Events, start_ms, end_ms, &codec::encode(&events)?)?;
+        if let Some(rollup) = minute.summary.finish() {
+            // Filed under the start of its window, which is one interval
+            // before the first snapshot, so that a question about any
+            // moment in the window finds it.
+            results.push(
+                codec::encode(std::slice::from_ref(&rollup)).and_then(|payload| {
+                    self.backend
+                        .append(Tier::Rollup, rollup.start_ms, rollup.end_ms, &payload)
+                }),
+            );
         }
-        self.enforce_limits(end_ms)
+        if !minute.events.is_empty() {
+            results.push(codec::encode(&minute.events).and_then(|payload| {
+                self.backend
+                    .append(Tier::Events, first_ms, last_ms, &payload)
+            }));
+        }
+        results.push(self.enforce_limits(last_ms));
+        results.into_iter().collect()
     }
 
     /// Applies retention as of `now_ms`, then the size cap.
@@ -236,6 +253,54 @@ impl Store {
     }
 }
 
+/// One record in the making: the snapshots of (usually) a wall-clock
+/// minute, compressed as they arrive, and what is summarized from them.
+struct Minute {
+    /// Minutes since the Unix epoch.
+    number: u64,
+    snapshots: codec::Writer,
+    /// When the first and last of the snapshots kept in full were taken.
+    kept: (u64, u64),
+    summary: Summary,
+    summary_samples: usize,
+    events: Vec<Event>,
+}
+
+impl Minute {
+    fn new(number: u64) -> io::Result<Self> {
+        Ok(Self {
+            number,
+            snapshots: codec::Writer::new()?,
+            kept: (u64::MAX, 0),
+            summary: Summary::default(),
+            summary_samples: 0,
+            events: Vec::new(),
+        })
+    }
+
+    fn add(&mut self, snapshot: &Snapshot, json: &[u8]) -> io::Result<()> {
+        self.summary.add(snapshot);
+        self.summary_samples += 1;
+        self.events.extend(snapshot.events.iter().cloned());
+        // A snapshot too large for any record is summarized only.
+        if (json.len() as u64) < MAX_CHUNK_BYTES {
+            self.snapshots.push_json(json)?;
+            let taken = snapshot.taken_at_ms;
+            self.kept = (self.kept.0.min(taken), self.kept.1.max(taken));
+        }
+        Ok(())
+    }
+}
+
+/// Events found in a period, and how much could not be read.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EventLog {
+    /// Oldest first.
+    pub events: Vec<Event>,
+    /// Records of the period that were damaged and left out.
+    pub damaged_records: usize,
+}
+
 /// Read-only access to a history directory.
 pub struct Reader {
     backend: Box<dyn Backend>,
@@ -255,9 +320,10 @@ pub struct StoreStats {
 
 impl Reader {
     /// Opens `dir`. Fails with [`io::ErrorKind::NotFound`] if it holds no
-    /// history.
+    /// history, and with [`io::ErrorKind::Unsupported`] if it holds history
+    /// in a format this build cannot read.
     pub fn open(dir: &Path) -> io::Result<Self> {
-        let kind = detect(dir).ok_or_else(|| {
+        let kind = detect(dir)?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("no history in {}", dir.display()),
@@ -270,28 +336,44 @@ impl Reader {
     }
 
     /// The state of the host at `at_ms`: the last snapshot taken at or
-    /// before it or, where snapshots have aged out, the rollup of that
-    /// minute. `None` if nothing was recorded around then.
+    /// before it or, where snapshots have aged out or cannot be read, the
+    /// rollup whose window holds it. `None` if nothing was recorded around
+    /// then: the nearest data is older than five minutes and than two of
+    /// the sampling intervals in use at the time.
     pub fn at(&self, at_ms: u64) -> io::Result<Option<HistoryPoint>> {
-        let fresh = |recorded_ms: u64| at_ms.saturating_sub(recorded_ms) <= STALE_AFTER_MS;
+        let fresh = |recorded_ms: u64, interval_ms: u64| {
+            at_ms.saturating_sub(recorded_ms) <= STALE_AFTER_MS.max(interval_ms.saturating_mul(2))
+        };
 
+        let mut damaged = None;
         if let Some(record) = self.backend.latest_at(Tier::Full, at_ms)? {
-            let snapshot = codec::decode::<Snapshot>(&record.payload)?
-                .into_iter()
-                .filter(|snapshot| snapshot.taken_at_ms <= at_ms)
-                .max_by_key(|snapshot| snapshot.taken_at_ms);
-            if let Some(snapshot) = snapshot.filter(|snapshot| fresh(snapshot.taken_at_ms)) {
-                return Ok(Some(HistoryPoint {
-                    requested_ms: at_ms,
-                    resolution: Resolution::Full,
-                    snapshot: Some(snapshot),
-                    rollup: None,
-                }));
+            match codec::decode::<Snapshot>(&record.payload) {
+                Ok(snapshots) => {
+                    let snapshot = snapshots
+                        .into_iter()
+                        .filter(|snapshot| snapshot.taken_at_ms <= at_ms)
+                        .max_by_key(|snapshot| snapshot.taken_at_ms)
+                        .filter(|snapshot| fresh(snapshot.taken_at_ms, snapshot.interval_ms));
+                    if let Some(snapshot) = snapshot {
+                        return Ok(Some(HistoryPoint {
+                            requested_ms: at_ms,
+                            resolution: Resolution::Full,
+                            snapshot: Some(snapshot),
+                            rollup: None,
+                        }));
+                    }
+                }
+                // The summary of that minute may still be readable.
+                Err(error) => damaged = Some(error),
             }
         }
         if let Some(record) = self.backend.latest_at(Tier::Rollup, at_ms)? {
             let rollup = codec::decode::<Rollup>(&record.payload)?.pop();
-            if let Some(rollup) = rollup.filter(|rollup| fresh(rollup.end_ms)) {
+            let covers = |rollup: &Rollup| {
+                // A window is at least as long as one sampling interval.
+                fresh(rollup.end_ms, rollup.end_ms.saturating_sub(rollup.start_ms))
+            };
+            if let Some(rollup) = rollup.filter(covers) {
                 return Ok(Some(HistoryPoint {
                     requested_ms: at_ms,
                     resolution: Resolution::Rollup,
@@ -300,21 +382,28 @@ impl Reader {
                 }));
             }
         }
-        Ok(None)
+        match damaged {
+            Some(error) => Err(error),
+            None => Ok(None),
+        }
     }
 
-    /// Events that happened in `from_ms..=to_ms`, oldest first.
-    pub fn events(&self, from_ms: u64, to_ms: u64) -> io::Result<Vec<Event>> {
-        let mut events = Vec::new();
+    /// Events that happened in `from_ms..=to_ms`. A damaged record is left
+    /// out and counted, so that one bad minute does not hide a week.
+    pub fn events(&self, from_ms: u64, to_ms: u64) -> io::Result<EventLog> {
+        let mut log = EventLog::default();
         for record in self.backend.range(Tier::Events, from_ms, to_ms)? {
-            events.extend(
-                codec::decode::<Event>(&record.payload)?
-                    .into_iter()
-                    .filter(|event| (from_ms..=to_ms).contains(&event.at_ms)),
-            );
+            match codec::decode::<Event>(&record.payload) {
+                Ok(events) => log.events.extend(
+                    events
+                        .into_iter()
+                        .filter(|event| (from_ms..=to_ms).contains(&event.at_ms)),
+                ),
+                Err(_) => log.damaged_records += 1,
+            }
         }
-        events.sort_by_key(|event| event.at_ms);
-        Ok(events)
+        log.events.sort_by_key(|event| event.at_ms);
+        Ok(log)
     }
 
     pub fn stats(&self) -> io::Result<StoreStats> {
@@ -328,13 +417,88 @@ impl Reader {
     }
 }
 
-/// Which backend, if any, has data in `dir`.
-fn detect(dir: &Path) -> Option<BackendKind> {
-    #[cfg(feature = "sqlite")]
-    if sqlite::Sqlite::exists_in(dir) {
-        return Some(BackendKind::Sqlite);
+/// Makes `dir`, with any missing parents, a directory only its owner can
+/// use, after checking that no other user is in a position to redirect or
+/// replace any part of the path to it.
+///
+/// Refused: a symbolic link on the path made by another user; a directory
+/// on the real path owned by another user; one that everybody may write to
+/// without the sticky bit (as `/tmp` has); and `dir` itself being a link.
+/// Members of a group that may write to a directory on the path are
+/// trusted, as they are with everything else below it.
+fn private_dir(dir: &Path) -> io::Result<()> {
+    let dir = std::path::absolute(dir)?;
+    let me = rustix::process::geteuid().as_raw();
+    let ours = |uid: u32| uid == 0 || uid == me;
+    let refuse = |path: &Path, why: &str| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} {why}; history is not kept there", path.display()),
+        )
+    };
+
+    // The path as given, as far as it exists.
+    let mut existing = PathBuf::new();
+    let mut prefix = PathBuf::new();
+    for part in dir.components() {
+        prefix.push(part);
+        match fs::symlink_metadata(&prefix) {
+            Ok(found) if found.file_type().is_symlink() && !ours(found.uid()) => {
+                return Err(refuse(&prefix, "is a symbolic link made by another user"));
+            }
+            Ok(_) => existing.clone_from(&prefix),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
     }
-    segments::Segments::exists_in(dir).then_some(BackendKind::Segments)
+    // Where that really is.
+    let mut prefix = PathBuf::new();
+    for part in existing.canonicalize()?.components() {
+        prefix.push(part);
+        let found = fs::symlink_metadata(&prefix)?;
+        let open_to_all = found.mode() & 0o002 != 0 && found.mode() & 0o1000 == 0;
+        if !ours(found.uid()) {
+            return Err(refuse(&prefix, "belongs to another user"));
+        }
+        if open_to_all {
+            return Err(refuse(&prefix, "can be rearranged by any user"));
+        }
+    }
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let found = fs::symlink_metadata(&dir)?;
+    if found.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is a symbolic link", dir.display()),
+        ));
+    }
+    if found.uid() != me {
+        return Err(refuse(&dir, "belongs to another user"));
+    }
+    // A directory that already existed keeps the mode it had.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+}
+
+/// Which backend, if any, has data in `dir`. An error if it is one this
+/// build was made without.
+fn detect(dir: &Path) -> io::Result<Option<BackendKind>> {
+    if dir.join(SQLITE_FILE).is_file() {
+        #[cfg(feature = "sqlite")]
+        return Ok(Some(BackendKind::Sqlite));
+        #[cfg(not(feature = "sqlite"))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{} holds history in the sqlite format, which this build of tmcore cannot read",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(segments::Segments::exists_in(dir).then_some(BackendKind::Segments))
 }
 
 fn open_backend(dir: &Path, kind: BackendKind, write: bool) -> io::Result<Box<dyn Backend>> {

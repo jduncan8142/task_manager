@@ -16,6 +16,11 @@ use crate::{Error, MAX_FILE_BYTES, Source, redact};
 
 const CGROUP_ROOT: &str = "sys/fs/cgroup";
 const MAX_CGROUP_DEPTH: usize = 64;
+/// Most bytes of cgroup paths in one snapshot's cgroup list. Whoever may
+/// make cgroups chooses their names, up to 255 bytes a level.
+const MAX_CGROUP_PATH_BYTES: usize = 4 << 20;
+/// Most bytes of cgroup names over all processes of a snapshot.
+const MAX_PROCESS_CGROUP_BYTES: usize = 1 << 20;
 /// Once pressure has crossed the threshold it must fall below this share of
 /// the threshold before another crossing is reported. Without the gap, a
 /// value hovering at the threshold would raise an event on every wobble.
@@ -50,12 +55,16 @@ pub struct Options {
     /// from exhausting memory. The tree is read level by level, so what is
     /// left out is the deepest part, and the snapshot says it is incomplete.
     pub max_cgroups: usize,
-    /// Most bytes of command lines read, and redacted, per sample. A
-    /// command line is written by whoever starts the process and can be a
-    /// quarter of a megabyte; this bounds what a crowd of such processes
-    /// can cost. Processes past the budget show an ellipsis for a command
-    /// line until their next refresh, and the snapshot says it is
-    /// incomplete.
+    /// Most bytes of command lines read, and redacted, per sample, and
+    /// most bytes of command lines in one snapshot. A command line is
+    /// written by whoever starts the process and can be a quarter of a
+    /// megabyte; this bounds what a crowd of such processes can cost.
+    ///
+    /// A process whose command line could not be read for lack of budget
+    /// keeps the one known for it, or shows an ellipsis, and is first in
+    /// line at the next sample. If the command lines known do not fit a
+    /// snapshot, the longest are shortened until they do. Either way the
+    /// snapshot says it is incomplete.
     pub max_cmdline_bytes: usize,
 }
 
@@ -284,14 +293,16 @@ impl Sampler {
         if cgroups_cut {
             cgroup.reason = Some(format!(
                 "incomplete: the tree exceeds a limit ({} cgroups, {MAX_CGROUP_DEPTH} levels, \
-                 or {MAX_PATH_CHARS} characters in a path) and the rest was not read",
+                 {MAX_PATH_CHARS} characters in a path, or {MAX_CGROUP_PATH_BYTES} bytes of paths) \
+                 or could not be listed, and the rest was not read",
                 self.options.max_cgroups
             ));
         }
         let mut proc = status("proc", true, "");
         if cmdlines_cut {
             proc.reason = Some(format!(
-                "incomplete: command lines past {} bytes per sample were not read",
+                "incomplete: some command lines or cgroup names were left out or \
+                 shortened to keep within {} bytes of command lines per sample",
                 self.options.max_cmdline_bytes
             ));
         }
@@ -430,6 +441,79 @@ struct ProcessContext<'a> {
     cmdline_bytes_left: Cell<usize>,
 }
 
+/// The most each of `sizes` may be so that together they are within
+/// `budget`, when the largest give way first. `None` if they fit as they
+/// are.
+fn allowance(mut sizes: Vec<usize>, budget: usize) -> Option<usize> {
+    if sizes
+        .iter()
+        .fold(0usize, |sum, size| sum.saturating_add(*size))
+        <= budget
+    {
+        return None;
+    }
+    sizes.sort_unstable();
+    let mut left = budget;
+    for (index, size) in sizes.iter().enumerate() {
+        let remaining = sizes.len() - index;
+        // If everything from here on were this size, would it fit?
+        if size.saturating_mul(remaining) > left {
+            return Some(left / remaining);
+        }
+        left -= size;
+    }
+    None
+}
+
+/// Bytes a command line takes, counting a separator per argument.
+fn cmdline_bytes(args: &[String]) -> usize {
+    args.iter().map(|arg| arg.len() + 1).sum()
+}
+
+/// Shortens the longest command lines until all are within `budget` bytes
+/// together. Whether any was shortened.
+fn fit_command_lines(mut lines: Vec<&mut Vec<String>>, budget: usize) -> bool {
+    let sizes = lines.iter().map(|args| cmdline_bytes(args)).collect();
+    let Some(allowance) = allowance(sizes, budget) else {
+        return false;
+    };
+    for args in &mut lines {
+        if cmdline_bytes(args) <= allowance {
+            continue;
+        }
+        // Whole arguments from the front, as many as fit beside the mark.
+        let mark = "\u{2026}";
+        let mut used = mark.len() + 1;
+        let keep = args
+            .iter()
+            .take_while(|arg| {
+                used += arg.len() + 1;
+                used <= allowance
+            })
+            .count();
+        args.truncate(keep);
+        args.push(mark.to_owned());
+    }
+    true
+}
+
+/// Drops the longest cgroup names of processes until all are within
+/// `budget` bytes together. A name cut short would name another cgroup, so
+/// it goes whole. Whether any was dropped.
+fn fit_cgroup_names(mut names: Vec<&mut Option<String>>, budget: usize) -> bool {
+    let size = |name: &Option<String>| name.as_ref().map_or(0, String::len);
+    let sizes = names.iter().map(|name| size(name)).collect();
+    let Some(allowance) = allowance(sizes, budget) else {
+        return false;
+    };
+    for name in &mut names {
+        if size(name) > allowance {
+            **name = None;
+        }
+    }
+    true
+}
+
 /// What one pass over the process table gives.
 struct ProcessList {
     processes: Vec<Process>,
@@ -452,7 +536,15 @@ fn read_processes(
         .iter()
         .filter_map(|name| name.parse().ok())
         .collect();
-    pids.sort_unstable();
+    // In pid order, except that processes whose command line was skipped
+    // last time for lack of budget come first, so that nobody is starved by
+    // those who use the budget up.
+    pids.sort_unstable_by_key(|pid| {
+        let waiting = identities
+            .get(pid)
+            .is_some_and(|identity| identity.cmdline_skipped);
+        (!waiting, *pid)
+    });
 
     let mut processes = Vec::with_capacity(pids.len());
     let mut counters = HashMap::with_capacity(pids.len());
@@ -463,8 +555,23 @@ fn read_processes(
             counters.insert(pid, counter);
         }
     }
+    processes.sort_unstable_by_key(|process| process.pid);
     identities.retain(|pid, _| counters.contains_key(pid));
-    let cmdlines_cut = identities.values().any(|identity| identity.cmdline_skipped);
+
+    // What is kept between samples and what goes into the snapshot both
+    // stay within the budget, however many processes there are.
+    let budget = context.options.max_cmdline_bytes;
+    let mut cmdlines_cut = identities.values().any(|identity| identity.cmdline_skipped);
+    let cached = identities
+        .values_mut()
+        .map(|identity| &mut identity.cmdline);
+    cmdlines_cut |= fit_command_lines(cached.collect(), budget);
+    let shown = processes.iter_mut().map(|process| &mut process.cmdline);
+    cmdlines_cut |= fit_command_lines(shown.collect(), budget);
+    let cached = identities.values_mut().map(|identity| &mut identity.cgroup);
+    cmdlines_cut |= fit_cgroup_names(cached.collect(), MAX_PROCESS_CGROUP_BYTES);
+    let shown = processes.iter_mut().map(|process| &mut process.cgroup);
+    cmdlines_cut |= fit_cgroup_names(shown.collect(), MAX_PROCESS_CGROUP_BYTES);
     Ok(ProcessList {
         processes,
         counters,
@@ -485,13 +592,20 @@ fn read_process(
     // pays for all of them.
     let refresh = u64::from(context.options.identity_refresh.max(1));
     let due = (context.reading + u64::from(pid)).is_multiple_of(refresh);
-    let known = identities
+    // The same process as before, under the same name?
+    let same = identities
         .get(&pid)
-        .filter(|known| known.start_ticks == stat.start_ticks && known.name == stat.name)
-        .cloned();
+        .filter(|known| known.start_ticks == stat.start_ticks);
+    let known = same.filter(|known| known.name == stat.name).cloned();
+    // What to show if this sample has no budget left to read the command
+    // line: the one last read for this process, even if it has since
+    // changed its name.
+    let fallback = same
+        .filter(|known| !known.cmdline_skipped)
+        .map(|known| known.cmdline.clone());
     let identity = match known {
-        Some(identity) if !due => identity,
-        known => match read_identity(source, pid, &stat, context) {
+        Some(identity) if !due && !identity.cmdline_skipped => identity,
+        known => match read_identity(source, pid, &stat, context, fallback) {
             Some(fresh) => {
                 identities.insert(pid, fresh.clone());
                 fresh
@@ -570,16 +684,21 @@ fn read_identity(
     pid: u32,
     stat: &parse::PidStat,
     context: &ProcessContext,
+    fallback: Option<Vec<String>>,
 ) -> Option<Identity> {
     let text = |file: &str| source.read_text(&format!("proc/{pid}/{file}")).ok();
     let (uid, gid) = parse::status_ids(&text("status")?)?;
     let budget = &context.cmdline_bytes_left;
-    let cmdline_skipped = !stat.kernel_thread && budget.get() == 0;
+    let out_of_budget = !stat.kernel_thread && budget.get() == 0;
+    // With an earlier command line to show, nothing is missing; it is
+    // simply read again at the next refresh.
+    let cmdline_skipped = out_of_budget && fallback.is_none();
     // Kernel threads have no command line.
     let mut cmdline = if stat.kernel_thread {
         Vec::new()
-    } else if cmdline_skipped {
-        vec!["\u{2026}".to_owned()]
+    } else if out_of_budget {
+        // Already redacted and clipped, if it is an earlier one.
+        fallback.unwrap_or_else(|| vec!["\u{2026}".to_owned()])
     } else {
         source
             .read(&format!("proc/{pid}/cmdline"))
@@ -678,8 +797,10 @@ fn walk_cgroups(
     // that if the cap is reached it is the deepest levels that are missing
     // rather than whole top-level branches.
     let mut pending = VecDeque::from([String::new()]);
+    let mut path_bytes = 0;
     while let Some(relative) = pending.pop_front() {
-        if cgroups.len() >= max_cgroups {
+        path_bytes += relative.len();
+        if cgroups.len() >= max_cgroups || path_bytes > MAX_CGROUP_PATH_BYTES {
             cut = true;
             break;
         }
@@ -1744,9 +1865,30 @@ mod tests {
     }
 
     #[test]
-    fn command_lines_past_the_sample_budget_are_not_read() {
+    fn command_lines_past_the_sample_budget_wait_for_the_next_sample() {
         let mut source = host();
-        for pid in [10, 11, 12] {
+        let options = Options {
+            max_cmdline_bytes: 50_000,
+            ..Options::default()
+        };
+        let mut sampler = Sampler::new(facts(), options);
+        sample(&mut sampler, &source, 0);
+        // Then three processes start. One has a command line that uses the
+        // whole budget to read, though little of it is kept.
+        let greedy = b"/usr/bin/greedy\0".repeat(4000);
+        let greedy_named = |source: &mut MemSource, name| {
+            set_process(
+                source,
+                Proc {
+                    pid: 10,
+                    name,
+                    cmdline: &greedy,
+                    ..Proc::default()
+                },
+            );
+        };
+        greedy_named(&mut source, "greedy");
+        for pid in [11, 12] {
             set_process(
                 &mut source,
                 Proc {
@@ -1756,10 +1898,147 @@ mod tests {
                 },
             );
         }
+        let lines = |snapshot: &Snapshot| -> Vec<Vec<String>> {
+            snapshot
+                .processes
+                .iter()
+                .filter(|process| process.pid >= 10)
+                .map(|process| process.cmdline.clone())
+                .collect()
+        };
+        let sleep = vec!["/usr/bin/sleep".to_owned(), "infinity".to_owned()];
+        let unread = vec!["\u{2026}".to_owned()];
+
+        // The first sample had budget for the greedy one only.
+        let first = sample(&mut sampler, &source, 1).unwrap();
+        // It renames itself before every sample, to be read again each
+        // time. Those that had to wait are read before it.
+        greedy_named(&mut source, "greedy2");
+        let second = sample(&mut sampler, &source, 2).unwrap();
+        greedy_named(&mut source, "greedy3");
+        let third = sample(&mut sampler, &source, 3).unwrap();
+
+        assert_eq!(lines(&first)[1..], [unread.clone(), unread]);
+        let reason = collector(&first, "proc").reason.clone().unwrap();
+        assert!(reason.starts_with("incomplete"), "{reason}");
+        for later in [&second, &third] {
+            assert_eq!(lines(later)[0][0], "/usr/bin/greedy");
+            assert_eq!(lines(later)[1..], [sleep.clone(), sleep.clone()]);
+            assert_eq!(collector(later, "proc").reason, None);
+        }
+    }
+
+    #[test]
+    fn a_known_command_line_is_kept_when_there_is_no_budget_to_read_it_again() {
+        let mut source = host();
+        let greedy = b"/usr/bin/greedy\0".repeat(4000);
+        set_process(
+            &mut source,
+            Proc {
+                pid: 20,
+                cmdline: b"/usr/bin/sleep\0infinity\0",
+                ..Proc::default()
+            },
+        );
         let options = Options {
-            // Enough for one command line and part of the next.
-            max_cmdline_bytes: 25,
+            max_cmdline_bytes: 50_000,
             identity_refresh: 1,
+            ..Options::default()
+        };
+        let mut sampler = Sampler::new(facts(), options);
+        sample(&mut sampler, &source, 0);
+        // A newcomer with a lower pid takes the whole budget from now on.
+        set_process(
+            &mut source,
+            Proc {
+                pid: 10,
+                cmdline: &greedy,
+                ..Proc::default()
+            },
+        );
+
+        let snapshot = sample(&mut sampler, &source, 1).unwrap();
+
+        let known = snapshot.processes.iter().find(|p| p.pid == 20).unwrap();
+        assert_eq!(known.cmdline, ["/usr/bin/sleep", "infinity"]);
+    }
+
+    #[test]
+    fn command_lines_that_do_not_fit_a_snapshot_are_shortened_longest_first() {
+        let line = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let mut short = line(&["ls", "-l"]);
+        let mut medium = line(&["/usr/bin/python3", "-m", "http.server", "8000"]);
+        let mut long = line(&["java", "-cp", &"x".repeat(200), "Main", "--verbose"]);
+        let before = (short.clone(), medium.clone());
+
+        // Everything fits: nothing changes.
+        assert!(!fit_command_lines(
+            vec![&mut short, &mut medium, &mut long],
+            1000
+        ));
+        assert_eq!(long.len(), 5);
+
+        // Not everything fits: the long one gives way, the others stay.
+        assert!(fit_command_lines(
+            vec![&mut short, &mut medium, &mut long],
+            100
+        ));
+        assert_eq!((short.clone(), medium.clone()), before);
+        assert_eq!(long, ["java", "-cp", "\u{2026}"]);
+        let total: usize = [&short, &medium, &long]
+            .iter()
+            .map(|l| cmdline_bytes(l))
+            .sum();
+        assert!(total <= 100, "{total}");
+
+        // Hardly anything fits: everyone keeps a mark at least.
+        assert!(fit_command_lines(
+            vec![&mut short, &mut medium, &mut long],
+            10
+        ));
+        for line in [&short, &medium, &long] {
+            assert_eq!(line.last().unwrap(), "\u{2026}");
+        }
+    }
+
+    #[test]
+    fn the_allowance_is_what_lets_the_small_stay_whole() {
+        assert_eq!(allowance(vec![10, 20, 30], 60), None);
+        assert_eq!(allowance(vec![10, 20, 300], 60), Some(30));
+        assert_eq!(allowance(vec![100, 100, 100], 60), Some(20));
+        assert_eq!(allowance(vec![5, 100, 100], 60), Some(27));
+        assert_eq!(allowance(vec![usize::MAX, usize::MAX], 60), Some(30));
+        assert_eq!(allowance(vec![], 0), None);
+        assert_eq!(allowance(vec![1], 0), Some(0));
+    }
+
+    #[test]
+    fn cgroup_names_of_processes_that_do_not_fit_are_dropped_longest_first() {
+        let mut short = Some("/a".to_owned());
+        let mut long = Some("/".to_owned() + &"x".repeat(100));
+        let mut none = None;
+
+        assert!(!fit_cgroup_names(
+            vec![&mut short, &mut long, &mut none],
+            200
+        ));
+        assert!(fit_cgroup_names(vec![&mut short, &mut long, &mut none], 50));
+
+        assert_eq!((short.as_deref(), long, none), (Some("/a"), None, None));
+    }
+
+    #[test]
+    fn a_cgroup_tree_with_too_much_path_text_is_cut() {
+        let mut source = host();
+        set_cgroup(&mut source, "", 0, 0);
+        // 200 bytes a level, the kernel allows 255; 4 MiB is reached well
+        // before the count limit.
+        let name = "n".repeat(200);
+        for index in 0..25_000 {
+            set_cgroup(&mut source, &format!("/{name}{index}"), 0, 0);
+        }
+        let options = Options {
+            max_cgroups: 100_000,
             ..Options::default()
         };
         let mut sampler = Sampler::new(facts(), options);
@@ -1767,15 +2046,10 @@ mod tests {
 
         let snapshot = sample(&mut sampler, &source, 1).unwrap();
 
-        let lines: Vec<&[String]> = snapshot
-            .processes
-            .iter()
-            .map(|process| process.cmdline.as_slice())
-            .collect();
-        assert_eq!(lines[0], ["/usr/bin/sleep", "infinity"]);
-        assert_eq!(lines[1], ["/usr/bin/sleep", "infinity"]);
-        assert_eq!(lines[2], ["\u{2026}"]);
-        let reason = collector(&snapshot, "proc").reason.clone().unwrap();
+        let bytes: usize = snapshot.cgroups.iter().map(|c| c.path.len()).sum();
+        assert!(bytes <= MAX_CGROUP_PATH_BYTES, "{bytes}");
+        assert!(snapshot.cgroups.len() > 10_000);
+        let reason = collector(&snapshot, "cgroup").reason.clone().unwrap();
         assert!(reason.starts_with("incomplete"), "{reason}");
     }
 

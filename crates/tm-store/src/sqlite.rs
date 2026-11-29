@@ -10,16 +10,20 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::backend::{Backend, MAX_RECORD_BYTES, Record, Tier, TierStats};
 
-const FILE: &str = "history.sqlite";
-/// How much time `drop_oldest` removes at once.
-const DROP_SPAN_MS: i64 = 3_600_000;
+const FILE: &str = crate::SQLITE_FILE;
+/// How much time `drop_oldest` removes at once: a minute, which is one
+/// record of each tier in ordinary use.
+const DROP_SPAN_MS: i64 = 60_000;
 
 pub struct Sqlite {
     connection: Connection,
+    /// Where the last record appended to each tier starts.
+    last_start: [Option<i64>; 3],
 }
 
 impl Sqlite {
@@ -38,9 +42,15 @@ impl Sqlite {
                 .mode(0o600)
                 .custom_flags(crate::NOFOLLOW)
                 .open(&path)?;
-            let connection = Connection::open(&path).map_err(other)?;
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+            let connection = Connection::open_with_flags(&path, flags).map_err(other)?;
             connection
                 .pragma_update(None, "journal_mode", "WAL")
+                .map_err(other)?;
+            // The write-ahead log is cut back to this after a checkpoint,
+            // instead of staying as large as the largest burst of writes.
+            connection
+                .pragma_update(None, "journal_size_limit", 8 << 20)
                 .map_err(other)?;
             connection
                 .pragma_update(None, "synchronous", "NORMAL")
@@ -58,19 +68,26 @@ impl Sqlite {
                 .map_err(other)?;
             connection
         } else {
-            Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(other)?
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+            Connection::open_with_flags(&path, flags).map_err(other)?
         };
+        // The file is data, not code: nothing in its schema (views,
+        // triggers, virtual tables) is to be trusted or run.
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+            .map_err(other)?;
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+            .map_err(other)?;
         // A reader and the writer can briefly need the same lock (a
         // checkpoint); wait for it rather than fail.
         connection
             .busy_timeout(std::time::Duration::from_secs(5))
             .map_err(other)?;
-        Ok(Self { connection })
-    }
-
-    /// Whether `dir` holds data of this backend.
-    pub fn exists_in(dir: &Path) -> bool {
-        dir.join(FILE).is_file()
+        Ok(Self {
+            connection,
+            last_start: [None; 3],
+        })
     }
 }
 
@@ -117,17 +134,18 @@ impl Backend for Sqlite {
                 "INSERT INTO records (tier, start_ms, end_ms, payload) VALUES (?1, ?2, ?3, ?4)",
                 params![tier_id(tier), signed(start_ms), signed(end_ms), payload],
             )
-            .map(drop)
-            .map_err(other)
+            .map_err(other)?;
+        self.last_start[tier_id(tier) as usize] = Some(signed(start_ms));
+        Ok(())
     }
 
     fn latest_at(&self, tier: Tier, at_ms: u64) -> io::Result<Option<Record>> {
         self.connection
             .query_row(
                 "SELECT start_ms, end_ms, payload FROM records
-                 WHERE tier = ?1 AND start_ms <= ?2
+                 WHERE tier = ?1 AND start_ms <= ?2 AND LENGTH(payload) <= ?3
                  ORDER BY start_ms DESC LIMIT 1",
-                params![tier_id(tier), signed(at_ms)],
+                params![tier_id(tier), signed(at_ms), MAX_RECORD_BYTES as i64],
                 record,
             )
             .optional()
@@ -139,13 +157,18 @@ impl Backend for Sqlite {
             .connection
             .prepare(
                 "SELECT start_ms, end_ms, payload FROM records
-                 WHERE tier = ?1 AND end_ms >= ?2 AND start_ms <= ?3
+                 WHERE tier = ?1 AND end_ms >= ?2 AND start_ms <= ?3 AND LENGTH(payload) <= ?4
                  ORDER BY start_ms",
             )
             .map_err(other)?;
         let rows = statement
             .query_map(
-                params![tier_id(tier), signed(from_ms), signed(to_ms)],
+                params![
+                    tier_id(tier),
+                    signed(from_ms),
+                    signed(to_ms),
+                    MAX_RECORD_BYTES as i64
+                ],
                 record,
             )
             .map_err(other)?;
@@ -163,13 +186,41 @@ impl Backend for Sqlite {
     }
 
     fn drop_oldest(&mut self, tier: Tier) -> io::Result<bool> {
+        let tier = tier_id(tier);
+        // The record last written stays, whatever its time says about its
+        // age (a clock that was ahead leaves rows from the future). Before
+        // anything is written, the newest stands in for it.
+        let kept = match self.last_start[tier as usize] {
+            Some(last) => Some(last),
+            None => self
+                .connection
+                .query_row(
+                    "SELECT MAX(start_ms) FROM records WHERE tier = ?1",
+                    params![tier],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .map_err(other)?,
+        };
+        let Some(kept) = kept else {
+            return Ok(false);
+        };
+        let oldest: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT MIN(start_ms) FROM records WHERE tier = ?1 AND start_ms <> ?2",
+                params![tier, kept],
+                |row| row.get(0),
+            )
+            .map_err(other)?;
+        let Some(oldest) = oldest else {
+            return Ok(false);
+        };
         let removed = self
             .connection
             .execute(
-                "DELETE FROM records WHERE tier = ?1 AND start_ms < ?2 +
-                     (SELECT MIN(start_ms) FROM records WHERE tier = ?1)
-                 AND start_ms < (SELECT MAX(start_ms) FROM records WHERE tier = ?1)",
-                params![tier_id(tier), DROP_SPAN_MS],
+                "DELETE FROM records
+                 WHERE tier = ?1 AND start_ms >= ?2 AND start_ms < ?3 AND start_ms <> ?4",
+                params![tier, oldest, oldest.saturating_add(DROP_SPAN_MS), kept],
             )
             .map_err(other)?;
         Ok(removed > 0)

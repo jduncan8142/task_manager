@@ -5,7 +5,8 @@ members = ["crates/tm-collect", "crates/tm-schema", "crates/tm-store", "crates/t
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-# 1.88 is the first release with let chains, which the collectors use.
+# The code itself needs 1.88 (let chains). 1.89 is what the optional SQLite
+# backend's rusqlite release asks for; if that backend goes, this can too.
 rust-version = "1.89"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/jduncan8142/task_manager"

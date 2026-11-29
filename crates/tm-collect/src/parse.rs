@@ -6,7 +6,7 @@
 //! arithmetic saturates, and strings are clipped.
 
 use tm_schema::limits::{
-    MAX_ARG_CHARS, MAX_ARGS, MAX_CMDLINE_CHARS, MAX_HOST_TEXT_CHARS, MAX_NAME_CHARS, MAX_PATH_CHARS,
+    MAX_ARG_CHARS, MAX_ARGS, MAX_CMDLINE_BYTES, MAX_HOST_TEXT_CHARS, MAX_NAME_CHARS, MAX_PATH_CHARS,
 };
 use tm_schema::{MemStat, ProcState, PsiLine, PsiResource};
 
@@ -277,7 +277,7 @@ pub fn cmdline(bytes: &[u8]) -> Vec<String> {
 }
 
 /// Clips each argument to [`MAX_ARG_CHARS`] and the command line as a whole
-/// to [`MAX_CMDLINE_CHARS`], marking each cut with an ellipsis.
+/// to [`MAX_CMDLINE_BYTES`], marking each cut with an ellipsis.
 pub fn clip_args(args: &mut Vec<String>) {
     let mut total = 0;
     for index in 0..args.len() {
@@ -285,8 +285,8 @@ pub fn clip_args(args: &mut Vec<String>) {
         if arg.chars().nth(MAX_ARG_CHARS).is_some() {
             *arg = clip(arg, MAX_ARG_CHARS);
         }
-        total += arg.chars().count();
-        if total > MAX_CMDLINE_CHARS {
+        total += arg.len();
+        if total > MAX_CMDLINE_BYTES {
             // This argument goes too; the first always stays.
             args.truncate(index.max(1));
             args.push("\u{2026}".to_owned());
@@ -602,8 +602,9 @@ full avg10=5.00 avg60=0.00 avg300=0.00 total=789
 
     #[test]
     fn a_command_line_is_clipped_as_a_whole_too() {
+        // 256 two-byte characters to an argument: 512 bytes.
         let per_arg = MAX_ARG_CHARS / 2;
-        let fit = MAX_CMDLINE_CHARS / per_arg;
+        let fit = MAX_CMDLINE_BYTES / (2 * per_arg);
         let mut args = vec!["é".repeat(per_arg); fit];
         let all = args.clone();
 

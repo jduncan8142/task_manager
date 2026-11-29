@@ -44,6 +44,13 @@ fn schema_prints_the_snapshot_json_schema() {
     let schema: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(schema["title"], "Snapshot");
     assert!(schema["properties"]["processes"].is_object());
+
+    let output = tmcore(&["schema", "--history"]);
+    assert!(output.status.success());
+    let schema: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(schema["title"], "HistoryPoint");
+    assert!(schema["$defs"]["Rollup"].is_object());
+    assert!(schema["$defs"]["Snapshot"].is_object());
 }
 
 #[test]
@@ -232,6 +239,98 @@ fn run_records_history_that_survives_a_stop_and_can_be_queried() {
     assert_eq!(too_early.status.code(), Some(1));
     assert!(too_early.stdout.is_empty());
     assert!(stderr(&too_early).contains("nothing was recorded around that time"));
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn the_sqlite_backend_records_and_answers_too() {
+    let state = TempDir::new().unwrap();
+    let mut recording = command()
+        .args([
+            "run",
+            "--interval",
+            "1",
+            "--backend",
+            "sqlite",
+            "--state-dir",
+        ])
+        .arg(state.path())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(2600));
+    terminate(&recording);
+    assert!(recording.wait().unwrap().success());
+
+    let report = with_state(&["history"], state.path());
+    assert!(report.status.success(), "{}", stderr(&report));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&report)).unwrap();
+    assert_eq!(report["backend"], "sqlite");
+    assert!(report["full"]["records"].as_u64().unwrap() >= 1);
+
+    let answer = with_state(&["query", "--at", "now"], state.path());
+    assert!(answer.status.success(), "{}", stderr(&answer));
+    let point: HistoryPoint = serde_json::from_str(&stdout(&answer)).unwrap();
+    assert_eq!(point.resolution, Resolution::Full);
+
+    // The directory keeps its format: the default backend is refused.
+    let other = command()
+        .args(["run", "--interval", "1", "--state-dir"])
+        .arg(state.path())
+        .output()
+        .unwrap();
+    assert_eq!(other.status.code(), Some(1));
+    assert!(stderr(&other).contains("sqlite"), "{}", stderr(&other));
+}
+
+#[test]
+fn a_closed_terminal_or_a_quit_also_writes_out_the_unfinished_minute() {
+    for signal in ["-HUP", "-QUIT"] {
+        let state = TempDir::new().unwrap();
+        let mut recording = recorder(state.path());
+        std::thread::sleep(Duration::from_millis(1600));
+        let sent = Command::new("kill")
+            .args([signal, &recording.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let status = recording.wait().unwrap();
+        assert!(status.success(), "{signal}: {status}");
+
+        let report = with_state(&["history"], state.path());
+        assert!(report.status.success(), "{signal}: {}", stderr(&report));
+        let report: serde_json::Value = serde_json::from_str(&stdout(&report)).unwrap();
+        assert!(report["full"]["records"].as_u64().unwrap() >= 1, "{signal}");
+    }
+}
+
+#[test]
+fn damaged_event_records_are_reported_after_the_readable_ones() {
+    let state = TempDir::new().unwrap();
+    let mut recording = recorder(state.path());
+    std::thread::sleep(Duration::from_millis(1600));
+    terminate(&recording);
+    assert!(recording.wait().unwrap().success());
+    // A record that is no record at all: a valid frame around garbage.
+    let events = state.path().join("history/events");
+    let mut frame = Vec::new();
+    frame.extend_from_slice(b"TMS1");
+    frame.extend_from_slice(&1_000u64.to_le_bytes());
+    frame.extend_from_slice(&2_000u64.to_le_bytes());
+    frame.extend_from_slice(&7u32.to_le_bytes());
+    frame.extend_from_slice(b"garbage");
+    std::fs::write(events.join("0000000000000000.seg"), frame).unwrap();
+
+    let output = with_state(&["events"], state.path());
+
+    assert_eq!(output.status.code(), Some(1));
+    let listed: Vec<tm_schema::Event> = serde_json::from_str(&stdout(&output)).unwrap();
+    assert!(listed.is_empty());
+    assert!(
+        stderr(&output).contains("1 damaged event record"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 #[test]

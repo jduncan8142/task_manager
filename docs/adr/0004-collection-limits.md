@@ -16,22 +16,33 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
 
 ## Decisions
 
-1. **A command line is at most 4,096 characters in a snapshot**, over all
-   its arguments (`limits::MAX_CMDLINE_CHARS`), on top of the existing 64
+1. **A command line is at most 4,096 bytes in a snapshot**, over all its
+   arguments (`limits::MAX_CMDLINE_BYTES`), on top of the existing 64
    arguments of 512 characters. Arguments past it are dropped and an
    ellipsis marks the cut. This is applied after redaction, like the
    per-argument limit. Ordinary command lines are far shorter; the long
    ones are mostly class paths and lists of feature flags, of which the
    start is the useful part.
-2. **A sample reads at most 8 MiB of command lines** (an option of the
-   sampler). Reading and redacting are what a long command line costs, and
-   both stop at the budget: processes past it show an ellipsis for a
-   command line until their next refresh, and the `proc` collector's status
-   says the list is incomplete. A machine's command lines normally total
-   well under 100 KB, and only a twelfth are re-read per sample, so the
-   budget is not reached in ordinary use. Worst case, redaction then costs
-   a few tenths of a second per sample.
-3. **OOM kills are settled from the leaves up.** What is known to have
+2. **A sample reads at most 8 MiB of command lines, and a snapshot holds
+   at most that** (one option of the sampler). Reading and redacting are
+   what a long command line costs, and both stop at the budget. A process
+   whose command line could not be read keeps the one last read for it, or
+   shows an ellipsis if there is none, and is first in line at the next
+   sample, so that processes which force a re-read every time cannot
+   starve the rest. If the command lines known do not fit a snapshot, the
+   longest are shortened until they do: whoever has the most to say gives
+   way first. The same holds for what is remembered between samples.
+   Either way the `proc` collector's status says the list is incomplete. A
+   machine's command lines normally total well under 100 KB, and only a
+   twelfth are re-read per sample, so none of this happens in ordinary
+   use. Worst case, redaction then costs about half a second per sample.
+3. **Cgroup names are bounded too**, because whoever may make cgroups
+   chooses them: the cgroup list of a snapshot holds at most 4 MiB of
+   paths (the walk stops there and says so, as it does at its other
+   limits), and the cgroup names of all processes together at most 1 MiB
+   (the longest are left out first; a name cut short would be another
+   cgroup's).
+4. **OOM kills are settled from the leaves up.** What is known to have
    happened below a cgroup (its children's kills, and what they in turn
    know) is passed to its parent, and a cgroup owes its parent's view only
    until the next reading. A kill seen first in a grandchild is therefore
@@ -39,17 +50,18 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    up (non-hierarchical counters) does not swallow a later kill, and a
    cgroup whose children could not be listed marks the tree incomplete, so
    that those children are not taken for new when they reappear.
-4. **A token in the place of a user is a secret.** In a URL or after `-u`,
+5. **A token in the place of a user is a secret.** In a URL or after `-u`,
    when the password is empty or a placeholder (`x`, `x-oauth-basic`), the
    user part is masked instead; `-u :token` masks the token.
 
 ## Not done
 
-- A ceiling on the number of processes in a snapshot. Each costs a few
-  hundred bytes without its command line; a machine with tens of thousands
-  of processes makes proportionally large snapshots, and the recorder
-  buffers a minute of them. Writing snapshots out as they arrive instead of
-  per minute (TODO, phase 2) is the fix for the memory side of that.
+- A ceiling on the number of processes or cgroups in a snapshot. Each
+  costs a few hundred bytes besides its text, so a machine with tens of
+  thousands of them makes snapshots of several megabytes, and the recorder
+  holds one at a time plus a summary of about the same size. A user who
+  can start that many processes can cost the recorder tens of megabytes;
+  the shipped unit caps it at 256 MB.
 - Remembering the redaction of identical command lines. With the budget in
   place it would only save CPU in the benign case of many identical
   workers, which is already cheap.

@@ -34,11 +34,12 @@ records its history. After building, the binary is `target/release/tmcore`:
 ```sh
 tmcore=target/release/tmcore
 $tmcore query --pretty               # one snapshot as JSON
-$tmcore schema                       # the JSON Schema of the data model
+$tmcore schema                       # the JSON Schema of a snapshot
 
 $tmcore run                          # record history until stopped (Ctrl-C)
 $tmcore run --jsonl --no-store       # or just print a snapshot per line
 $tmcore query --at "10m ago"         # the machine as it was then
+$tmcore schema --history             # the JSON Schema of that answer
 $tmcore query --at 2026-11-28T21:05:00-06:00
 $tmcore events --since "1d ago"      # OOM kills and pressure spikes
 $tmcore history --pretty             # how much is recorded, and where
@@ -67,14 +68,18 @@ like an option. The full list is in the documentation of
 
 ### History
 
-`tmcore run` keeps full snapshots for 24 hours and one-minute summaries and
-events for 7 days, in `~/.local/state/tm/history` (or under
-`$XDG_STATE_HOME`), readable by you only, within a 512 MiB cap. All of that
+`tmcore run` keeps full snapshots for 24 hours (up to an hour more) and
+one-minute summaries and events for 7 days (up to a day more), in
+`~/.local/state/tm/history` (or under `$XDG_STATE_HOME`), readable by you
+only, within a 512 MiB cap (it can be over by what is being written, a few
+megabytes). All of that
 is adjustable; see `tmcore --help`. A query for a past time answers with a
 full snapshot where one is kept and otherwise with that minute's summary
 (extremes and averages for the host, and the processes and cgroups that
 used the most CPU and memory), and says which it gave. Up to a minute of
-the most recent history is lost if the recorder is killed outright.
+the most recent history is lost if the recorder is killed outright
+(`kill -9`, power loss); Ctrl-C, `systemctl stop` and closing the terminal
+write it out first.
 
 To record whenever you are logged in, there is a systemd user unit, which
 nothing installs for you:
@@ -101,7 +106,7 @@ cargo-deny. It needs the `rustfmt` and `clippy` components and `cargo-deny`
 ```sh
 ./scripts/ci.sh
 ./scripts/install-hooks.sh   # once per clone: run CI before every push
-./scripts/footprint.sh 60 target/release/tmcore run --jsonl   # CPU and memory used
+./scripts/footprint.sh 60 target/release/tmcore run --jsonl --no-store   # CPU and memory used
 ./scripts/crosscheck.sh      # compare a snapshot with ps and systemd-cgtop
 ```
 

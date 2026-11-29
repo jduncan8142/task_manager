@@ -34,7 +34,8 @@ fn main() -> ExitCode {
             env!("CARGO_PKG_VERSION"),
             tm_schema::SCHEMA_VERSION
         )),
-        Command::Schema => print_line(&tm_schema::json_schema_string()),
+        Command::Schema { history: false } => print_line(&tm_schema::json_schema_string()),
+        Command::Schema { history: true } => print_line(&tm_schema::history_schema_string()),
         Command::Query(args) => query(&args),
         Command::QueryAt(args) => match when::parse(&args.when, wall_ms()) {
             Ok(at_ms) => query_at(&args, at_ms),
@@ -92,7 +93,19 @@ fn query_at(args: &AtArgs, at_ms: u64) -> io::Result<()> {
 /// Prints the events recorded in a period, oldest first.
 fn events(args: &EventsArgs, since_ms: u64, until_ms: u64) -> io::Result<()> {
     let reader = Reader::open(&history_dir(args.state_dir.as_deref())?)?;
-    print_json(&reader.events(since_ms, until_ms)?, args.pretty)
+    let log = reader.events(since_ms, until_ms)?;
+    print_json(&log.events, args.pretty)?;
+    if log.damaged_records > 0 {
+        // What could be read has been printed; say that it is not all.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} damaged event record(s) in that period could not be read and were left out",
+                log.damaged_records
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Prints how much history there is.
@@ -174,11 +187,12 @@ fn history_dir(state_dir: Option<&Path>) -> io::Result<std::path::PathBuf> {
     paths::history_dir(state_dir, |name| std::env::var_os(name)).map_err(io::Error::other)
 }
 
-/// A channel that receives once when the process is asked to stop
-/// (SIGINT or SIGTERM), so the run loop can wait on it instead of polling.
+/// A channel that receives once when the process is asked to stop (by
+/// Ctrl-C, `kill`, a closed terminal or Ctrl-\), so the run loop can wait on
+/// it instead of polling, and write out the unfinished minute before going.
 fn stop_signal() -> io::Result<mpsc::Receiver<()>> {
-    use signal_hook::consts::{SIGINT, SIGTERM};
-    let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])?;
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+    let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT])?;
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         if signals.forever().next().is_some() {

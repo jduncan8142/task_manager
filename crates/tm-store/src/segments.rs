@@ -1,23 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The default backend: append-only segment files.
 //!
-//! Each tier is a directory of segment files, one per hour for full
-//! snapshots and one per day for the others. A segment is a sequence of
-//! frames: a 24-byte header (magic, start, end, payload length) followed by
-//! the payload. Records are only ever appended, and old data is removed a
-//! whole segment at a time, so nothing is rewritten in place.
+//! Each tier is a directory of segment files. A segment holds the records
+//! of one hour (full snapshots) or one day (the others), or less: a new
+//! file is started once one reaches a few megabytes, so that old data can
+//! always be removed in small pieces. A segment is a sequence of frames: a
+//! 24-byte header (magic, start, end, payload length) followed by the
+//! payload. Records are only ever appended, and old data is removed a whole
+//! segment at a time, so nothing is rewritten in place.
 //!
-//! A reader may run while a writer appends. It sees whole frames; a frame
-//! that is cut short (the writer was mid-append, or the machine lost power)
-//! ends the segment as far as readers are concerned. So does a frame whose
-//! header is damaged: there is no resynchronizing, and the next writer to
-//! append to that segment cuts it off there. Damage inside a payload is
-//! caught by the payload's checksum when it is decoded and affects that
-//! record only.
+//! A segment is named after the time its first record starts (the first
+//! one of an hour or day, after the start of that hour or day).
+//!
+//! A reader may run while a writer appends and removes. It sees whole
+//! frames; a frame that is cut short (the writer was mid-append, or the
+//! machine lost power) ends the segment as far as readers are concerned. So
+//! does a frame whose header is damaged: there is no resynchronizing, and
+//! the next writer to append to that segment cuts it off there. Damage
+//! inside a payload is caught by the payload's checksum when it is decoded
+//! and affects that record only. A segment that is removed while a reader
+//! goes through the directory is, to that reader, simply gone.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::backend::{Backend, MAX_RECORD_BYTES, Record, Tier, TierStats};
@@ -26,11 +32,17 @@ const MAGIC: [u8; 4] = *b"TMS1";
 const HEADER_LEN: u64 = 24;
 const HOUR_MS: u64 = 3_600_000;
 const DAY_MS: u64 = 24 * HOUR_MS;
+/// No record covers more time than this. The store writes one a minute.
+const LONGEST_RECORD_MS: u64 = 5 * 60_000;
+/// A segment that has reached this size gets no more records. What the
+/// size cap cannot remove is the segment being written, so this, plus one
+/// record, is how far each tier can overshoot it.
+const ROLL_BYTES: u64 = 8 << 20;
 
 pub struct Segments {
     dir: PathBuf,
-    /// The segment being appended to.
-    open: Option<(Tier, u64, File)>,
+    /// The segment being appended to in each tier, by its name.
+    open: [Option<(u64, File)>; 3],
 }
 
 /// Where one record sits inside a segment file.
@@ -39,6 +51,15 @@ struct Frame {
     end_ms: u64,
     payload_offset: u64,
     payload_len: u64,
+}
+
+/// Turns "it is not there" into "there is nothing in it": a reader may
+/// find a segment in a listing that the writer has removed since.
+fn or_gone<T: Default>(result: io::Result<T>) -> io::Result<T> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        other => other,
+    }
 }
 
 impl Segments {
@@ -55,7 +76,7 @@ impl Segments {
         }
         Ok(Self {
             dir: dir.to_owned(),
-            open: None,
+            open: [None, None, None],
         })
     }
 
@@ -64,7 +85,7 @@ impl Segments {
         dir.join(Tier::Full.name()).is_dir()
     }
 
-    /// Length of time one segment of a tier covers.
+    /// Length of time the segments of a tier are grouped by.
     fn span_ms(tier: Tier) -> u64 {
         match tier {
             Tier::Full => HOUR_MS,
@@ -72,7 +93,25 @@ impl Segments {
         }
     }
 
-    /// Segment files of a tier with the time each starts at, oldest first.
+    fn slot(tier: Tier) -> usize {
+        match tier {
+            Tier::Full => 0,
+            Tier::Rollup => 1,
+            Tier::Events => 2,
+        }
+    }
+
+    /// The end of the hour or day that a segment's records start in.
+    fn group_end(tier: Tier, name: u64) -> u64 {
+        let span = Self::span_ms(tier);
+        (name / span * span).saturating_add(span)
+    }
+
+    fn path(&self, tier: Tier, name: u64) -> PathBuf {
+        self.dir.join(tier.name()).join(format!("{name:016}.seg"))
+    }
+
+    /// Segment files of a tier by name, oldest first.
     fn segments(&self, tier: Tier) -> io::Result<Vec<(u64, PathBuf)>> {
         let entries = match fs::read_dir(self.dir.join(tier.name())) {
             Ok(entries) => entries,
@@ -82,22 +121,23 @@ impl Segments {
         let mut segments = Vec::new();
         for entry in entries {
             let path = entry?.path();
-            let starts_at = path
+            let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .and_then(|name| name.strip_suffix(".seg"))
                 .and_then(|stem| stem.parse::<u64>().ok());
-            if let Some(starts_at) = starts_at {
-                segments.push((starts_at, path));
+            if let Some(name) = name {
+                segments.push((name, path));
             }
         }
         segments.sort();
         Ok(segments)
     }
 
-    /// The complete frames of a segment, in file order.
+    /// The complete frames of a segment, in file order. None if the
+    /// segment has gone.
     fn frames(path: &Path) -> io::Result<Vec<Frame>> {
-        Self::scan(path).map(|(frames, _)| frames)
+        or_gone(Self::scan(path).map(|(frames, _)| frames))
     }
 
     /// The complete frames of a segment and the offset just past the last
@@ -133,24 +173,75 @@ impl Segments {
         Ok((frames, offset))
     }
 
-    fn read(path: &Path, frame: &Frame) -> io::Result<Record> {
-        let mut file = File::open(path)?;
-        file.seek(SeekFrom::Start(frame.payload_offset))?;
-        let mut payload = vec![0; frame.payload_len as usize];
-        file.read_exact(&mut payload)?;
-        Ok(Record {
+    /// The record in a frame. None if the segment has gone.
+    fn read(path: &Path, frame: &Frame) -> io::Result<Option<Record>> {
+        let payload = or_gone((|| {
+            let mut file = File::open(path)?;
+            file.seek(SeekFrom::Start(frame.payload_offset))?;
+            let mut payload = vec![0; frame.payload_len as usize];
+            file.read_exact(&mut payload)?;
+            Ok(Some(payload))
+        })())?;
+        Ok(payload.map(|payload| Record {
             start_ms: frame.start_ms,
             end_ms: frame.end_ms,
             payload,
-        })
+        }))
     }
 
-    fn remove(&mut self, tier: Tier, starts_at: u64, path: &Path) -> io::Result<()> {
-        if matches!(&self.open, Some((open_tier, open_start, _)) if *open_tier == tier && *open_start == starts_at)
-        {
-            self.open = None;
+    /// Opens the segment that a record starting at `start_ms` goes into:
+    /// the newest of its hour or day if that still has room for
+    /// `frame_len` more bytes, or else a new one.
+    fn segment_for(&self, tier: Tier, start_ms: u64, frame_len: u64) -> io::Result<(u64, File)> {
+        let group_end = Self::group_end(tier, start_ms);
+        let newest = self
+            .segments(tier)?
+            .into_iter()
+            .rfind(|(name, _)| Self::group_end(tier, *name) == group_end);
+        let name = match newest {
+            // Never a name earlier than an existing one: after a clock step
+            // back, the record joins the segment that is there.
+            Some((name, path)) => {
+                let has_room =
+                    or_gone(fs::metadata(&path).map(|file| file.len()))? + frame_len <= ROLL_BYTES;
+                if has_room || name >= start_ms {
+                    name
+                } else {
+                    start_ms
+                }
+            }
+            None => group_end - Self::span_ms(tier),
+        };
+        let path = self.path(tier, name);
+        let file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(crate::NOFOLLOW)
+            .open(&path)?;
+        // Inside a directory that is ours alone this cannot happen; if the
+        // directory was not always ours, a file may have been left in it.
+        if file.metadata()?.uid() != rustix::process::geteuid().as_raw() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} belongs to another user", path.display()),
+            ));
         }
-        fs::remove_file(path)
+        // A crash can leave half a frame at the end. Readers stop at it,
+        // so anything appended after it would be invisible: cut it off.
+        let (_, valid_len) = Self::scan(&path)?;
+        if file.metadata()?.len() > valid_len {
+            file.set_len(valid_len)?;
+        }
+        Ok((name, file))
+    }
+
+    fn remove(&mut self, tier: Tier, name: u64, path: &Path) -> io::Result<()> {
+        let open = &mut self.open[Self::slot(tier)];
+        if open.as_ref().is_some_and(|(open, _)| *open == name) {
+            *open = None;
+        }
+        or_gone(fs::remove_file(path))
     }
 }
 
@@ -162,33 +253,23 @@ impl Backend for Segments {
                 "record is larger than the store accepts",
             ));
         }
-        let span = Self::span_ms(tier);
-        let starts_at = start_ms / span * span;
-        let reuse = matches!(&self.open, Some((open_tier, open_start, _)) if *open_tier == tier && *open_start == starts_at);
-        if !reuse {
-            let path = self
-                .dir
-                .join(tier.name())
-                .join(format!("{starts_at:016}.seg"));
-            let file = OpenOptions::new()
-                .append(true)
-                .create(true)
-                .mode(0o600)
-                .custom_flags(crate::NOFOLLOW)
-                .open(&path)?;
-            // A crash can leave half a frame at the end. Readers stop at it,
-            // so anything appended after it would be invisible: cut it off.
-            let (_, valid_len) = Self::scan(&path)?;
-            if file.metadata()?.len() > valid_len {
-                file.set_len(valid_len)?;
+        let frame_len = HEADER_LEN + payload.len() as u64;
+        let slot = Self::slot(tier);
+        let reuse = match &self.open[slot] {
+            Some((name, file)) => {
+                Self::group_end(tier, *name) == Self::group_end(tier, start_ms)
+                    && file.metadata()?.len() + frame_len <= ROLL_BYTES
             }
-            self.open = Some((tier, starts_at, file));
+            None => false,
+        };
+        if !reuse {
+            self.open[slot] = Some(self.segment_for(tier, start_ms, frame_len)?);
         }
-        let (_, _, file) = self.open.as_mut().expect("a segment was just opened");
+        let (_, file) = self.open[slot].as_mut().expect("a segment was just opened");
 
         // One write call for the whole frame, so a concurrent reader sees
         // either none of it or a prefix it can recognise as incomplete.
-        let mut frame = Vec::with_capacity(HEADER_LEN as usize + payload.len());
+        let mut frame = Vec::with_capacity(frame_len as usize);
         frame.extend_from_slice(&MAGIC);
         frame.extend_from_slice(&start_ms.to_le_bytes());
         frame.extend_from_slice(&end_ms.to_le_bytes());
@@ -199,8 +280,8 @@ impl Backend for Segments {
     }
 
     fn latest_at(&self, tier: Tier, at_ms: u64) -> io::Result<Option<Record>> {
-        for (starts_at, path) in self.segments(tier)?.iter().rev() {
-            if *starts_at > at_ms {
+        for (name, path) in self.segments(tier)?.iter().rev() {
+            if *name > at_ms {
                 continue;
             }
             let frames = Self::frames(path)?;
@@ -208,26 +289,27 @@ impl Backend for Segments {
                 .iter()
                 .filter(|frame| frame.start_ms <= at_ms)
                 .max_by_key(|frame| frame.start_ms);
-            if let Some(frame) = latest {
-                return Self::read(path, frame).map(Some);
+            if let Some(frame) = latest
+                && let Some(record) = Self::read(path, frame)?
+            {
+                return Ok(Some(record));
             }
         }
         Ok(None)
     }
 
     fn range(&self, tier: Tier, from_ms: u64, to_ms: u64) -> io::Result<Vec<Record>> {
-        let span = Self::span_ms(tier);
         let mut records = Vec::new();
-        for (starts_at, path) in self.segments(tier)? {
-            // A record sits in the segment its start falls in and may end
-            // after that segment's span. Records are at most a few minutes
-            // long, so one extra span of slack is plenty.
-            if starts_at > to_ms || starts_at.saturating_add(2 * span) <= from_ms {
+        for (name, path) in self.segments(tier)? {
+            // Records start within the segment's hour or day and may end a
+            // little after it.
+            let ends_by = Self::group_end(tier, name).saturating_add(LONGEST_RECORD_MS);
+            if name > to_ms || ends_by <= from_ms {
                 continue;
             }
             for frame in Self::frames(&path)? {
                 if frame.end_ms >= from_ms && frame.start_ms <= to_ms {
-                    records.push(Self::read(&path, &frame)?);
+                    records.extend(Self::read(&path, &frame)?);
                 }
             }
         }
@@ -236,13 +318,13 @@ impl Backend for Segments {
     }
 
     fn prune(&mut self, tier: Tier, before_ms: u64) -> io::Result<()> {
-        let span = Self::span_ms(tier);
-        for (starts_at, path) in self.segments(tier)? {
+        for (name, path) in self.segments(tier)? {
             // Whole segments only: one goes when even a record starting at
-            // its very end would have ended before the cutoff. Records are
-            // at most a few minutes long; a span of slack covers that.
-            if starts_at.saturating_add(2 * span) <= before_ms {
-                self.remove(tier, starts_at, &path)?;
+            // the very end of its hour or day would have ended before the
+            // cutoff. So data is kept up to an hour or a day longer than
+            // asked, never less.
+            if Self::group_end(tier, name).saturating_add(LONGEST_RECORD_MS) <= before_ms {
+                self.remove(tier, name, &path)?;
             }
         }
         Ok(())
@@ -250,20 +332,27 @@ impl Backend for Segments {
 
     fn drop_oldest(&mut self, tier: Tier) -> io::Result<bool> {
         let segments = self.segments(tier)?;
-        // The newest segment is the one being written; it stays.
-        if segments.len() < 2 {
-            return Ok(false);
+        // The segment being written stays, whatever its name says about
+        // its age (a clock that was ahead leaves names from the future).
+        // Before anything is written, the newest stands in for it.
+        let kept = match &self.open[Self::slot(tier)] {
+            Some((name, _)) => Some(*name),
+            None => segments.last().map(|(name, _)| *name),
+        };
+        match segments.iter().find(|(name, _)| Some(*name) != kept) {
+            Some((name, path)) => {
+                self.remove(tier, *name, path)?;
+                Ok(true)
+            }
+            None => Ok(false),
         }
-        let (starts_at, path) = &segments[0];
-        self.remove(tier, *starts_at, path)?;
-        Ok(true)
     }
 
     fn size_bytes(&self) -> io::Result<u64> {
         let mut total = 0;
         for tier in Tier::ALL {
             for (_, path) in self.segments(tier)? {
-                total += fs::metadata(path)?.len();
+                total += or_gone(fs::metadata(path).map(|file| file.len()))?;
             }
         }
         Ok(total)

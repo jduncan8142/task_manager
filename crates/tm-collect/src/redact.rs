@@ -43,12 +43,6 @@
 //!   escaped in a way a shell would understand and this does not (`$'..'`,
 //!   nested command substitution), and a value with spaces in unquoted
 //!   pair data (`curl -d user=x&password=two words` as part of `sh -c`)
-//!
-//! Where it masks more than it needs to: a known program's bare name
-//! anywhere arms its rule (`find / -name mysql -print` loses `-print`); a
-//! secret-sounding word before a colon hides the rest of the argument
-//! (`-m "auth: fix login"`); `-u a:b` is read as a user and password
-//! whatever the program.
 //! - a value that looks like an option itself: one starting with `--`, or
 //!   a dash and one letter
 //! - a URL user part with no colon that contains a `/`
@@ -56,7 +50,11 @@
 //!   never appears on a command line at all (and is the better place)
 //!
 //! It errs towards masking too much, so a harmless value under a
-//! secret-sounding name is hidden too.
+//! secret-sounding name is hidden too. Other places where it masks more
+//! than it needs to: a known program's bare name anywhere arms its rule
+//! (`find / -name mysql -print` loses `-print`); a secret-sounding word
+//! before a colon hides the rest of the argument (`-m "auth: fix login"`);
+//! `-u a:b` is read as a user and password whatever the program.
 
 use std::borrow::Cow;
 
@@ -358,9 +356,13 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
                 continue;
             }
             // Pair data, as given to `curl -d` or as a connection string:
-            // a value runs to the next pair, spaces included.
+            // a value runs to the next pair, spaces included. Taken for
+            // that if it starts with a pair, or has nothing in it that
+            // looks like an option of a command.
             let mut text = item.to_owned();
-            if !is_command_line && pair_name(item).is_some() {
+            let pair_data = pair_name(item).is_some()
+                || !item.split_whitespace().any(|word| word.starts_with('-'));
+            if !is_command_line && pair_data {
                 mask_pairs(&mut text);
             }
             // A whole command line in one argument, as given to `sh -c`.
@@ -1220,6 +1222,11 @@ mod tests {
         assert_eq!(
             one("Server=db;Uid=sa;Pwd=my pass;Encrypt=yes"),
             "Server=db;Uid=sa;Pwd=***;Encrypt=yes"
+        );
+        // Other names in it may have spaces of their own.
+        assert_eq!(
+            one("Data Source=db;User Id=sa;Password=S3 S3CRET;Encrypt=yes"),
+            "Data Source=db;User Id=sa;Password=***;Encrypt=yes"
         );
         // Bracketed field names, plain or percent-encoded.
         assert_eq!(

@@ -84,9 +84,9 @@ pub mod limits {
     pub const MAX_ARGS: usize = 64;
     /// One command-line argument.
     pub const MAX_ARG_CHARS: usize = 512;
-    /// All arguments of one process together. Arguments past it are
-    /// dropped, and an ellipsis marks the cut.
-    pub const MAX_CMDLINE_CHARS: usize = 4096;
+    /// All arguments of one process together, in bytes of UTF-8. Arguments
+    /// past it are dropped, and an ellipsis marks the cut.
+    pub const MAX_CMDLINE_BYTES: usize = 4096;
     /// Hostname, kernel release and distribution name.
     pub const MAX_HOST_TEXT_CHARS: usize = 256;
 }
@@ -492,6 +492,14 @@ pub fn json_schema_string() -> String {
     serde_json::to_string_pretty(&schema).expect("a JSON Schema always serializes")
 }
 
+/// The JSON Schema of [`HistoryPoint`], which is what a question about the
+/// past is answered with, pretty-printed. It contains those of [`Snapshot`]
+/// and [`Rollup`].
+pub fn history_schema_string() -> String {
+    let schema = schemars::schema_for!(HistoryPoint);
+    serde_json::to_string_pretty(&schema).expect("a JSON Schema always serializes")
+}
+
 /// Rounds a ratio to four decimal places (0.01%), as the conventions of
 /// this model require of writers.
 pub fn round_ratio(value: f64) -> f64 {
@@ -792,6 +800,103 @@ mod tests {
     fn schema() -> jsonschema::Validator {
         let schema: Value = serde_json::from_str(&json_schema_string()).unwrap();
         jsonschema::validator_for(&schema).unwrap()
+    }
+
+    fn rollup() -> Rollup {
+        let stat = |min, avg, max| Stat { min, avg, max };
+        Rollup {
+            schema_version: SCHEMA_VERSION,
+            start_ms: 1_700_000_040_000,
+            end_ms: 1_700_000_100_000,
+            samples: 12,
+            cpu_usage: stat(0.01, 0.1234, 0.9),
+            load1: stat(0.0, 1.5, 3.25),
+            memory_available: ByteStat {
+                min: 1 << 30,
+                avg: 2 << 30,
+                max: 3 << 30,
+            },
+            swap_used: ByteStat {
+                min: 0,
+                avg: 0,
+                max: 0,
+            },
+            pressure: RollupPressure {
+                cpu: Some(stat(0.0, 0.02, 0.3)),
+                memory: None,
+                io: Some(stat(0.0, 0.0, 0.0)),
+                irq: None,
+            },
+            processes: vec![RollupProcess {
+                pid: 4242,
+                start_ticks: 987_654,
+                uid: 1000,
+                name: "worker".into(),
+                cmdline: vec!["worker".into(), "--token=***".into()],
+                cgroup: Some("/user.slice/app.scope".into()),
+                samples: 11,
+                cpu_avg: 0.5,
+                cpu_max: 1.75,
+                rss_max: 123_456_789,
+            }],
+            cgroups: vec![RollupCgroup {
+                path: "/user.slice".into(),
+                cpu_avg: 0.6,
+                cpu_max: 2.0,
+                memory_max: 1 << 33,
+            }],
+        }
+    }
+
+    #[test]
+    fn history_points_round_trip_and_match_their_schema() {
+        let schema: Value = serde_json::from_str(&history_schema_string()).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let points = [
+            HistoryPoint {
+                requested_ms: 1_700_000_100_500,
+                resolution: Resolution::Full,
+                snapshot: Some(full()),
+                rollup: None,
+            },
+            HistoryPoint {
+                requested_ms: 1_700_000_100_500,
+                resolution: Resolution::Rollup,
+                snapshot: None,
+                rollup: Some(rollup()),
+            },
+        ];
+        for point in points {
+            let json = serde_json::to_string(&point).unwrap();
+            let value: Value = serde_json::from_str(&json).unwrap();
+            assert!(
+                validator.is_valid(&value),
+                "{:?}",
+                validator.validate(&value)
+            );
+            assert_eq!(serde_json::from_str::<HistoryPoint>(&json).unwrap(), point);
+        }
+    }
+
+    #[test]
+    fn a_history_point_of_a_later_kind_is_readable() {
+        let schema: Value = serde_json::from_str(&history_schema_string()).unwrap();
+        let later = json!({"requested_ms": 5, "resolution": "hourly", "hourly": {"x": 1}});
+
+        assert!(jsonschema::validator_for(&schema).unwrap().is_valid(&later));
+        let point: HistoryPoint = serde_json::from_value(later).unwrap();
+        assert_eq!(point.resolution, Resolution::Unknown);
+        assert_eq!((point.snapshot, point.rollup), (None, None));
+    }
+
+    #[test]
+    fn rollups_with_numbers_that_are_not_finite_are_not_written() {
+        let mut broken = rollup();
+        broken.processes[0].cpu_avg = f64::NAN;
+        assert!(serde_json::to_string(&broken).is_err());
+        let mut broken = rollup();
+        broken.cpu_usage.max = f64::INFINITY;
+        assert!(serde_json::to_string(&broken).is_err());
     }
 
     #[test]
