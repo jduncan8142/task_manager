@@ -67,6 +67,7 @@ pub fn parse(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     };
     match parser.next()? {
         None => Ok(command),
+        Some(Short('h') | Long("help")) => Ok(Command::Help),
         Some(extra) => Err(extra.unexpected()),
     }
 }
@@ -189,6 +190,8 @@ mod tests {
             &["-h"],
             &["query", "--help"],
             &["run", "-h"],
+            &["schema", "--help"],
+            &["schema", "-h"],
         ] {
             assert_eq!(parse_args(args), Ok(Command::Help), "{args:?}");
         }

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::ops::Bound;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 
 /// Largest file a collector reads; longer content is truncated. The kernel
 /// files of interest are far smaller, so the cap only bounds memory when a
@@ -52,9 +52,11 @@ impl LocalFs {
     /// The location of `path` below the root. Refuses a path that would
     /// leave it: an absolute one, or one with `..` in it.
     fn locate(&self, path: &str) -> io::Result<PathBuf> {
-        let inside = Path::new(path)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)));
+        // Called for every file read, a few thousand times per sample, so
+        // this looks at the text rather than building path components.
+        let inside = path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..");
         if inside {
             Ok(self.root.join(path))
         } else {

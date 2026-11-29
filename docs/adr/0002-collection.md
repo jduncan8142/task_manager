@@ -45,12 +45,18 @@ stall information) and measured what they cost. See
    the user turned redaction off. The rules are a heuristic: a value is
    masked when the name it is passed under sounds secret, wherever that name
    appears (an option, a nested assignment, a header, form or query data, a
-   command line given to `sh -c`, a quoted name as in JSON), and the user
-   part of URLs is masked. A short table covers programs whose secret
-   option has an uninformative name (`sshpass -p`, `docker login -p`,
-   `redis-cli -a`, `mysql -pSECRET`). Redaction sees each argument whole;
-   clipping to the published length limit happens afterwards, so a long
-   secret cannot escape by being cut in half. The rules cannot recognise a
+   command line given to `sh -c`, a quoted name as in JSON, a list or
+   connection string), and the user part of URLs is masked. An argument
+   that as a whole is a secret assignment or header is masked to its end.
+   A short table covers programs whose secret option has an uninformative
+   name (`sshpass -p`, `docker login -p`, `redis-cli -a`,
+   `mysql -pSECRET`), wherever on the command line they are named.
+   Redaction sees each argument whole; clipping to the published length
+   limit happens afterwards, so a long secret cannot escape by being cut
+   in half, and when a command line is longer than is read at all, its
+   last, incomplete argument is dropped. The work is linear in the length
+   of the command line, which its owner controls, and a test holds it to
+   that. The rules cannot recognise a
    secret passed as a bare argument, glued to or following an uninformative
    option of a program not in the table, under a name that does not sound
    secret, or as a value that itself looks like an option; the module
@@ -61,7 +67,10 @@ stall information) and measured what they cost. See
 8. **One sampling interval for now.** A snapshot has a single `interval_ms`.
    Sampling the host more often than processes is deferred to phase 3, where
    live subscribers give it a purpose, and will need a window per tier in
-   the schema.
+   the schema. The in-memory ring of recent snapshots, the budget for the
+   core's own footprint and backing off under pressure move to phase 3 with
+   it, for the same reason: until something subscribes, nothing would use
+   them.
 9. **A missing cgroup v2 mount or missing pressure information is reported,
    not fatal.** The snapshot's capability list says what is unavailable and
    why.
@@ -70,7 +79,12 @@ stall information) and measured what they cost. See
     own share is its increase minus that of its surviving children, so a
     kill in a cgroup that was removed straight afterwards (a service that
     died) is reported on its parent instead of being lost. The root uses the
-    system-wide counter.
+    system-wide counter. A parent is read before its children, so a kill
+    can show in a child one reading before it shows in the parent; what the
+    children showed first is carried over, so that it is not reported a
+    second time on the parent. When the tree was too large to read in full,
+    a cgroup seen for the first time is not assumed to be new, and its
+    earlier kills are not reported.
 11. **A pressure event marks a crossing, with a gap before the next.** Once
     reported, a resource must fall below three quarters of the threshold
     before it can be reported again, so a value hovering at the threshold
@@ -84,7 +98,7 @@ stall information) and measured what they cost. See
 ## Consequences
 
 - The CPU target of 0.5% of one core at the 5 second default is not met yet
-  (0.73% measured). The remaining cost is mostly the cgroup tree; options
+  (about 0.8% measured). The remaining cost is mostly the cgroup tree; options
   are listed in the T2 write-up.
 - A process that changes its command line or cgroup without changing its
   name shows stale values for up to a minute at the default interval.

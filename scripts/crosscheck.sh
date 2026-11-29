@@ -8,6 +8,11 @@
 # Prints one line per comparison and exits 1 if any differs by more than the
 # tolerance noted on the line. Values that move between two readings (memory,
 # task counts) are compared loosely; identities are compared exactly.
+#
+# What it does not cover: rates other than host CPU use (per-process and
+# per-cgroup CPU, I/O), which no second tool reports over the same window.
+# Those rest on the unit tests, which feed the sampler counters with known
+# differences.
 set -euo pipefail
 unset CDPATH
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -15,14 +20,19 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 tmcore=${1:-target/release/tmcore}
 snapshot=$(mktemp)
 trap 'rm -f "$snapshot"' EXIT
+# The host's CPU counters just before and just after, to compare its use
+# over (nearly) the window the snapshot covers.
+read -r stat_before </proc/stat
 "$tmcore" query --interval-ms 1000 >"$snapshot"
+read -r stat_after </proc/stat
 
 cgtop=""
 if command -v systemd-cgtop >/dev/null 2>&1; then
     cgtop=$(systemd-cgtop --batch --iterations=1 --raw --order=path 2>/dev/null || true)
 fi
 
-SNAPSHOT="$snapshot" CGTOP="$cgtop" python3 - <<'PY'
+SNAPSHOT="$snapshot" CGTOP="$cgtop" STAT_BEFORE="$stat_before" STAT_AFTER="$stat_after" \
+    python3 - <<'PY'
 import json, os, subprocess, sys
 
 snapshot = json.load(open(os.environ["SNAPSHOT"]))
@@ -37,9 +47,8 @@ def check(label, ours, theirs, tolerance=0.0, slack=0):
     else:
         ok = ours == theirs
     failures += not ok
-    note = f"within {tolerance:.0%}" if tolerance else "exact"
-    if slack:
-        note += f" or {slack}"
+    allowed = ([f"{tolerance:.0%}"] if tolerance else []) + ([str(slack)] if slack else [])
+    note = "within " + " or ".join(allowed) if allowed else "exact"
     print(f"{'ok  ' if ok else 'DIFF'} {label:34} tmcore={ours!s:>16} reference={theirs!s:>16} ({note})")
 
 def ps(pid, field):
@@ -53,15 +62,42 @@ check("memory.available", snapshot["memory"]["available"], meminfo["MemAvailable
 check("host.cpus", snapshot["host"]["cpus"], os.cpu_count())
 check("host.kernel", snapshot["host"]["kernel"], os.uname().release)
 
-count = int(subprocess.run("ps -e --no-headers | wc -l", shell=True,
-                           capture_output=True, text=True).stdout)
-check("number of processes", len(snapshot["processes"]), count, 0.03)
+def cpu_times(line):
+    """Busy and total time from the first line of /proc/stat. Idle and
+    iowait are not busy; guest time is already part of user time."""
+    values = [int(field) for field in line.split()[1:9]]
+    return sum(values) - values[3] - values[4], sum(values)
+
+busy_before, total_before = cpu_times(os.environ["STAT_BEFORE"])
+busy_after, total_after = cpu_times(os.environ["STAT_AFTER"])
+check("cpu.usage (share of all CPUs)", snapshot["cpu"]["usage"],
+      round((busy_after - busy_before) / max(total_after - total_before, 1), 4), slack=0.05)
+
+count = sum(1 for name in os.listdir("/proc") if name.isdigit())
+check("number of processes", len(snapshot["processes"]), count, 0.03, 10)
+
+def proc_file(pid, name):
+    try:
+        return open(f"/proc/{pid}/{name}", "rb").read()
+    except OSError:
+        return None
 
 by_pid = {p["pid"]: p for p in snapshot["processes"]}
 for pid in (1, os.getppid()):
     ours = by_pid.get(pid)
     if ours is None:
+        print(f"skip pid {pid}: not in the snapshot")
         continue
+    membership = proc_file(pid, "cgroup")
+    if membership is not None:
+        paths = [line.split("::", 1)[1] for line in membership.decode().splitlines()
+                 if line.startswith("0::")]
+        check(f"pid {pid} cgroup", ours.get("cgroup"), paths[0] if paths else None)
+    arguments = proc_file(pid, "cmdline")
+    if arguments:
+        # The program only: later arguments may be masked or clipped.
+        check(f"pid {pid} program", ours["cmdline"][0],
+              arguments.split(b"\0")[0].decode(errors="replace"))
     check(f"pid {pid} name", ours["name"], ps(pid, "comm")[:15])
     check(f"pid {pid} ppid", ours["ppid"], int(ps(pid, "ppid")))
     check(f"pid {pid} effective uid", ours["uid"], int(ps(pid, "euid")))
@@ -76,7 +112,7 @@ for pid in (1, os.getppid()):
           hours * 3600 + minutes * 60 + seconds, 0.05)
     start = int(float(subprocess.run(
         ["date", "-d", ps(pid, "lstart"), "+%s"], capture_output=True, text=True).stdout))
-    check(f"pid {pid} start time (s)", ours["start_time_ms"] // 1000, start, 0.000001)
+    check(f"pid {pid} start time (s)", ours["start_time_ms"] // 1000, start, slack=2)
 
 cgroups = {c["path"]: c for c in snapshot["cgroups"]}
 compared = 0

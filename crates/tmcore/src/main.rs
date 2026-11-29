@@ -132,19 +132,33 @@ fn print_line(text: &str) -> io::Result<()> {
     writeln!(out, "{text}")
 }
 
-/// Whether a character can change what a terminal shows beyond its own
-/// place: the C1 controls and DEL, and the characters that reorder or hide
-/// text. (serde_json already escapes the C0 controls.)
+/// Whether a character can change what a reader sees beyond its own place,
+/// or is not seen at all: DEL and the C1 controls, the characters that
+/// reorder, join or hide text, the invisible tag characters, private-use
+/// characters and noncharacters. (serde_json already escapes the C0
+/// controls.)
+///
+/// This is a list of ranges, not Unicode's full "format" category, which
+/// would need a table of the whole character set.
 fn steers_terminal(c: char) -> bool {
     matches!(
         c,
         '\u{7f}'..='\u{9f}'
+            | '\u{ad}'
             | '\u{61c}'
+            | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{e000}'..='\u{f8ff}'
+            | '\u{fdd0}'..='\u{fdef}'
             | '\u{feff}'
-    )
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+            | '\u{f0000}'..='\u{10ffff}'
+    ) || u32::from(c) & 0xfffe == 0xfffe
 }
 
 /// Rewrites such characters in serialized JSON as `\uXXXX` escapes. Process
@@ -159,8 +173,10 @@ fn terminal_safe(json: String) -> String {
     let mut safe = String::with_capacity(json.len() + 16);
     for c in json.chars() {
         if steers_terminal(c) {
-            // All of them are in the basic plane: one escape each.
-            safe.push_str(&format!("\\u{:04x}", u32::from(c)));
+            // JSON escapes are UTF-16: two of them beyond the basic plane.
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                safe.push_str(&format!("\\u{unit:04x}"));
+            }
         } else {
             safe.push(c);
         }
@@ -180,16 +196,17 @@ fn usage_error(message: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Escapes control characters, so that text echoed from the command line or
-/// the system cannot drive the terminal.
+/// Escapes control and invisible characters, so that text echoed from the
+/// command line or the system cannot drive the terminal or hide in it.
 fn printable(text: &str) -> String {
     text.chars()
         .flat_map(|c| {
-            let escaped = c.is_control().then(|| c.escape_default());
+            let unsafe_here = c.is_control() || steers_terminal(c);
+            let escaped = unsafe_here.then(|| c.escape_default());
             escaped
                 .into_iter()
                 .flatten()
-                .chain((!c.is_control()).then_some(c))
+                .chain((!unsafe_here).then_some(c))
         })
         .collect()
 }
@@ -200,14 +217,26 @@ mod tests {
 
     #[test]
     fn terminal_steering_characters_are_escaped_in_json() {
-        let name = "a\u{9b}31mb\u{202e}c\u{7f}d\u{2066}e\u{feff}f é 名";
+        let name =
+            "a\u{9b}31mb\u{202e}c\u{7f}d\u{2066}e\u{feff}f\u{e0041}g\u{206a}h\u{ffff} é 名 😀";
         let json = serde_json::to_string(name).unwrap();
 
         let safe = terminal_safe(json);
 
-        assert_eq!(safe, r#""a\u009b31mb\u202ec\u007fd\u2066e\ufefff é 名""#);
+        assert_eq!(
+            safe,
+            r#""a\u009b31mb\u202ec\u007fd\u2066e\ufefff\udb40\udc41g\u206ah\uffff é 名 😀""#
+        );
         // It is the same string to a JSON reader.
         assert_eq!(serde_json::from_str::<String>(&safe).unwrap(), name);
+    }
+
+    #[test]
+    fn invisible_characters_in_messages_are_escaped() {
+        assert_eq!(
+            printable("a\u{1b}[31m\u{202e}b\u{e0041}é"),
+            "a\\u{1b}[31m\\u{202e}b\\u{e0041}é"
+        );
     }
 
     #[test]

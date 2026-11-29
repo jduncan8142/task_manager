@@ -46,16 +46,18 @@ processes.
 Secret-looking command-line arguments are masked by default: values passed
 under a secret-sounding name (`--password x`, `TOKEN=x`,
 `--env=DB_PASSWORD=x`, `Authorization: ...`, `?token=x`,
-`{"password": "x"}`), passwords and tokens in URLs, the same inside a
-command line given to `sh -c`, and the password options of a few programs
-whose option name says nothing (`sshpass -p`, `docker login -p`,
-`redis-cli -a`, `mysql -pSECRET`). `--no-redact` turns it off.
+`{"password": "x"}`, `Server=db;Pwd=x`), passwords and tokens in URLs,
+`user:password` after `-u`, the same inside a command line given to
+`sh -c`, and the password options of a few programs whose option name says
+nothing (`sshpass -p`, `docker login -p`, `redis-cli -a`,
+`mysql -pSECRET`). `--no-redact` turns it off.
 
 This is a heuristic, so treat a snapshot as you would the output of `ps`.
 It cannot catch a secret passed as a bare argument (`login hunter2`), under
 a name that does not sound secret (`--pin`), glued to or following a short
 option of a program it has no rule for, or as a value that itself looks
-like an option.
+like an option. The full list is in the documentation of
+`crates/tm-collect/src/redact.rs`.
 
 ## Development
 

@@ -4,14 +4,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-use tm_schema::limits::MAX_PATH_CHARS;
+use tm_schema::limits::{MAX_ARGS, MAX_PATH_CHARS};
 use tm_schema::{
     Capabilities, Cgroup, CollectorStatus, CpuCore, CpuStat, Event, EventKind, HostInfo, Mode,
     Pressure, ProcIo, Process, Resource, SCHEMA_VERSION, Snapshot,
 };
 
 use crate::parse::{self, CpuTimes, StatFile};
-use crate::{Error, Source, redact};
+use crate::{Error, MAX_FILE_BYTES, Source, redact};
 
 const CGROUP_ROOT: &str = "sys/fs/cgroup";
 const MAX_CGROUP_DEPTH: usize = 64;
@@ -96,6 +96,11 @@ struct Reading {
     cpu: StatFile,
     procs: HashMap<u32, ProcCounters>,
     cgroups: HashMap<String, CgroupCounters>,
+    /// Whether the cgroup tree was only partly read.
+    cgroups_cut: bool,
+    /// OOM kills that a cgroup's children had counted when this reading
+    /// was taken and the cgroup itself had not yet (it is read first).
+    oom_owed: HashMap<String, u64>,
 }
 
 #[derive(Debug)]
@@ -177,6 +182,17 @@ impl Sampler {
             &pressure,
         );
 
+        let (killed, oom_owed) = match baseline {
+            Some(baseline) => oom_kills(
+                baseline.reading,
+                &cgroup_counters,
+                // With part of the tree unread, then or now, a cgroup seen
+                // for the first time may be an old one.
+                !(cgroups_cut || baseline.reading.cgroups_cut),
+            ),
+            None => Default::default(),
+        };
+
         let snapshot = baseline.map(|baseline| Snapshot {
             schema_version: SCHEMA_VERSION,
             taken_at_ms: wall_ms,
@@ -191,7 +207,7 @@ impl Sampler {
                 load15,
             },
             memory,
-            events: events(wall_ms, baseline.reading, &cgroup_counters, crossed),
+            events: events(wall_ms, killed, crossed),
             pressure,
             processes,
             cgroups,
@@ -201,6 +217,8 @@ impl Sampler {
             cpu,
             procs,
             cgroups: cgroup_counters,
+            cgroups_cut,
+            oom_owed,
         });
         Ok(snapshot)
     }
@@ -238,7 +256,8 @@ impl Sampler {
         );
         if cgroups_cut {
             cgroup.reason = Some(format!(
-                "incomplete: only the first {} cgroups were read",
+                "incomplete: the tree exceeds a limit ({} cgroups, {MAX_CGROUP_DEPTH} levels, \
+                 or {MAX_PATH_CHARS} characters in a path) and the rest was not read",
                 self.options.max_cgroups
             ));
         }
@@ -258,13 +277,8 @@ impl Sampler {
     }
 }
 
-fn events(
-    at_ms: u64,
-    before: &Reading,
-    cgroups: &HashMap<String, CgroupCounters>,
-    crossed: Vec<EventKind>,
-) -> Vec<Event> {
-    oom_kills(before, cgroups)
+fn events(at_ms: u64, killed: Vec<String>, crossed: Vec<EventKind>) -> Vec<Event> {
+    killed
         .into_iter()
         .map(|cgroup| EventKind::OomKill { cgroup })
         .chain(crossed)
@@ -272,18 +286,26 @@ fn events(
         .collect()
 }
 
-/// The cgroups in which the OOM killer acted since `before`, in path order.
+/// The cgroups in which a process was OOM-killed since `before`, and what
+/// each cgroup still owes (see [`Reading::oom_owed`]).
 ///
-/// A cgroup's `oom_kill` counter covers the cgroup and everything below it.
-/// Its own share is its increase minus the increases of the children that
-/// still exist, so a kill in a cgroup that has since been removed (as
-/// happens when a service dies) shows up on the nearest surviving ancestor
-/// instead of being lost. The root's counter is the system-wide one, which
-/// also covers kills that no cgroup limit caused.
-fn oom_kills(before: &Reading, now: &HashMap<String, CgroupCounters>) -> Vec<String> {
+/// The kernel counts a kill in a cgroup and in every ancestor. A cgroup's
+/// own kills are its increase less that of its children. Parents are read
+/// before children, so a kill that lands between the two reads shows in
+/// the child now and in the parent only next time: what the children
+/// showed beyond the parent is carried over and taken off the parent's
+/// next increase, or the same kill would be reported twice.
+///
+/// `trust_new`: whether a cgroup absent from `before` is new, so that all
+/// it has counted happened since.
+fn oom_kills(
+    before: &Reading,
+    now: &HashMap<String, CgroupCounters>,
+    trust_new: bool,
+) -> (Vec<String>, HashMap<String, u64>) {
     if before.cgroups.is_empty() {
         // Nothing to compare against: every count would look new.
-        return Vec::new();
+        return Default::default();
     }
     let increase = |path: &str, counters: &CgroupCounters| {
         let Some(count) = counters.oom_kills else {
@@ -293,8 +315,8 @@ fn oom_kills(before: &Reading, now: &HashMap<String, CgroupCounters>) -> Vec<Str
             Some(earlier) => earlier
                 .oom_kills
                 .map_or(0, |earlier| count.saturating_sub(earlier)),
-            // Created since the last reading, so all it has counted is new.
-            None => count,
+            None if trust_new => count,
+            None => 0,
         }
     };
     let mut below: HashMap<&str, u64> = HashMap::new();
@@ -303,15 +325,20 @@ fn oom_kills(before: &Reading, now: &HashMap<String, CgroupCounters>) -> Vec<Str
             *below.entry(parent).or_default() += increase(path, counters);
         }
     }
-    let mut killed: Vec<String> = now
-        .iter()
-        .filter(|(path, counters)| {
-            increase(path, counters) > below.get(path.as_str()).copied().unwrap_or(0)
-        })
-        .map(|(path, _)| path.clone())
-        .collect();
+    let mut killed = Vec::new();
+    let mut owed = HashMap::new();
+    for (path, counters) in now {
+        let own = increase(path, counters);
+        let accounted = below.get(path.as_str()).copied().unwrap_or(0)
+            + before.oom_owed.get(path).copied().unwrap_or(0);
+        if own > accounted {
+            killed.push(path.clone());
+        } else if accounted > own {
+            owed.insert(path.clone(), accounted - own);
+        }
+    }
     killed.sort();
-    killed
+    (killed, owed)
 }
 
 /// The path of the cgroup above `path`; `None` for the root.
@@ -495,7 +522,20 @@ fn read_identity(
     } else {
         source
             .read(&format!("proc/{pid}/cmdline"))
-            .map(|bytes| parse::cmdline(&bytes))
+            .map(|bytes| {
+                let mut args = parse::cmdline(&bytes);
+                // The read stopped at its size limit, so the last argument
+                // may be cut short, and a secret cut short is not
+                // recognised as one. (With more arguments than are kept,
+                // the cut is in one that was dropped anyway.)
+                if bytes.len() >= MAX_FILE_BYTES
+                    && args.len() <= MAX_ARGS
+                    && let Some(last) = args.last_mut()
+                {
+                    *last = "\u{2026}".to_owned();
+                }
+                args
+            })
             .unwrap_or_default()
     };
     if redact_cmdline {
@@ -583,13 +623,16 @@ fn walk_cgroups(
         // The kernel does not allow paths this long; captured input might
         // claim them. Clipping would make different cgroups share a path.
         if relative.chars().nth(MAX_PATH_CHARS).is_some() {
+            cut = true;
             continue;
         }
         let dir = format!("{CGROUP_ROOT}{relative}");
-        if relative.matches('/').count() < MAX_CGROUP_DEPTH
-            && let Ok(children) = source.dirs(&dir)
-        {
-            pending.extend(children.iter().map(|child| format!("{relative}/{child}")));
+        if let Ok(children) = source.dirs(&dir) {
+            if relative.matches('/').count() < MAX_CGROUP_DEPTH {
+                pending.extend(children.iter().map(|child| format!("{relative}/{child}")));
+            } else if !children.is_empty() {
+                cut = true;
+            }
         }
 
         let path = if relative.is_empty() {
@@ -1194,7 +1237,7 @@ mod tests {
         assert_eq!(snapshot.cgroups.len(), 5);
         let status = collector(&snapshot, "cgroup");
         assert!(status.available);
-        assert!(status.reason.as_ref().unwrap().contains("first 5 cgroups"));
+        assert!(status.reason.as_ref().unwrap().contains("5 cgroups"));
     }
 
     #[test]
@@ -1453,6 +1496,74 @@ mod tests {
         assert_eq!(killed, ["/a/new"]);
     }
 
+    /// The cgroups with an OOM event in a snapshot.
+    fn killed_in(snapshot: &Snapshot) -> Vec<&str> {
+        snapshot
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::OomKill { cgroup } => Some(cgroup.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_kill_that_lands_between_reading_a_parent_and_its_child_is_reported_once() {
+        let mut source = tree();
+        let mut sampler = Sampler::new(facts(), Options::default());
+        sample(&mut sampler, &source, 0);
+
+        // The parent and the system-wide count were read just before the
+        // kill, the child just after it.
+        set_cgroup(&mut source, "/a/b", 0, 1);
+        let first = sample(&mut sampler, &source, 1).unwrap();
+        // By the next reading the parent shows it too.
+        set_cgroup(&mut source, "/a", 0, 1);
+        source.insert("proc/vmstat", "oom_kill 6\n");
+        let second = sample(&mut sampler, &source, 2).unwrap();
+        // A later kill in the parent itself is still its own.
+        set_cgroup(&mut source, "/a", 0, 2);
+        source.insert("proc/vmstat", "oom_kill 7\n");
+        let third = sample(&mut sampler, &source, 3).unwrap();
+
+        assert_eq!(killed_in(&first), ["/a/b"]);
+        assert_eq!(killed_in(&second), [""; 0]);
+        assert_eq!(killed_in(&third), ["/a"]);
+    }
+
+    #[test]
+    fn an_old_cgroup_first_read_after_a_partial_walk_reports_no_kill() {
+        let mut source = host();
+        set_cgroup(&mut source, "", 0, 0);
+        set_cgroup(&mut source, "/a", 0, 0);
+        // Killed long ago; not read at first, because the walk stops at two.
+        set_cgroup(&mut source, "/b", 0, 4);
+        source.insert("proc/vmstat", "oom_kill 4\n");
+        let options = Options {
+            max_cgroups: 2,
+            ..Options::default()
+        };
+        let mut sampler = Sampler::new(facts(), options);
+        sample(&mut sampler, &source, 0);
+
+        // /a goes, which brings /b within the limit.
+        for file in [
+            "cpu.stat",
+            "pids.current",
+            "memory.current",
+            "memory.max",
+            "memory.events",
+        ] {
+            source.remove(&format!("sys/fs/cgroup/a/{file}"));
+        }
+        let snapshot = sample(&mut sampler, &source, 1).unwrap();
+
+        let paths: Vec<&str> = snapshot.cgroups.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["/", "/b"]);
+        assert_eq!(killed_in(&snapshot), [""; 0]);
+    }
+
     #[test]
     fn a_kill_outside_every_cgroup_goes_to_the_root() {
         let killed = oom_events(tree(), |source| {
@@ -1589,5 +1700,28 @@ mod tests {
 
         // The root plus MAX_CGROUP_DEPTH levels below it.
         assert_eq!(snapshot.cgroups.len(), MAX_CGROUP_DEPTH + 1);
+        let reason = collector(&snapshot, "cgroup").reason.clone().unwrap();
+        assert!(reason.starts_with("incomplete"), "{reason}");
+    }
+
+    #[test]
+    fn a_command_line_cut_by_the_read_limit_loses_its_last_argument() {
+        let mut source = host();
+        // The '@' that would mark the password is beyond what is read.
+        let long = format!(
+            "psql\0postgres://bob:{}@db.example/app\0",
+            "p".repeat(MAX_FILE_BYTES)
+        );
+        set_process(
+            &mut source,
+            Proc {
+                cmdline: long.as_bytes(),
+                ..Proc::default()
+            },
+        );
+
+        let snapshot = after_one_second(source, |_| {});
+
+        assert_eq!(snapshot.processes[0].cmdline, ["psql", "\u{2026}"]);
     }
 }

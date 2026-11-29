@@ -369,9 +369,10 @@ processes 4242
         assert_eq!(stat("cpu0 1 2 3 4\nbtime 5\n"), None);
         assert_eq!(stat("cpu 1 2 3 4\ncpu0 1 2 3 4\n"), None);
         assert!(stat("cpu 1 2 3 4\nbtime 5\n").is_some());
-        assert_eq!(stat("cpu 1 2 3 4\ncpux 1 2 3 4\n"), None);
-        assert_eq!(stat("cpu 1 2 x 4\n"), None);
-        assert_eq!(stat("cpu 1 2\n"), None);
+        assert_eq!(stat("cpu 1 2 3 4\ncpux 1 2 3 4\nbtime 5\n"), None);
+        assert_eq!(stat("cpu 1 2 x 4\nbtime 5\n"), None);
+        assert_eq!(stat("cpu 1 2\nbtime 5\n"), None);
+        assert_eq!(stat("cpu 1 2 3 4\nbtime x\n"), None);
         assert_eq!(stat(""), None);
     }
 

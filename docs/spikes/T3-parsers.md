@@ -28,7 +28,9 @@ repository, so `procfs` does not become a dependency.
   remote probe), so parsing has to be separate from reading files. The
   hand-rolled parsers are plain functions over text and work on anything.
 - That captured text is untrusted. Owning the parsers makes it practical to
-  guarantee they never panic, cap what they keep, and fuzz them.
+  guarantee they never panic, cap what they keep, and fuzz them (fuzz
+  targets are scheduled for phase 3; for now unit tests feed them malformed
+  input).
 - It keeps the dependency tree of the core small.
 
 ## Not measured
