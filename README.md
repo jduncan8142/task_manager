@@ -27,6 +27,17 @@ cargo run -p tmcore -- schema   # print the JSON Schema of the data model
 ./scripts/ci.sh                 # fmt, clippy, tests, cargo-deny
 ```
 
+## Development
+
+CI is local for now. Enable the pre-push hook once per clone so every push
+runs it:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+`scripts/ci.sh` needs `cargo-deny` (`cargo install cargo-deny --locked`).
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

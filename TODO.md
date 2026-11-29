@@ -15,12 +15,12 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 ## Phase 0 — Foundations
 - [x] `git init`, GPL-3.0-or-later LICENSE, README, .gitignore
 - [x] Public GitHub repo, synced locally
-- [ ] Cargo workspace with `tm-schema` and `tmcore`; other crates are added when their phase starts
-- [ ] Local CI: `scripts/ci.sh` (fmt, clippy, test, cargo-deny) + pre-push hook. No GitHub Actions for now.
-- [ ] ADR log (`docs/adr/`), record decisions from PLAN.md section 2
-- [ ] `tm-schema` v0: host, process, cgroup, pressure, event, capability types + JSON Schema generation (query/response types come with the protocol in phase 3)
-- [ ] `tmcore schema` prints the JSON Schema
-- [ ] Review schema v0 (Jason)
+- [x] Cargo workspace with `tm-schema` and `tmcore`; other crates are added when their phase starts
+- [x] Local CI: `scripts/ci.sh` (fmt, clippy, test, cargo-deny) + pre-push hook. No GitHub Actions for now.
+- [x] ADR log (`docs/adr/`), record decisions from PLAN.md section 2
+- [x] `tm-schema` v0: host, process, cgroup, pressure, event, capability types + JSON Schema generation (query/response types come with the protocol in phase 3)
+- [x] `tmcore schema` prints the JSON Schema
+- [ ] Review schema v0 and merge the Phase 0 PR (Jason)
 - [ ] Capture and sanitize `/proc`, `/sys`, cgroup fixtures for parser tests (public repo: no real command lines, hostnames or usernames)
 
 ## Phase 1 — Core MVP

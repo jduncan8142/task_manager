@@ -1,0 +1,11 @@
+# Architecture decision records
+
+One file per decision or batch of related decisions, numbered in order.
+Records are not edited after the fact: a later record supersedes an earlier
+one and says so.
+
+Each record states the context, the decision, and what follows from it.
+
+| # | Title | Status |
+|---|---|---|
+| [0001](0001-initial-decisions.md) | Initial design decisions | Accepted |

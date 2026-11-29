@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Runs local CI before every push. Enable once per clone:
+#   git config core.hooksPath .githooks
+exec "$(git rev-parse --show-toplevel)/scripts/ci.sh"
