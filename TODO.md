@@ -2,7 +2,7 @@
 
 See PLAN.md for design and phase exit criteria. Check items off as they complete.
 
-## Now: planning
+## Planning
 - [x] Landscape research (2026-11-28)
 - [x] Module breakdown and first design decisions
 - [x] PLAN.md draft v1
@@ -10,21 +10,21 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 - [x] Names: `tmcore`, `tm`, `tm-gui`, `tm-mcp`, `tm-helper`
 - [x] Kernel floor 5.10 and system-mode visibility rule confirmed
 - [ ] Records server protocol (unknown; decide at phase 7)
-- [ ] Check crates.io availability of `tm-*` names
+- [x] crates.io names checked: `tm` and `tm-store` are taken; rename before publishing (PLAN.md open question 3)
 
 ## Phase 0 — Foundations
 - [x] `git init`, GPL-3.0-or-later LICENSE, README, .gitignore
 - [x] Public GitHub repo, synced locally
-- [ ] Cargo workspace with `tm-schema` and `tmcore`; other crates are added when their phase starts
-- [ ] Local CI: `scripts/ci.sh` (fmt, clippy, test, cargo-deny) + pre-push hook. No GitHub Actions for now.
-- [ ] ADR log (`docs/adr/`), record decisions from PLAN.md section 2
-- [ ] `tm-schema` v0: host, process, cgroup, pressure, event, capability types + JSON Schema generation (query/response types come with the protocol in phase 3)
-- [ ] `tmcore schema` prints the JSON Schema
-- [ ] Review schema v0 (Jason)
-- [ ] Capture and sanitize `/proc`, `/sys`, cgroup fixtures for parser tests (public repo: no real command lines, hostnames or usernames)
+- [x] Cargo workspace with `tm-schema` and `tmcore`; other crates are added when their phase starts
+- [x] Local CI: `scripts/ci.sh` (fmt, clippy, test, cargo-deny) + pre-push hook installed by `scripts/install-hooks.sh`. No GitHub Actions for now.
+- [x] ADR log (`docs/adr/`) recording the design decisions
+- [x] `tm-schema` v0: host, process, cgroup, pressure, event, capability types + JSON Schema generation (query/response types come with the protocol in phase 3; unit, gpu and sensor types with their collectors in phase 6)
+- [x] `tmcore schema` prints the JSON Schema
+- [ ] Phase 0 PR through the review gate (code, security, scope) and merged
 
 ## Phase 1 — Core MVP
 - [ ] `Source` abstraction (local fs vs captured blob)
+- [ ] Sanitized or synthetic `/proc`, `/sys`, cgroup fixtures for parser tests (public repo: no real command lines, hostnames or usernames)
 - [ ] Collectors: `host`, `proc`, `cgroup` (+PSI)
 - [ ] Sampler with tiered intervals and self-budget
 - [ ] RAM ring buffer
@@ -47,6 +47,8 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 - [ ] Agentless probe script + parsing
 - [ ] musl + aarch64 builds
 - [ ] Fuzz targets for parsers
+- [ ] Bound and validate snapshots read from another host (sizes, counts, `schema_version`, control characters); size the frame cap for in-memory expansion
+- [ ] Every sink re-applies redaction to data it did not collect
 
 ## Phase 4 — CLI/TUI
 - [ ] `tm` subcommands: overview, top, ps, cgroups, history, hosts
@@ -62,7 +64,7 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 - [ ] `tm-mcp` HTTP service mode: loopback bind, mandatory auth, Host/Origin checks, call log
 
 ## Phase 6 — Depth
-- [ ] Collectors: `systemd`, `gpu`, `hwmon`, `containers`, `journal`, `detail`
+- [ ] Collectors: `disk`, `net`, `systemd`, `gpu`, `hwmon`, `containers`, `journal`, `detail`
 - [ ] GPU reuse-vs-rewrite spike (T4)
 - [ ] `tm-helper` eBPF spike (T5), then per-process net + I/O latency
 - [ ] System mode: service user, capabilities, sandboxing
@@ -83,6 +85,9 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 - [ ] deb packages per component, static tarballs
 - [ ] Docs: install, security model, remote setup with forced-command keys
 - [ ] Security review
+- [ ] Reproducible paths in release binaries (`trim-paths`), so builds do not leak the builder's home path
+- [ ] Check the declared minimum Rust version in CI
+- [ ] Move CI to GitHub Actions before accepting outside contributions
 - [ ] Install test: Ubuntu, Raspberry Pi, Alpine
 
 ## Post-v1
