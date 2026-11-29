@@ -20,17 +20,20 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 - [x] ADR log (`docs/adr/`) recording the design decisions
 - [x] `tm-schema` v0: host, process, cgroup, pressure, event, capability types + JSON Schema generation (query/response types come with the protocol in phase 3; unit, gpu and sensor types with their collectors in phase 6)
 - [x] `tmcore schema` prints the JSON Schema
-- [ ] Phase 0 PR through the review gate (code, security, scope) and merged
+- [x] Phase 0 PR through the review gate (code, security, scope) and merged (#1)
 
 ## Phase 1 — Core MVP
-- [ ] `Source` abstraction (local fs vs captured blob)
-- [ ] Sanitized or synthetic `/proc`, `/sys`, cgroup fixtures for parser tests (public repo: no real command lines, hostnames or usernames)
-- [ ] Collectors: `host`, `proc`, `cgroup` (+PSI)
-- [ ] Sampler with tiered intervals and self-budget
-- [ ] RAM ring buffer
-- [ ] `tmcore query --json`
-- [ ] Benchmark harness vs htop/btop/below (T2)
-- [ ] Parser choice: crates vs hand-rolled (T3)
+- [x] `Source` abstraction (local fs vs captured blob)
+- [x] Synthetic `/proc`, `/sys`, cgroup fixtures for parser tests (public repo: no real command lines, hostnames or usernames)
+- [x] Collectors: `host`, `proc`, `cgroup` (+PSI), with OOM-kill and pressure events
+- [x] Command-line redaction, on by default (heuristic; configurable patterns come in phase 5)
+- [x] Sampler: rates from consecutive readings, one interval; slow-changing process facts re-read every 12th reading
+- [x] `tmcore query` (one snapshot) and `tmcore run --jsonl` (stream)
+- [x] Footprint measured with `scripts/footprint.sh` against htop and btop (T2, docs/spikes/T2-footprint.md): memory target met, CPU target not yet
+- [ ] Bring CPU at the 5s default under 0.5% of one core (options listed in the T2 write-up)
+- [ ] Footprint of `below` for comparison (not installed on the dev machine)
+- [x] Parser choice (T3, docs/spikes/T3-parsers.md): hand-rolled
+- [ ] Phase 1 PR through the review gate and merged
 
 ## Phase 2 — History
 - [ ] Store format spike (T1)
@@ -40,6 +43,8 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 - [ ] systemd user unit for the recorder
 
 ## Phase 3 — API + remote
+- [ ] RAM ring buffer for live queries and subscribers
+- [ ] Sampling tiers (host faster than processes), with a window per tier in the schema; self-footprint budget and back-off
 - [ ] Protocol spec (JSON-RPC over NDJSON), versioning, capability handshake
 - [ ] Unix socket server with peer-cred check; `--stdio` mode
 - [ ] Subscribe/stream
@@ -57,7 +62,7 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 ## Phase 5 — Analysis + MCP
 - [ ] `tm-analyze`: PSI-first triage with evidence
 - [ ] `tm why` in CLI/TUI
-- [ ] Redaction layer (default on, configurable), shared by history, export, MCP
+- [ ] Configurable redaction patterns and per-sink overrides (collection-time redaction already exists)
 - [ ] `tm-mcp` read-only tools over stdio; text capping
 - [ ] Test with an MCP client end to end
 - [ ] MCP HTTP auth spike (T7) and threat-model review

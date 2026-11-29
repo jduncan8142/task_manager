@@ -23,9 +23,27 @@ Developed and tested with Rust 1.100. The declared minimum is 1.88, which
 nothing checks yet.
 
 ```sh
-cargo build
-cargo run -p tmcore -- schema   # print the JSON Schema of the data model
+cargo build --release
 ```
+
+## Use
+
+So far there is only the core, which samples the machine it runs on:
+
+```sh
+tmcore query --pretty                # one snapshot as JSON
+tmcore run --jsonl --interval 5      # one snapshot per line, every 5 seconds
+tmcore schema                        # the JSON Schema of a snapshot
+```
+
+A snapshot holds host CPU, memory and pressure, every process, and the
+cgroup v2 tree. It runs unprivileged: details the kernel only shows to a
+process's owner (such as per-process I/O) are simply absent for other users'
+processes.
+
+Secret-looking command-line arguments (`--password x`, `TOKEN=x`, passwords
+in URLs) are masked by default. This is a heuristic and cannot catch a secret
+passed as a bare argument. `--no-redact` turns it off.
 
 ## Development
 
@@ -36,13 +54,17 @@ cargo-deny. It needs the `rustfmt` and `clippy` components and `cargo-deny`
 ```sh
 ./scripts/ci.sh
 ./scripts/install-hooks.sh   # once per clone: run CI before every push
+./scripts/footprint.sh 60 target/release/tmcore run --jsonl   # CPU and memory used
 ```
 
 The hook refuses to push unless the working tree is clean and the commit
 being pushed is the one checked out, because that is what CI tested. It is
 copied into `.git/hooks` rather than enabled through `core.hooksPath`, so
 that checking out someone else's branch cannot activate hooks from it. Run
-the install script again when `scripts/hooks/pre-push` changes.
+the install script again when `scripts/hooks/pre-push` changes. If you ever
+ran `git config core.hooksPath .githooks` in this clone, undo it with
+`git config --unset core.hooksPath`; the install script refuses to run while
+it is set.
 
 ## License
 

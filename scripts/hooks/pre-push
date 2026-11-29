@@ -2,27 +2,45 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Runs local CI before a push. Install with scripts/install-hooks.sh.
 #
-# CI checks the working tree, so the push is refused unless the tree is clean
-# and every commit being pushed is the one checked out.
+# CI checks the working tree, so a push is refused unless the tree is clean
+# and every commit being pushed is the one checked out. A push that only
+# deletes remote refs, or pushes nothing, needs no CI.
 set -euo pipefail
 unset CDPATH
 
 root=$(git rev-parse --show-toplevel)
-if [ -n "$(git -C "$root" status --porcelain)" ]; then
-    echo "pre-push: the working tree is not clean; commit or stash first." >&2
-    exit 1
-fi
-
 head=$(git -C "$root" rev-parse HEAD)
+
+clean() {
+    [ -z "$(git -C "$root" status --porcelain --untracked-files=all)" ]
+}
+
+pushes_commits=false
 while read -r local_ref local_sha _remote_ref _remote_sha; do
-    # An all-zero id means a remote branch is being deleted.
+    # An all-zero id means a remote ref is being deleted.
     if [[ "$local_sha" =~ ^0+$ ]]; then
         continue
     fi
-    if [ "$local_sha" != "$head" ]; then
+    pushes_commits=true
+    # An annotated tag has an id of its own; compare the commit it points to.
+    commit=$(git -C "$root" rev-parse --verify --quiet "$local_sha^{commit}" || true)
+    if [ "$commit" != "$head" ]; then
         echo "pre-push: $local_ref is not the checked-out commit; check it out and push from there." >&2
         exit 1
     fi
 done
+if ! $pushes_commits; then
+    exit 0
+fi
+if ! clean; then
+    echo "pre-push: the working tree is not clean; commit or stash first." >&2
+    exit 1
+fi
 
-exec "$root/scripts/ci.sh"
+"$root/scripts/ci.sh"
+
+# CI takes a while. Make sure what it tested is still what is being pushed.
+if ! clean || [ "$(git -C "$root" rev-parse HEAD)" != "$head" ]; then
+    echo "pre-push: the working tree changed while CI ran; push again." >&2
+    exit 1
+fi

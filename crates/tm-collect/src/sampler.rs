@@ -1,0 +1,1224 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Turns consecutive readings of a system into [`Snapshot`]s.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use tm_schema::{
+    Capabilities, Cgroup, CollectorStatus, CpuCore, CpuStat, Event, EventKind, HostInfo, Mode,
+    Pressure, ProcIo, Process, Resource, SCHEMA_VERSION, Snapshot,
+};
+
+use crate::parse::{self, CpuTimes, StatFile};
+use crate::{Error, Source, redact};
+
+const CGROUP_ROOT: &str = "sys/fs/cgroup";
+/// Stops a runaway or hostile cgroup tree from exhausting memory.
+const MAX_CGROUPS: usize = 20_000;
+const MAX_CGROUP_DEPTH: usize = 64;
+
+/// Facts about the sampled host that are not read from files.
+#[derive(Debug, Clone)]
+pub struct HostFacts {
+    /// `sysconf(_SC_CLK_TCK)`: the unit of CPU times in `/proc`.
+    pub clock_ticks_per_s: u64,
+    pub page_size: u64,
+    /// Machine architecture, as in `uname -m`.
+    pub arch: String,
+    pub mode: Mode,
+}
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Mask secret-looking command-line arguments.
+    pub redact: bool,
+    /// System-wide stall share (10 second average) at which a
+    /// `pressure_high` event is raised.
+    pub pressure_threshold: f64,
+    /// For how many readings a process's owner, command line and cgroup are
+    /// reused before being read again. Reading them is most of the cost of
+    /// a sample and they rarely change. They are re-read at once when a
+    /// process changes its name, as `exec` does; any other change shows up
+    /// within this many readings. `1` reads them every time.
+    pub identity_refresh: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            redact: true,
+            pressure_threshold: 0.2,
+            identity_refresh: 12,
+        }
+    }
+}
+
+/// Samples one host. Rates need two readings, so the first call to
+/// [`Sampler::sample`] only records a baseline.
+#[derive(Debug)]
+pub struct Sampler {
+    facts: HostFacts,
+    options: Options,
+    previous: Option<Reading>,
+    identities: HashMap<u32, Identity>,
+    /// Readings taken so far.
+    readings: u64,
+}
+
+/// The slow-changing facts about a process, reused between readings.
+#[derive(Debug, Clone)]
+struct Identity {
+    start_ticks: u64,
+    name: String,
+    uid: u32,
+    gid: u32,
+    /// Already redacted, if redaction is on.
+    cmdline: Vec<String>,
+    cgroup: Option<String>,
+}
+
+/// The counters of one reading, kept to compute rates on the next.
+#[derive(Debug)]
+struct Reading {
+    mono_us: u64,
+    cpu: StatFile,
+    procs: HashMap<u32, ProcCounters>,
+    cgroups: HashMap<String, CgroupCounters>,
+    pressure: Option<Pressure>,
+}
+
+#[derive(Debug)]
+struct ProcCounters {
+    start_ticks: u64,
+    cpu_ticks: u64,
+    io: Option<(u64, u64)>,
+}
+
+#[derive(Debug)]
+struct CgroupCounters {
+    cpu_usage_us: Option<u64>,
+    oom_kills: Option<u64>,
+}
+
+/// The previous reading and the time since it was taken.
+#[derive(Clone, Copy)]
+struct Baseline<'a> {
+    reading: &'a Reading,
+    window_us: u64,
+}
+
+impl Sampler {
+    pub fn new(facts: HostFacts, options: Options) -> Self {
+        Self {
+            facts,
+            options,
+            previous: None,
+            identities: HashMap::new(),
+            readings: 0,
+        }
+    }
+
+    /// Reads the system once.
+    ///
+    /// `wall_ms` is the current time since the Unix epoch and `mono` a
+    /// monotonic clock reading; rates are computed from the difference
+    /// between the `mono` values of consecutive calls. Returns `None` for
+    /// the first call, which has nothing to compare against.
+    pub fn sample(
+        &mut self,
+        source: &dyn Source,
+        wall_ms: u64,
+        mono: Duration,
+    ) -> Result<Option<Snapshot>, Error> {
+        let mono_us = u64::try_from(mono.as_micros()).unwrap_or(u64::MAX);
+        let cpu = read_parsed(source, "proc/stat", parse::stat)?;
+        let memory = read_parsed(source, "proc/meminfo", parse::meminfo)?;
+        let (load1, load5, load15) = read_parsed(source, "proc/loadavg", parse::loadavg)?;
+        let pressure = read_pressure(source, |resource| format!("proc/pressure/{resource}"));
+        let cgroup_v2 = source
+            .read(&format!("{CGROUP_ROOT}/cgroup.controllers"))
+            .is_ok();
+
+        let baseline = self.previous.as_ref().map(|reading| Baseline {
+            reading,
+            window_us: mono_us.saturating_sub(reading.mono_us),
+        });
+        let context = ProcessContext {
+            facts: &self.facts,
+            options: &self.options,
+            boot_time_s: cpu.boot_time_s,
+            baseline,
+            reading: self.readings,
+        };
+        let (processes, procs) = read_processes(source, &context, &mut self.identities)?;
+        self.readings += 1;
+        let (cgroups, cgroup_counters) = if cgroup_v2 {
+            walk_cgroups(source, baseline)
+        } else {
+            Default::default()
+        };
+
+        let snapshot = baseline.map(|baseline| Snapshot {
+            schema_version: SCHEMA_VERSION,
+            taken_at_ms: wall_ms,
+            interval_ms: baseline.window_us / 1000,
+            host: self.host(source, &cpu),
+            capabilities: self.capabilities(cgroup_v2, pressure.is_some()),
+            cpu: CpuStat {
+                usage: usage(baseline.reading.cpu.total, cpu.total),
+                per_cpu: per_cpu_usage(&baseline.reading.cpu, &cpu),
+                load1,
+                load5,
+                load15,
+            },
+            memory,
+            events: self.events(wall_ms, baseline.reading, &pressure, &cgroup_counters),
+            pressure: pressure.clone(),
+            processes,
+            cgroups,
+        });
+        self.previous = Some(Reading {
+            mono_us,
+            cpu,
+            procs,
+            cgroups: cgroup_counters,
+            pressure,
+        });
+        Ok(snapshot)
+    }
+
+    fn host(&self, source: &dyn Source, cpu: &StatFile) -> HostInfo {
+        let fact = |path: &str| {
+            source
+                .read_text(path)
+                .map(|text| parse::host_text(&text))
+                .unwrap_or_default()
+        };
+        HostInfo {
+            hostname: fact("proc/sys/kernel/hostname"),
+            kernel: fact("proc/sys/kernel/osrelease"),
+            os: source
+                .read_text("etc/os-release")
+                .ok()
+                .and_then(|text| parse::os_pretty_name(&text)),
+            arch: parse::host_text(&self.facts.arch),
+            cpus: u32::try_from(cpu.per_cpu.len()).unwrap_or(u32::MAX),
+            boot_time_ms: cpu.boot_time_s.saturating_mul(1000),
+        }
+    }
+
+    fn capabilities(&self, cgroup_v2: bool, psi: bool) -> Capabilities {
+        let status = |name: &str, available: bool, reason: &str| CollectorStatus {
+            name: name.to_owned(),
+            available,
+            reason: (!available).then(|| reason.to_owned()),
+        };
+        Capabilities {
+            mode: self.facts.mode,
+            collectors: vec![
+                status("host", true, ""),
+                status("proc", true, ""),
+                status(
+                    "cgroup",
+                    cgroup_v2,
+                    "cgroup v2 is not mounted at /sys/fs/cgroup",
+                ),
+                status(
+                    "psi",
+                    psi,
+                    "pressure stall information is not available (needs Linux 4.20+ with PSI enabled)",
+                ),
+            ],
+        }
+    }
+
+    fn events(
+        &self,
+        at_ms: u64,
+        before: &Reading,
+        pressure: &Option<Pressure>,
+        cgroups: &HashMap<String, CgroupCounters>,
+    ) -> Vec<Event> {
+        let mut kinds = Vec::new();
+
+        let mut killed: Vec<&String> = cgroups
+            .iter()
+            .filter(|(path, now)| {
+                let earlier = before.cgroups.get(*path).and_then(|c| c.oom_kills);
+                matches!((earlier, now.oom_kills), (Some(earlier), Some(now)) if now > earlier)
+            })
+            .map(|(path, _)| path)
+            .collect();
+        killed.sort();
+        kinds.extend(killed.into_iter().map(|path| EventKind::OomKill {
+            cgroup: path.clone(),
+        }));
+
+        // Raised when the threshold is crossed, not for as long as it holds.
+        let threshold = self.options.pressure_threshold;
+        for resource in [Resource::Cpu, Resource::Memory, Resource::Io, Resource::Irq] {
+            let now = stalled(pressure, resource);
+            let earlier = stalled(&before.pressure, resource);
+            if let (Some(now), Some(earlier)) = (now, earlier)
+                && now >= threshold
+                && earlier < threshold
+            {
+                kinds.push(EventKind::PressureHigh {
+                    resource,
+                    cgroup: None,
+                    avg10: now,
+                });
+            }
+        }
+
+        kinds
+            .into_iter()
+            .map(|kind| Event { at_ms, kind })
+            .collect()
+    }
+}
+
+/// What reading a process needs besides the process itself.
+struct ProcessContext<'a> {
+    facts: &'a HostFacts,
+    options: &'a Options,
+    boot_time_s: u64,
+    baseline: Option<Baseline<'a>>,
+    /// Number of this reading, counted from zero.
+    reading: u64,
+}
+
+fn read_processes(
+    source: &dyn Source,
+    context: &ProcessContext,
+    identities: &mut HashMap<u32, Identity>,
+) -> Result<(Vec<Process>, HashMap<u32, ProcCounters>), Error> {
+    let mut pids: Vec<u32> = source
+        .dirs("proc")
+        .map_err(|source| Error::Read {
+            path: "proc".to_owned(),
+            source,
+        })?
+        .iter()
+        .filter_map(|name| name.parse().ok())
+        .collect();
+    pids.sort_unstable();
+
+    let mut processes = Vec::with_capacity(pids.len());
+    let mut counters = HashMap::with_capacity(pids.len());
+    for pid in pids {
+        // A process can exit between listing and reading; skip it.
+        if let Some((process, counter)) = read_process(source, pid, context, identities) {
+            processes.push(process);
+            counters.insert(pid, counter);
+        }
+    }
+    identities.retain(|pid, _| counters.contains_key(pid));
+    Ok((processes, counters))
+}
+
+fn read_process(
+    source: &dyn Source,
+    pid: u32,
+    context: &ProcessContext,
+    identities: &mut HashMap<u32, Identity>,
+) -> Option<(Process, ProcCounters)> {
+    let text = |file: &str| source.read_text(&format!("proc/{pid}/{file}")).ok();
+    let stat = parse::pid_stat(&text("stat")?)?;
+
+    // Refreshes are spread over the readings by pid, so no single reading
+    // pays for all of them.
+    let refresh = u64::from(context.options.identity_refresh.max(1));
+    let due = (context.reading + u64::from(pid)).is_multiple_of(refresh);
+    let known = identities
+        .get(&pid)
+        .filter(|known| !due && known.start_ticks == stat.start_ticks && known.name == stat.name)
+        .cloned();
+    let identity = match known {
+        Some(identity) => identity,
+        None => {
+            let Some(identity) = read_identity(source, pid, &stat, context.options.redact) else {
+                identities.remove(&pid);
+                return None;
+            };
+            identities.insert(pid, identity.clone());
+            identity
+        }
+    };
+    // Kernel threads have no readable I/O counters.
+    let io_now = if stat.kernel_thread {
+        None
+    } else {
+        text("io").and_then(|text| parse::pid_io(&text))
+    };
+
+    // Counters only compare if this is the same process as last time, not a
+    // new one that reused the pid.
+    let before = context.baseline.and_then(|baseline| {
+        let before = baseline.reading.procs.get(&pid)?;
+        (before.start_ticks == stat.start_ticks).then_some((before, baseline.window_us))
+    });
+    let ticks_per_s = context.facts.clock_ticks_per_s.max(1);
+    let cpu_fraction = before.and_then(|(before, window_us)| {
+        let ticks = stat.cpu_ticks.checked_sub(before.cpu_ticks)?;
+        Some(parse::ratio(
+            per_second(ticks, window_us)? / ticks_per_s as f64,
+        ))
+    });
+    let io = io_now.map(|(read_bytes, write_bytes)| {
+        let rate = |now: u64, pick: fn((u64, u64)) -> u64| {
+            let (before, window_us) = before?;
+            let delta = now.checked_sub(pick(before.io?))?;
+            Some(per_second(delta, window_us)? as u64)
+        };
+        ProcIo {
+            read_bytes,
+            write_bytes,
+            read_bytes_per_s: rate(read_bytes, |io| io.0),
+            write_bytes_per_s: rate(write_bytes, |io| io.1),
+        }
+    });
+
+    let process = Process {
+        pid,
+        ppid: stat.ppid,
+        uid: identity.uid,
+        gid: identity.gid,
+        name: identity.name,
+        cmdline: identity.cmdline,
+        cmdline_redacted: context.options.redact,
+        state: stat.state,
+        start_time_ms: context
+            .boot_time_s
+            .saturating_mul(1000)
+            .saturating_add(ticks_to(stat.start_ticks, 1000, ticks_per_s)),
+        start_ticks: stat.start_ticks,
+        threads: stat.threads,
+        cpu: cpu_fraction,
+        cpu_time_us: ticks_to(stat.cpu_ticks, 1_000_000, ticks_per_s),
+        rss: stat.rss_pages.saturating_mul(context.facts.page_size),
+        cgroup: identity.cgroup,
+        io,
+    };
+    let counters = ProcCounters {
+        start_ticks: stat.start_ticks,
+        cpu_ticks: stat.cpu_ticks,
+        io: io_now,
+    };
+    Some((process, counters))
+}
+
+/// Reads what [`Identity`] caches. `None` if the process has gone.
+fn read_identity(
+    source: &dyn Source,
+    pid: u32,
+    stat: &parse::PidStat,
+    redact_cmdline: bool,
+) -> Option<Identity> {
+    let text = |file: &str| source.read_text(&format!("proc/{pid}/{file}")).ok();
+    let (uid, gid) = parse::status_ids(&text("status")?)?;
+    // Kernel threads have no command line.
+    let mut cmdline = if stat.kernel_thread {
+        Vec::new()
+    } else {
+        source
+            .read(&format!("proc/{pid}/cmdline"))
+            .map(|bytes| parse::cmdline(&bytes))
+            .unwrap_or_default()
+    };
+    if redact_cmdline {
+        redact::redact(&mut cmdline);
+    }
+    Some(Identity {
+        start_ticks: stat.start_ticks,
+        name: stat.name.clone(),
+        uid,
+        gid,
+        cmdline,
+        cgroup: text("cgroup").and_then(|text| parse::pid_cgroup(&text)),
+    })
+}
+
+fn read_parsed<T>(
+    source: &dyn Source,
+    path: &str,
+    parser: impl FnOnce(&str) -> Option<T>,
+) -> Result<T, Error> {
+    let text = source.read_text(path).map_err(|source| Error::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    parser(&text).ok_or_else(|| Error::Parse {
+        path: path.to_owned(),
+    })
+}
+
+/// Reads the pressure files of one scope. `path` maps a resource name to its
+/// file. `None` when the scope has none.
+fn read_pressure(source: &dyn Source, path: impl Fn(&str) -> String) -> Option<Pressure> {
+    let read = |resource: &str| {
+        source
+            .read_text(&path(resource))
+            .ok()
+            .and_then(|text| parse::pressure(&text))
+    };
+    let pressure = Pressure {
+        cpu: read("cpu"),
+        memory: read("memory"),
+        io: read("io"),
+        irq: read("irq"),
+    };
+    (pressure != Pressure::default()).then_some(pressure)
+}
+
+/// The headline stall share of a resource: `some` where the kernel reports
+/// it, `full` for interrupts, which have nothing else.
+fn stalled(pressure: &Option<Pressure>, resource: Resource) -> Option<f64> {
+    let pressure = pressure.as_ref()?;
+    let resource = match resource {
+        Resource::Cpu => &pressure.cpu,
+        Resource::Memory => &pressure.memory,
+        Resource::Io => &pressure.io,
+        Resource::Irq => &pressure.irq,
+        Resource::Unknown => &None,
+    }
+    .as_ref()?;
+    let line = resource.some.as_ref().or(resource.full.as_ref())?;
+    Some(line.avg10)
+}
+
+fn walk_cgroups(
+    source: &dyn Source,
+    baseline: Option<Baseline>,
+) -> (Vec<Cgroup>, HashMap<String, CgroupCounters>) {
+    let mut cgroups = Vec::new();
+    let mut counters = HashMap::new();
+    // Paths relative to the cgroup root; the root itself is "".
+    let mut pending = vec![String::new()];
+    while let Some(relative) = pending.pop() {
+        if cgroups.len() >= MAX_CGROUPS {
+            break;
+        }
+        let dir = format!("{CGROUP_ROOT}{relative}");
+        if relative.matches('/').count() < MAX_CGROUP_DEPTH
+            && let Ok(children) = source.dirs(&dir)
+        {
+            pending.extend(children.iter().map(|child| format!("{relative}/{child}")));
+        }
+
+        let path = if relative.is_empty() {
+            "/".to_owned()
+        } else {
+            parse::cgroup_path(&relative)
+        };
+        let text = |file: &str| source.read_text(&format!("{dir}/{file}")).ok();
+        let number = |file: &str| text(file).and_then(|text| parse::scalar_u64(&text));
+        let cpu_usage_us = text("cpu.stat").and_then(|text| parse::keyed_u64(&text, "usage_usec"));
+        let oom_kills =
+            text("memory.events.local").and_then(|text| parse::keyed_u64(&text, "oom_kill"));
+        let memory_max = text("memory.max");
+
+        let cpu = baseline.and_then(|baseline| {
+            let before = baseline.reading.cgroups.get(&path)?.cpu_usage_us?;
+            let used_us = cpu_usage_us?.checked_sub(before)?;
+            Some(parse::ratio(per_second(used_us, baseline.window_us)? / 1e6))
+        });
+        cgroups.push(Cgroup {
+            path: path.clone(),
+            pids: number("pids.current").map(|pids| u32::try_from(pids).unwrap_or(u32::MAX)),
+            cpu,
+            cpu_usage_us,
+            memory_current: number("memory.current"),
+            memory_max: memory_max.as_deref().and_then(parse::scalar_u64),
+            memory_unlimited: memory_max.as_deref().map(str::trim) == Some("max"),
+            oom_kills,
+            pressure: read_pressure(source, |resource| format!("{dir}/{resource}.pressure")),
+        });
+        counters.insert(
+            path,
+            CgroupCounters {
+                cpu_usage_us,
+                oom_kills,
+            },
+        );
+    }
+    cgroups.sort_by(|a, b| a.path.cmp(&b.path));
+    (cgroups, counters)
+}
+
+/// Busy share of the CPU time that passed between two readings.
+fn usage(before: CpuTimes, now: CpuTimes) -> f64 {
+    let total = now.total.saturating_sub(before.total);
+    if total == 0 {
+        return 0.0;
+    }
+    let busy = now.busy.saturating_sub(before.busy);
+    parse::ratio(busy as f64 / total as f64).clamp(0.0, 1.0)
+}
+
+fn per_cpu_usage(before: &StatFile, now: &StatFile) -> Vec<CpuCore> {
+    now.per_cpu
+        .iter()
+        .map(|(id, times)| CpuCore {
+            id: *id,
+            usage: before
+                .per_cpu
+                .iter()
+                .find(|(before_id, _)| before_id == id)
+                .map_or(0.0, |(_, before)| usage(*before, *times)),
+        })
+        .collect()
+}
+
+/// `delta` per second over a window, or `None` for an empty window.
+fn per_second(delta: u64, window_us: u64) -> Option<f64> {
+    (window_us > 0).then(|| delta as f64 * 1e6 / window_us as f64)
+}
+
+/// Converts clock ticks to units of `per_second` per second (1000 for
+/// milliseconds).
+fn ticks_to(ticks: u64, per_second: u64, ticks_per_s: u64) -> u64 {
+    let converted = u128::from(ticks) * u128::from(per_second) / u128::from(ticks_per_s.max(1));
+    u64::try_from(converted).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemSource;
+    use tm_schema::ProcState;
+
+    const KERNEL_THREAD: u64 = 0x0020_0000;
+
+    fn facts() -> HostFacts {
+        HostFacts {
+            clock_ticks_per_s: 100,
+            page_size: 4096,
+            arch: "x86_64".to_owned(),
+            mode: Mode::User,
+        }
+    }
+
+    /// A synthetic two-CPU host with no processes. Nothing in these tests is
+    /// captured from a real machine.
+    fn host() -> MemSource {
+        let mut source = MemSource::new();
+        set_cpu(&mut source, 100);
+        source
+            .insert(
+                "proc/meminfo",
+                "MemTotal: 8000 kB\nMemFree: 1000 kB\nMemAvailable: 4000 kB\n",
+            )
+            .insert("proc/loadavg", "0.50 0.25 0.10 1/100 4242\n")
+            .insert("proc/sys/kernel/hostname", "example\n")
+            .insert("proc/sys/kernel/osrelease", "7.0.0-test\n")
+            .insert("etc/os-release", "PRETTY_NAME=\"Example Linux 1\"\n")
+            .insert("proc/self/placeholder", "");
+        source
+    }
+
+    /// Sets cumulative busy ticks; idle stays fixed at 800 in total.
+    fn set_cpu(source: &mut MemSource, busy: u64) {
+        let (cpu0, cpu2) = (busy / 4, busy - busy / 4);
+        source.insert(
+            "proc/stat",
+            format!(
+                "cpu  {busy} 0 0 800 0 0 0 0\ncpu0 {cpu0} 0 0 400 0 0 0 0\ncpu2 {cpu2} 0 0 400 0 0 0 0\nbtime 1700000000\n"
+            ),
+        );
+    }
+
+    struct Proc<'a> {
+        pid: u32,
+        name: &'a str,
+        flags: u64,
+        cpu_ticks: u64,
+        start_ticks: u64,
+        cmdline: &'a [u8],
+        io: Option<(u64, u64)>,
+    }
+
+    impl Default for Proc<'_> {
+        fn default() -> Self {
+            Self {
+                pid: 4242,
+                name: "example",
+                flags: 0,
+                cpu_ticks: 50,
+                start_ticks: 6000,
+                cmdline: b"example\0--token\0abc\0",
+                io: Some((0, 0)),
+            }
+        }
+    }
+
+    fn set_process(source: &mut MemSource, process: Proc) {
+        let Proc {
+            pid,
+            name,
+            flags,
+            cpu_ticks,
+            start_ticks,
+            cmdline,
+            io,
+        } = process;
+        let dir = format!("proc/{pid}");
+        source
+            .insert(
+                &format!("{dir}/stat"),
+                format!(
+                    "{pid} ({name}) R 1 {pid} {pid} 0 -1 {flags} 0 0 0 0 {cpu_ticks} 0 0 0 20 0 3 0 {start_ticks} 1000000 256"
+                ),
+            )
+            .insert(&format!("{dir}/status"), "Uid:\t1000\t1001\t0\t0\nGid:\t1000\t1002\t0\t0\n")
+            .insert(&format!("{dir}/cmdline"), cmdline)
+            .insert(&format!("{dir}/cgroup"), "0::/user.slice/app.scope\n");
+        match io {
+            Some((read, write)) => source.insert(
+                &format!("{dir}/io"),
+                format!("rchar: 1\nread_bytes: {read}\nwrite_bytes: {write}\n"),
+            ),
+            None => source.remove(&format!("{dir}/io")),
+        };
+    }
+
+    fn set_cgroup(source: &mut MemSource, path: &str, usage_us: u64, oom_kills: u64) {
+        let dir = format!("sys/fs/cgroup{path}");
+        source
+            .insert("sys/fs/cgroup/cgroup.controllers", "cpu memory pids\n")
+            .insert(
+                &format!("{dir}/cpu.stat"),
+                format!("usage_usec {usage_us}\nuser_usec 0\n"),
+            )
+            .insert(&format!("{dir}/pids.current"), "7\n")
+            .insert(&format!("{dir}/memory.current"), "1048576\n")
+            .insert(&format!("{dir}/memory.max"), "max\n")
+            .insert(
+                &format!("{dir}/memory.events.local"),
+                format!("low 0\noom 0\noom_kill {oom_kills}\n"),
+            );
+    }
+
+    fn set_pressure(source: &mut MemSource, resource: &str, some_avg10_percent: f64) {
+        source.insert(
+            &format!("proc/pressure/{resource}"),
+            format!("some avg10={some_avg10_percent:.2} avg60=0.00 avg300=0.00 total=5\n"),
+        );
+    }
+
+    /// Samples at `seconds` on the monotonic clock.
+    fn sample(sampler: &mut Sampler, source: &MemSource, seconds: u64) -> Option<Snapshot> {
+        sampler
+            .sample(
+                source,
+                1_700_000_100_000 + seconds * 1000,
+                Duration::from_secs(seconds),
+            )
+            .unwrap()
+    }
+
+    /// Baseline at 0s, then the snapshot at 1s after `change` is applied.
+    fn after_one_second(mut source: MemSource, change: impl FnOnce(&mut MemSource)) -> Snapshot {
+        let mut sampler = Sampler::new(facts(), Options::default());
+        assert!(sample(&mut sampler, &source, 0).is_none());
+        change(&mut source);
+        sample(&mut sampler, &source, 1).unwrap()
+    }
+
+    #[test]
+    fn first_sample_only_records_a_baseline() {
+        let source = host();
+        let mut sampler = Sampler::new(facts(), Options::default());
+
+        assert!(sample(&mut sampler, &source, 0).is_none());
+        assert!(sample(&mut sampler, &source, 5).is_some());
+    }
+
+    #[test]
+    fn host_fields_and_cpu_usage() {
+        // 100 more busy ticks while idle stands still: fully busy.
+        let snapshot = after_one_second(host(), |source| set_cpu(source, 200));
+
+        assert_eq!(snapshot.schema_version, SCHEMA_VERSION);
+        assert_eq!(snapshot.taken_at_ms, 1_700_000_101_000);
+        assert_eq!(snapshot.interval_ms, 1000);
+        assert_eq!(
+            snapshot.host,
+            HostInfo {
+                hostname: "example".into(),
+                kernel: "7.0.0-test".into(),
+                os: Some("Example Linux 1".into()),
+                arch: "x86_64".into(),
+                cpus: 2,
+                boot_time_ms: 1_700_000_000_000,
+            }
+        );
+        assert_eq!(snapshot.cpu.usage, 1.0);
+        let ids: Vec<u32> = snapshot.cpu.per_cpu.iter().map(|core| core.id).collect();
+        assert_eq!(ids, [0, 2]);
+        assert_eq!((snapshot.cpu.load1, snapshot.cpu.load15), (0.5, 0.1));
+        assert_eq!(snapshot.memory.available, 4000 * 1024);
+    }
+
+    #[test]
+    fn cpu_usage_is_the_busy_share_of_elapsed_time() {
+        let mut source = host();
+        let mut sampler = Sampler::new(facts(), Options::default());
+        sample(&mut sampler, &source, 0);
+        // 100 busy ticks and 300 idle ticks elapse.
+        source.insert(
+            "proc/stat",
+            "cpu  200 0 0 1100 0 0 0 0\ncpu0 100 0 0 550 0 0 0 0\nbtime 1700000000\n",
+        );
+
+        let snapshot = sample(&mut sampler, &source, 1).unwrap();
+
+        assert_eq!(snapshot.cpu.usage, 0.25);
+    }
+
+    #[test]
+    fn process_rates_come_from_counter_deltas() {
+        let mut source = host();
+        set_process(&mut source, Proc::default());
+
+        let snapshot = after_one_second(source, |source| {
+            set_process(
+                source,
+                Proc {
+                    cpu_ticks: 100,
+                    io: Some((1 << 20, 4096)),
+                    ..Proc::default()
+                },
+            )
+        });
+
+        let process = &snapshot.processes[0];
+        assert_eq!((process.pid, process.ppid), (4242, 1));
+        assert_eq!((process.uid, process.gid), (1001, 1002));
+        assert_eq!(process.name, "example");
+        assert_eq!(process.state, ProcState::Running);
+        assert_eq!(process.threads, 3);
+        // 50 ticks at 100 ticks/s over one second: half a CPU.
+        assert_eq!(process.cpu, Some(0.5));
+        assert_eq!(process.cpu_time_us, 1_000_000);
+        assert_eq!(process.rss, 256 * 4096);
+        assert_eq!(process.start_time_ms, 1_700_000_000_000 + 60_000);
+        assert_eq!(process.start_ticks, 6000);
+        assert_eq!(process.cgroup.as_deref(), Some("/user.slice/app.scope"));
+        assert_eq!(
+            process.io,
+            Some(ProcIo {
+                read_bytes: 1 << 20,
+                write_bytes: 4096,
+                read_bytes_per_s: Some(1 << 20),
+                write_bytes_per_s: Some(4096),
+            })
+        );
+    }
+
+    #[test]
+    fn a_process_seen_for_the_first_time_has_no_rates() {
+        let snapshot = after_one_second(host(), |source| set_process(source, Proc::default()));
+
+        let process = &snapshot.processes[0];
+        assert_eq!(process.cpu, None);
+        let io = process.io.as_ref().unwrap();
+        assert_eq!((io.read_bytes_per_s, io.write_bytes_per_s), (None, None));
+    }
+
+    #[test]
+    fn a_reused_pid_is_a_new_process() {
+        let mut source = host();
+        set_process(&mut source, Proc::default());
+
+        let snapshot = after_one_second(source, |source| {
+            set_process(
+                source,
+                Proc {
+                    start_ticks: 9000,
+                    cpu_ticks: 500,
+                    ..Proc::default()
+                },
+            )
+        });
+
+        assert_eq!(snapshot.processes[0].cpu, None);
+    }
+
+    #[test]
+    fn counters_that_go_backwards_yield_no_rate() {
+        let mut source = host();
+        set_process(&mut source, Proc::default());
+
+        let snapshot = after_one_second(source, |source| {
+            set_process(
+                source,
+                Proc {
+                    cpu_ticks: 10,
+                    ..Proc::default()
+                },
+            )
+        });
+
+        assert_eq!(snapshot.processes[0].cpu, None);
+    }
+
+    #[test]
+    fn kernel_threads_have_no_command_line_or_io() {
+        let mut source = host();
+        let kthread = || Proc {
+            pid: 2,
+            name: "kthreadd",
+            flags: KERNEL_THREAD,
+            ..Proc::default()
+        };
+        set_process(&mut source, kthread());
+
+        let snapshot = after_one_second(source, |source| set_process(source, kthread()));
+
+        let process = &snapshot.processes[0];
+        assert!(process.cmdline.is_empty());
+        assert_eq!(process.io, None);
+    }
+
+    #[test]
+    fn unreadable_io_and_vanished_processes_are_tolerated() {
+        let mut source = host();
+        set_process(
+            &mut source,
+            Proc {
+                io: None,
+                ..Proc::default()
+            },
+        );
+        set_process(
+            &mut source,
+            Proc {
+                pid: 7,
+                ..Proc::default()
+            },
+        );
+
+        // Pid 8 is listed but its files are already gone at the baseline.
+        source.insert("proc/8/stat", "8 (gone) R 1");
+
+        let snapshot = after_one_second(source, |source| {
+            // Pid 7 exits between the directory listing and the read.
+            source.remove("proc/7/stat");
+        });
+
+        assert_eq!(snapshot.processes.len(), 1);
+        assert_eq!(snapshot.processes[0].pid, 4242);
+        assert_eq!(snapshot.processes[0].io, None);
+    }
+
+    /// Reads at 0s, 1s, 2s... applying `change` before the reading at 1s,
+    /// and returns the command line of pid 4242 in each snapshot.
+    fn cmdlines_over_time(
+        refresh: u32,
+        readings: u64,
+        change: impl FnOnce(&mut MemSource),
+    ) -> Vec<String> {
+        let mut source = host();
+        set_process(&mut source, Proc::default());
+        let options = Options {
+            identity_refresh: refresh,
+            ..Options::default()
+        };
+        let mut sampler = Sampler::new(facts(), options);
+        sample(&mut sampler, &source, 0);
+        change(&mut source);
+        (1..readings)
+            .map(|second| {
+                let snapshot = sample(&mut sampler, &source, second).unwrap();
+                snapshot.processes[0].cmdline.join(" ")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn slow_changing_process_facts_are_reused_between_refreshes() {
+        // Pid 4242 with a refresh of 4 is re-read on readings 2 and 6.
+        let seen = cmdlines_over_time(4, 4, |source| {
+            source.insert("proc/4242/cmdline", "example\0changed\0");
+        });
+
+        assert_eq!(
+            seen,
+            ["example --token ***", "example changed", "example changed"]
+        );
+    }
+
+    #[test]
+    fn a_refresh_of_one_reads_process_facts_every_time() {
+        let seen = cmdlines_over_time(1, 2, |source| {
+            source.insert("proc/4242/cmdline", "example\0changed\0");
+        });
+
+        assert_eq!(seen, ["example changed"]);
+    }
+
+    #[test]
+    fn a_renamed_process_is_re_read_at_once() {
+        // What exec does: same pid and start time, new name and arguments.
+        let seen = cmdlines_over_time(1000, 3, |source| {
+            set_process(
+                source,
+                Proc {
+                    name: "other",
+                    cmdline: b"other\0program\0",
+                    ..Proc::default()
+                },
+            );
+        });
+
+        assert_eq!(seen, ["other program", "other program"]);
+    }
+
+    #[test]
+    fn a_reused_pid_never_inherits_the_old_process_facts() {
+        let seen = cmdlines_over_time(1000, 2, |source| {
+            set_process(
+                source,
+                Proc {
+                    start_ticks: 9000,
+                    cmdline: b"example\0second\0life\0",
+                    ..Proc::default()
+                },
+            );
+        });
+
+        assert_eq!(seen, ["example second life"]);
+    }
+
+    #[test]
+    fn processes_are_ordered_by_pid() {
+        let mut source = host();
+        for pid in [30, 4, 200] {
+            set_process(
+                &mut source,
+                Proc {
+                    pid,
+                    ..Proc::default()
+                },
+            );
+        }
+
+        let snapshot = after_one_second(source, |_| {});
+
+        let pids: Vec<u32> = snapshot.processes.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [4, 30, 200]);
+    }
+
+    #[test]
+    fn command_lines_are_redacted_unless_turned_off() {
+        let mut source = host();
+        set_process(&mut source, Proc::default());
+
+        let redacted = after_one_second(source.clone(), |_| {});
+        assert_eq!(redacted.processes[0].cmdline, ["example", "--token", "***"]);
+        assert!(redacted.processes[0].cmdline_redacted);
+
+        let options = Options {
+            redact: false,
+            ..Options::default()
+        };
+        let mut sampler = Sampler::new(facts(), options);
+        sample(&mut sampler, &source, 0);
+        let plain = sample(&mut sampler, &source, 1).unwrap();
+        assert_eq!(plain.processes[0].cmdline, ["example", "--token", "abc"]);
+        assert!(!plain.processes[0].cmdline_redacted);
+    }
+
+    #[test]
+    fn cgroup_tree_is_walked_and_rated() {
+        let mut source = host();
+        set_cgroup(&mut source, "", 0, 0);
+        set_cgroup(&mut source, "/user.slice", 0, 0);
+        set_cgroup(&mut source, "/user.slice/app.scope", 1_000_000, 0);
+        source
+            .insert("sys/fs/cgroup/user.slice/memory.max", "2097152\n")
+            .insert(
+                "sys/fs/cgroup/user.slice/app.scope/io.pressure",
+                "some avg10=50.00 avg60=0.00 avg300=0.00 total=9\n",
+            );
+
+        let snapshot = after_one_second(source, |source| {
+            set_cgroup(source, "/user.slice/app.scope", 1_250_000, 0);
+        });
+
+        let paths: Vec<&str> = snapshot.cgroups.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["/", "/user.slice", "/user.slice/app.scope"]);
+
+        let slice = &snapshot.cgroups[1];
+        assert_eq!(
+            (slice.memory_max, slice.memory_unlimited),
+            (Some(2_097_152), false)
+        );
+        assert_eq!(slice.cpu, Some(0.0));
+
+        let scope = &snapshot.cgroups[2];
+        // A quarter of a second of CPU time in one second.
+        assert_eq!(scope.cpu, Some(0.25));
+        assert_eq!(scope.cpu_usage_us, Some(1_250_000));
+        assert_eq!(scope.pids, Some(7));
+        assert_eq!(scope.memory_current, Some(1 << 20));
+        assert_eq!((scope.memory_max, scope.memory_unlimited), (None, true));
+        assert_eq!(scope.oom_kills, Some(0));
+        let io = scope.pressure.as_ref().unwrap().io.as_ref().unwrap();
+        assert_eq!(io.some.as_ref().unwrap().avg10, 0.5);
+    }
+
+    fn collector<'a>(snapshot: &'a Snapshot, name: &str) -> &'a CollectorStatus {
+        snapshot
+            .capabilities
+            .collectors
+            .iter()
+            .find(|collector| collector.name == name)
+            .unwrap()
+    }
+
+    #[test]
+    fn missing_cgroup_v2_and_psi_are_reported_not_fatal() {
+        let snapshot = after_one_second(host(), |_| {});
+
+        assert!(snapshot.cgroups.is_empty());
+        assert_eq!(snapshot.pressure, None);
+        assert!(!collector(&snapshot, "cgroup").available);
+        assert!(collector(&snapshot, "cgroup").reason.is_some());
+        assert!(!collector(&snapshot, "psi").available);
+        assert!(collector(&snapshot, "proc").available);
+        assert_eq!(collector(&snapshot, "proc").reason, None);
+    }
+
+    #[test]
+    fn available_collectors_are_reported() {
+        let mut source = host();
+        set_cgroup(&mut source, "", 0, 0);
+        set_pressure(&mut source, "cpu", 1.0);
+
+        let snapshot = after_one_second(source, |_| {});
+
+        assert!(collector(&snapshot, "cgroup").available);
+        assert!(collector(&snapshot, "psi").available);
+        assert_eq!(snapshot.capabilities.mode, Mode::User);
+        let cpu = snapshot.pressure.unwrap().cpu.unwrap();
+        assert_eq!(cpu.some.unwrap().avg10, 0.01);
+    }
+
+    #[test]
+    fn an_oom_kill_raises_one_event_for_the_cgroup_it_happened_in() {
+        let mut source = host();
+        set_cgroup(&mut source, "", 0, 0);
+        set_cgroup(&mut source, "/a", 0, 3);
+        set_cgroup(&mut source, "/b", 0, 0);
+
+        let snapshot = after_one_second(source, |source| set_cgroup(source, "/b", 0, 2));
+
+        assert_eq!(
+            snapshot.events,
+            [Event {
+                at_ms: 1_700_000_101_000,
+                kind: EventKind::OomKill {
+                    cgroup: "/b".into()
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn pressure_raises_an_event_when_it_crosses_the_threshold_only() {
+        let mut source = host();
+        set_pressure(&mut source, "memory", 5.0);
+        set_pressure(&mut source, "cpu", 90.0);
+        let mut sampler = Sampler::new(facts(), Options::default());
+        sample(&mut sampler, &source, 0);
+
+        set_pressure(&mut source, "memory", 30.0);
+        let crossing = sample(&mut sampler, &source, 1).unwrap();
+        set_pressure(&mut source, "memory", 40.0);
+        let still_high = sample(&mut sampler, &source, 2).unwrap();
+
+        // CPU pressure was already high at the baseline: no crossing.
+        assert_eq!(
+            crossing.events,
+            [Event {
+                at_ms: 1_700_000_101_000,
+                kind: EventKind::PressureHigh {
+                    resource: Resource::Memory,
+                    cgroup: None,
+                    avg10: 0.3,
+                },
+            }]
+        );
+        assert!(still_high.events.is_empty());
+    }
+
+    #[test]
+    fn interrupt_pressure_with_only_a_full_line_is_kept() {
+        let mut source = host();
+        source.insert(
+            "proc/pressure/irq",
+            "full avg10=2.00 avg60=0.00 avg300=0.00 total=1\n",
+        );
+
+        let snapshot = after_one_second(source, |_| {});
+
+        let irq = snapshot.pressure.unwrap().irq.unwrap();
+        assert_eq!(irq.some, None);
+        assert_eq!(irq.full.unwrap().avg10, 0.02);
+    }
+
+    #[test]
+    fn unreadable_or_malformed_host_files_are_errors() {
+        let mut missing = host();
+        missing.remove("proc/stat");
+        let error = Sampler::new(facts(), Options::default())
+            .sample(&missing, 0, Duration::ZERO)
+            .unwrap_err();
+        assert!(matches!(&error, Error::Read { path, .. } if path == "proc/stat"));
+        assert_eq!(
+            error.to_string(),
+            "cannot read /proc/stat: entity not found"
+        );
+
+        let mut garbled = host();
+        garbled.insert("proc/meminfo", "not meminfo");
+        let error = Sampler::new(facts(), Options::default())
+            .sample(&garbled, 0, Duration::ZERO)
+            .unwrap_err();
+        assert!(matches!(&error, Error::Parse { path } if path == "proc/meminfo"));
+    }
+
+    #[test]
+    fn an_empty_window_gives_no_rates_and_still_serializes() {
+        let mut source = host();
+        set_process(&mut source, Proc::default());
+        set_cgroup(&mut source, "", 5, 0);
+        let mut sampler = Sampler::new(facts(), Options::default());
+        sample(&mut sampler, &source, 3);
+
+        let snapshot = sample(&mut sampler, &source, 3).unwrap();
+
+        assert_eq!(snapshot.interval_ms, 0);
+        assert_eq!(snapshot.cpu.usage, 0.0);
+        assert_eq!(snapshot.processes[0].cpu, None);
+        assert_eq!(snapshot.cgroups[0].cpu, None);
+        serde_json::to_string(&snapshot).unwrap();
+    }
+
+    #[test]
+    fn a_cgroup_tree_deeper_than_the_limit_is_cut_off() {
+        let mut source = host();
+        let mut path = String::new();
+        for _ in 0..MAX_CGROUP_DEPTH + 10 {
+            set_cgroup(&mut source, &path, 0, 0);
+            path.push_str("/d");
+        }
+
+        let snapshot = after_one_second(source, |_| {});
+
+        // The root plus MAX_CGROUP_DEPTH levels below it.
+        assert_eq!(snapshot.cgroups.len(), MAX_CGROUP_DEPTH + 1);
+    }
+}

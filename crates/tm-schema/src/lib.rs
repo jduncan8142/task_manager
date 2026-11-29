@@ -6,14 +6,17 @@
 //!
 //! # Conventions
 //!
-//! - Sizes are bytes. Durations and time counters are microseconds (`_us`).
-//!   Timestamps are milliseconds since the Unix epoch, UTC (`_ms`).
+//! - Sizes are bytes. Cumulative time counters are microseconds (`_us`).
+//!   Timestamps and the sampling interval are milliseconds (`_ms`);
+//!   timestamps count from the Unix epoch, UTC.
 //! - Ratios are fractions, not percentages. Host CPU usage is a fraction of
 //!   all CPUs (`0.0..=1.0`). Per-process and per-cgroup CPU usage is a
 //!   fraction of one CPU and can exceed `1.0`. Pressure averages are the
 //!   share of time stalled (`0.0..=1.0`).
-//! - Numbers are always finite. Serializing a NaN or an infinity is an
-//!   error, because JSON cannot carry them.
+//! - Numbers are always finite. A NaN or an infinity is an error both when
+//!   writing and when reading, because JSON cannot carry them. Collectors
+//!   round ratios to four decimal places, which keeps them short and makes
+//!   them survive a round trip through JSON text exactly.
 //! - An `Option` field is `None`, and omitted from JSON, when its source does
 //!   not exist on the host (see [`Capabilities`]), cannot be read with the
 //!   collector's privileges, or is a rate with no earlier sample to compare
@@ -30,9 +33,15 @@
 //! language model. Consumers escape them before display and never treat them
 //! as instructions.
 //!
-//! These types do not validate on deserialization. A reader of snapshots
-//! from another host must bound sizes and counts itself, and must not treat
-//! `hostname` as an identity: it is whatever the sender says.
+//! The same goes for every other string a sender controls: `arch`, collector
+//! names and reasons, enum values this version does not know, and fields it
+//! does not know.
+//!
+//! These types check shape, not content. They do not bound sizes, counts or
+//! numeric ranges, and neither does the published JSON Schema: a document
+//! that validates is well-formed, not safe. A reader of snapshots from
+//! another host must bound them itself, and must not treat `hostname` as an
+//! identity: it is whatever the sender says.
 //!
 //! # Compatibility
 //!
@@ -45,13 +54,17 @@
 //! Two limits follow from that design:
 //!
 //! - Reading into these types and writing back out drops what the reader did
-//!   not know. A component that only relays data forwards the original JSON.
+//!   not know. A component that only relays data inside one trust boundary
+//!   forwards the original JSON. One that passes data across a boundary (to
+//!   a terminal, a model, another organisation) re-emits from the typed
+//!   model instead, so that nothing it has not inspected gets through.
 //! - The types need a self-describing format with named fields (JSON, CBOR,
 //!   MessagePack). Positional formats such as postcard or bincode cannot
 //!   represent omitted and flattened fields.
 
 use schemars::{JsonSchema, Schema, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Size limits a writer applies to text that comes from the host. A reader of
 /// data from another machine cannot assume the writer applied them.
@@ -119,7 +132,7 @@ pub struct Capabilities {
 }
 
 /// Privilege mode the collector runs in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(transform = open_string_enum)]
 pub enum Mode {
@@ -130,6 +143,11 @@ pub enum Mode {
     #[serde(other)]
     Unknown,
 }
+
+from_name!(Mode {
+    "user" => Mode::User,
+    "system" => Mode::System,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CollectorStatus {
@@ -145,16 +163,16 @@ pub struct CollectorStatus {
 pub struct CpuStat {
     /// Fraction of all CPUs doing work. Idle time and time waiting for I/O
     /// do not count; interrupt handling and time stolen by a hypervisor do.
-    #[serde(serialize_with = "finite::required")]
+    #[serde(serialize_with = "finite::required", deserialize_with = "finite::read")]
     pub usage: f64,
     /// The same fraction for each online logical CPU.
     #[serde(default)]
     pub per_cpu: Vec<CpuCore>,
-    #[serde(serialize_with = "finite::required")]
+    #[serde(serialize_with = "finite::required", deserialize_with = "finite::read")]
     pub load1: f64,
-    #[serde(serialize_with = "finite::required")]
+    #[serde(serialize_with = "finite::required", deserialize_with = "finite::read")]
     pub load5: f64,
-    #[serde(serialize_with = "finite::required")]
+    #[serde(serialize_with = "finite::required", deserialize_with = "finite::read")]
     pub load15: f64,
 }
 
@@ -163,7 +181,8 @@ pub struct CpuCore {
     /// The kernel's CPU number. Offline CPUs are absent, so ids can have
     /// gaps.
     pub id: u32,
-    #[serde(serialize_with = "finite::required")]
+    /// `0.0` for a CPU that came online during the window.
+    #[serde(serialize_with = "finite::required", deserialize_with = "finite::read")]
     pub usage: f64,
 }
 
@@ -206,11 +225,11 @@ pub struct PsiResource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PsiLine {
     /// Share of the last 10 seconds spent stalled.
-    #[serde(serialize_with = "finite::required")]
+    #[serde(serialize_with = "finite::required", deserialize_with = "finite::read")]
     pub avg10: f64,
-    #[serde(serialize_with = "finite::required")]
+    #[serde(serialize_with = "finite::required", deserialize_with = "finite::read")]
     pub avg60: f64,
-    #[serde(serialize_with = "finite::required")]
+    #[serde(serialize_with = "finite::required", deserialize_with = "finite::read")]
     pub avg300: f64,
     /// Total stall time: since boot for the system, since the cgroup was
     /// created for a cgroup.
@@ -240,15 +259,20 @@ pub struct Process {
     pub cmdline_redacted: bool,
     pub state: ProcState,
     /// Derived from the boot time, so it shifts if the wall clock is
-    /// stepped. Together with `pid` it identifies a process within one
-    /// snapshot, not reliably across snapshots.
+    /// stepped. Use `start_ticks` to tell processes apart.
     pub start_time_ms: u64,
+    /// Start time in clock ticks since boot, exactly as the kernel reports
+    /// it. Together with `pid` it identifies a process for as long as the
+    /// host stays up.
+    pub start_ticks: u64,
     pub threads: u32,
     /// CPU in use, as a fraction of one CPU. Absent the first time a
     /// process is seen.
     #[serde(
+        default,
         skip_serializing_if = "Option::is_none",
-        serialize_with = "finite::optional"
+        serialize_with = "finite::optional",
+        deserialize_with = "finite::read_optional"
     )]
     pub cpu: Option<f64>,
     /// Total user and system CPU time consumed since the process started.
@@ -262,7 +286,7 @@ pub struct Process {
     pub io: Option<ProcIo>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(transform = open_string_enum)]
 pub enum ProcState {
@@ -278,6 +302,17 @@ pub enum ProcState {
     #[serde(other)]
     Unknown,
 }
+
+from_name!(ProcState {
+    "running" => ProcState::Running,
+    "sleeping" => ProcState::Sleeping,
+    "disk_sleep" => ProcState::DiskSleep,
+    "idle" => ProcState::Idle,
+    "stopped" => ProcState::Stopped,
+    "tracing_stop" => ProcState::TracingStop,
+    "zombie" => ProcState::Zombie,
+    "dead" => ProcState::Dead,
+});
 
 /// Storage I/O of one process (what actually reached the block layer).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -306,8 +341,10 @@ pub struct Cgroup {
     /// CPU in use by this cgroup and its descendants, as a fraction of one
     /// CPU. Absent the first time a cgroup is seen.
     #[serde(
+        default,
         skip_serializing_if = "Option::is_none",
-        serialize_with = "finite::optional"
+        serialize_with = "finite::optional",
+        deserialize_with = "finite::read_optional"
     )]
     pub cpu: Option<f64>,
     /// Total CPU time consumed (`usage_usec` in `cpu.stat`).
@@ -332,14 +369,14 @@ pub struct Cgroup {
 }
 
 /// Something that happened at a point in time.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Event {
     pub at_ms: u64,
     #[serde(flatten)]
     pub kind: EventKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[schemars(transform = open_tagged_enum)]
 pub enum EventKind {
@@ -358,7 +395,7 @@ pub enum EventKind {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(transform = open_string_enum)]
 pub enum Resource {
@@ -370,33 +407,146 @@ pub enum Resource {
     Unknown,
 }
 
+from_name!(Resource {
+    "cpu" => Resource::Cpu,
+    "memory" => Resource::Memory,
+    "io" => Resource::Io,
+    "irq" => Resource::Irq,
+});
+
+/// Reads an event by hand instead of through serde's flattened, internally
+/// tagged machinery. That machinery accepts a number as the kind (a variant
+/// index, which the JSON Schema rejects and which would change meaning when
+/// a variant is added) and buffers the whole event several times over.
+impl<'de> Deserialize<'de> for Event {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct OomKill {
+            cgroup: String,
+        }
+        #[derive(Deserialize)]
+        struct PressureHigh {
+            resource: Resource,
+            cgroup: Option<String>,
+            #[serde(deserialize_with = "finite::read")]
+            avg10: f64,
+        }
+        fn fields<T: serde::de::DeserializeOwned, E: serde::de::Error>(
+            fields: serde_json::Map<String, serde_json::Value>,
+        ) -> Result<T, E> {
+            serde_json::from_value(serde_json::Value::Object(fields)).map_err(E::custom)
+        }
+
+        let mut event = serde_json::Map::deserialize(deserializer)?;
+        let at_ms = event
+            .remove("at_ms")
+            .ok_or_else(|| D::Error::missing_field("at_ms"))?;
+        let at_ms = u64::deserialize(at_ms).map_err(D::Error::custom)?;
+        let kind = match event.remove("kind") {
+            Some(serde_json::Value::String(kind)) => kind,
+            Some(_) => return Err(D::Error::custom("event `kind` must be a string")),
+            None => return Err(D::Error::missing_field("kind")),
+        };
+        let kind = match kind.as_str() {
+            "oom_kill" => {
+                let OomKill { cgroup } = fields(event)?;
+                EventKind::OomKill { cgroup }
+            }
+            "pressure_high" => {
+                let PressureHigh {
+                    resource,
+                    cgroup,
+                    avg10,
+                } = fields(event)?;
+                EventKind::PressureHigh {
+                    resource,
+                    cgroup,
+                    avg10,
+                }
+            }
+            _ => EventKind::Unknown,
+        };
+        Ok(Event { at_ms, kind })
+    }
+}
+
 /// The JSON Schema of [`Snapshot`], pretty-printed.
 pub fn json_schema_string() -> String {
     let schema = schemars::schema_for!(Snapshot);
     serde_json::to_string_pretty(&schema).expect("a JSON Schema always serializes")
 }
 
-/// Serializers that refuse numbers JSON cannot carry. `serde_json` would
-/// write them as `null`, which no reader of these types accepts.
+/// Readers and writers that refuse numbers JSON cannot carry. `serde_json`
+/// would write them as `null`, which no reader of these types accepts, and
+/// other encodings would carry them into a snapshot that then cannot be
+/// written as JSON.
 mod finite {
-    use serde::Serializer;
-    use serde::ser::Error;
+    use serde::de::Error as _;
+    use serde::ser::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    const NOT_FINITE: &str = "number is not finite";
+
+    struct Finite(f64);
+
+    impl Serialize for Finite {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            required(&self.0, serializer)
+        }
+    }
 
     pub fn required<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
         if value.is_finite() {
             serializer.serialize_f64(*value)
         } else {
-            Err(S::Error::custom("number is not finite"))
+            Err(S::Error::custom(NOT_FINITE))
         }
     }
 
     pub fn optional<S: Serializer>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error> {
         match value {
-            Some(value) => required(value, serializer),
+            Some(value) => serializer.serialize_some(&Finite(*value)),
             None => serializer.serialize_none(),
         }
     }
+
+    pub fn read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+        let value = f64::deserialize(deserializer)?;
+        if value.is_finite() {
+            Ok(value)
+        } else {
+            Err(D::Error::custom(NOT_FINITE))
+        }
+    }
+
+    pub fn read_optional<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<f64>, D::Error> {
+        match Option::<f64>::deserialize(deserializer)? {
+            Some(value) if !value.is_finite() => Err(D::Error::custom(NOT_FINITE)),
+            value => Ok(value),
+        }
+    }
 }
+
+/// Implements `Deserialize` for a string enum so that it reads only from a
+/// string. The derived reader would also take a number (a variant index)
+/// or a map, which the JSON Schema rejects. A name that is not listed reads
+/// as `Unknown`.
+macro_rules! from_name {
+    ($type:ident { $($name:literal => $variant:expr),+ $(,)? }) => {
+        impl<'de> Deserialize<'de> for $type {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let name = String::deserialize(deserializer)?;
+                Ok(match name.as_str() {
+                    $($name => $variant,)+
+                    _ => $type::Unknown,
+                })
+            }
+        }
+    };
+}
+use from_name;
 
 /// Lets the schema of a string enum accept values added later, as the serde
 /// reader does through its `Unknown` variant.
@@ -511,6 +661,7 @@ mod tests {
                 cmdline_redacted: true,
                 state: ProcState::Running,
                 start_time_ms: 1_794_500_000_000,
+                start_ticks: 50_000_000,
                 threads: 4,
                 cpu: Some(1.5),
                 cpu_time_us: 90_000_000,
@@ -586,6 +737,34 @@ mod tests {
         json["events"][0] = json!({"at_ms": 5, "kind": "unit_failed", "unit": "example.service"});
         json["events"][1]["resource"] = "gpu".into();
         json
+    }
+
+    /// A deserializer holding one number, including the ones JSON text
+    /// cannot spell.
+    struct Number(f64);
+
+    impl<'de> Deserializer<'de> for Number {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            visitor.visit_f64(self.0)
+        }
+
+        fn deserialize_option<V: serde::de::Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            visitor.visit_some(self)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
     }
 
     fn schema() -> jsonschema::Validator {
@@ -703,6 +882,144 @@ mod tests {
             };
             assert!(serde_json::to_string(&snapshot).is_err());
         }
+    }
+
+    #[test]
+    fn non_finite_numbers_fail_to_deserialize() {
+        assert_eq!(finite::read(Number(1.5)), Ok(1.5));
+        assert_eq!(finite::read_optional(Number(0.25)), Ok(Some(0.25)));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(finite::read(Number(bad)).is_err());
+            assert!(finite::read_optional(Number(bad)).is_err());
+        }
+        // In JSON text the only way in is a literal too large for an f64.
+        assert!(serde_json::from_str::<CpuCore>(r#"{"id":0,"usage":1e999}"#).is_err());
+    }
+
+    /// Every float in the model must go through `finite`, in both
+    /// directions. This reads the source, because nothing in the type
+    /// system would notice a new field that forgot the attribute.
+    #[test]
+    fn every_float_field_is_checked_for_finiteness() {
+        let model = include_str!("lib.rs").split("#[cfg(test)]").next().unwrap();
+        let lines: Vec<&str> = model.lines().map(str::trim).collect();
+        let is_field = |line: &str| {
+            line.contains(": ") && line.ends_with(',') && !line.starts_with(['#', '/'])
+        };
+        let mut floats = 0;
+        for (index, line) in lines.iter().enumerate() {
+            if !is_field(line) || !(line.ends_with(": f64,") || line.ends_with("<f64>,")) {
+                continue;
+            }
+            floats += 1;
+            // The attributes of a field are the lines since the last field.
+            let attributes: Vec<&str> = lines[..index]
+                .iter()
+                .rev()
+                .take_while(|above| !is_field(above) && !above.ends_with('{'))
+                .copied()
+                .collect();
+            let attributes = attributes.join(" ");
+            assert!(
+                attributes.contains("finite::"),
+                "line {}: `{line}` is not checked for finiteness",
+                index + 1
+            );
+        }
+        // 11 fields of the model, plus `avg10` in the hand-written event reader.
+        assert_eq!(floats, 12);
+    }
+
+    #[test]
+    fn enums_read_only_from_their_names() {
+        for mode in [Mode::User, Mode::System, Mode::Unknown] {
+            let name = serde_json::to_value(mode).unwrap();
+            assert!(name.is_string());
+            assert_eq!(serde_json::from_value::<Mode>(name).unwrap(), mode);
+        }
+        for state in [
+            ProcState::Running,
+            ProcState::Sleeping,
+            ProcState::DiskSleep,
+            ProcState::Idle,
+            ProcState::Stopped,
+            ProcState::TracingStop,
+            ProcState::Zombie,
+            ProcState::Dead,
+            ProcState::Unknown,
+        ] {
+            let name = serde_json::to_value(state).unwrap();
+            assert_eq!(serde_json::from_value::<ProcState>(name).unwrap(), state);
+        }
+        for resource in [
+            Resource::Cpu,
+            Resource::Memory,
+            Resource::Io,
+            Resource::Irq,
+            Resource::Unknown,
+        ] {
+            let name = serde_json::to_value(resource).unwrap();
+            assert_eq!(serde_json::from_value::<Resource>(name).unwrap(), resource);
+        }
+
+        // Serde's derived readers would take these as variant indices or
+        // single-key maps.
+        assert!(serde_json::from_str::<Mode>("1").is_err());
+        assert!(serde_json::from_str::<Mode>(r#"{"system":null}"#).is_err());
+        assert!(serde_json::from_str::<ProcState>("0").is_err());
+        assert!(serde_json::from_str::<Resource>(r#"{"memory":null}"#).is_err());
+    }
+
+    #[test]
+    fn events_read_only_from_a_string_kind_with_its_own_fields() {
+        let read = |text: &str| serde_json::from_str::<Event>(text);
+
+        assert_eq!(
+            read(r#"{"kind":"oom_kill","cgroup":"/a","at_ms":3,"extra":[1,2]}"#).unwrap(),
+            Event {
+                at_ms: 3,
+                kind: EventKind::OomKill {
+                    cgroup: "/a".into()
+                },
+            }
+        );
+        assert_eq!(
+            read(r#"{"at_ms":3,"kind":"unknown"}"#).unwrap().kind,
+            EventKind::Unknown
+        );
+        for bad in [
+            r#"{"at_ms":1,"kind":0,"cgroup":"/victim"}"#,
+            r#"{"at_ms":1,"kind":7}"#,
+            r#"{"at_ms":1,"kind":{"oom_kill":null}}"#,
+            r#"{"at_ms":1,"cgroup":"/a"}"#,
+            r#"{"kind":"oom_kill","cgroup":"/a"}"#,
+            r#"{"at_ms":1,"kind":"oom_kill"}"#,
+            r#"{"at_ms":1,"kind":"pressure_high","resource":"cpu"}"#,
+            r#"{"at_ms":-1,"kind":"unknown"}"#,
+            r#"[1,"oom_kill"]"#,
+        ] {
+            assert!(read(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    /// The schema's catch-all event branch must exclude exactly the kinds
+    /// that have a branch of their own, or a known kind could slip through
+    /// without its fields.
+    #[test]
+    fn schema_knows_every_event_kind() {
+        let schema: Value = serde_json::from_str(&json_schema_string()).unwrap();
+        let text = schema.to_string();
+        let excluded = json!(["oom_kill", "pressure_high", "unknown"]).to_string();
+
+        assert!(
+            text.contains(&format!("\"not\":{{\"enum\":{excluded}}}")),
+            "catch-all branch does not exclude {excluded}"
+        );
+
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let mut incomplete = serde_json::to_value(full()).unwrap();
+        incomplete["events"][0] = json!({"at_ms": 5, "kind": "pressure_high", "resource": "cpu"});
+        assert!(!validator.is_valid(&incomplete));
     }
 
     #[test]
