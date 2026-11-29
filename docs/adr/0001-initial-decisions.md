@@ -68,7 +68,8 @@ feeding several front ends, with history. PLAN.md has the full design.
   boundary (to a terminal, a model, another organisation) does the opposite
   and re-emits from the typed model, so nothing uninspected gets through.
 - The JSON Schema describes shape only. A document that validates is
-  well-formed, not safe: sizes, counts and ranges are not bounded by it.
+  well-formed, not safe: sizes and ranges are not bounded by it. (Since
+  [0003](0003-history.md) it does bound how many items a list holds.)
 - Text in a snapshot (process names, command lines, cgroup paths, hostname)
   is chosen by whatever runs on the host. The redaction flag on a command
   line is the writer's claim; every sink applies its own redaction to data

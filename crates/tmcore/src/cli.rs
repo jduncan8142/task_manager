@@ -1,42 +1,82 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Command-line parsing.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use lexopt::prelude::*;
+use tm_store::BackendKind;
 
 pub const USAGE: &str = "\
 Usage: tmcore <command> [options]
 
 Commands:
-  schema    Print the JSON Schema of the data model
-  query     Sample this machine and print one snapshot as JSON
-  run       Sample this machine continuously
+  schema     Print the JSON Schema of a snapshot; with --history, of what
+             query --at prints (a snapshot or a one-minute rollup)
+  query      Print one snapshot as JSON: of now, or from history with --at
+  run        Sample this machine continuously and record its history
+  events     Print recorded events (OOM kills, high pressure) as JSON
+  history    Print what the recorded history holds, as JSON
 
 Options for query:
-  --interval-ms <N>   Time between the two readings a snapshot is computed
-                      from (50-60000, default 500)
-  --pretty            Indent the JSON
-  --no-redact         Do not mask secret-looking command-line arguments
-  --json              Accepted for scripts; the output is always JSON
+  --at <WHEN>           Answer from recorded history instead of sampling.
+                        WHEN is \"now\", \"5m ago\" (s, m, h or d),
+                        \"@<unix seconds>\", or an RFC 3339 time with an
+                        offset such as 2026-11-28T21:05:00-06:00
+  --interval-ms <N>     Without --at: time between the two readings a
+                        snapshot is computed from (50-60000, default 500)
+  --no-redact           Without --at: do not mask secret-looking
+                        command-line arguments
+  --pretty              Indent the JSON
+  --json                Accepted for scripts; the output is always JSON
+  --state-dir <DIR>     With --at: where the history is
 
 Options for run:
-  --jsonl             Print one snapshot per line (required for now)
-  --interval <SECS>   Time between snapshots (1-3600, default 5)
-  --no-redact         Do not mask secret-looking command-line arguments
+  --interval <SECS>         Time between snapshots (1-300, default 5)
+  --jsonl                   Also print one snapshot per line
+  --no-store                Do not record history (needs --jsonl)
+  --no-redact               Do not mask secret-looking command-line
+                            arguments, on output or in the history
+  --state-dir <DIR>         Where the history is kept
+  --backend <NAME>          History format: segments (default) or sqlite
+  --keep-full-hours <N>     How long full snapshots are kept at least
+                            (default 24; up to an hour more)
+  --keep-rollup-days <N>    How long one-minute summaries and events are
+                            kept at least (default 7; up to a day more)
+  --max-mb <N>              Disk space the history may use (64 or more,
+                            default 512)
+
+Options for events:
+  --since <WHEN>        Oldest event wanted (default: all that are kept)
+  --until <WHEN>        Newest event wanted (default: now)
+  --state-dir <DIR>     Where the history is
+  --pretty              Indent the JSON
+
+Options for history:
+  --state-dir <DIR>     Where the history is
+  --pretty              Indent the JSON
 
 General options:
-  -V, --version       Print version information
-  -h, --help          Print this help
+  -V, --version         Print version information
+  -h, --help            Print this help
+
+History lives in <state dir>/history. The state directory is --state-dir,
+or else $STATE_DIRECTORY, $XDG_STATE_HOME/tm, or ~/.local/state/tm.
 ";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Help,
     Version,
-    Schema,
+    /// The schema of a snapshot, or (`history`) of an answer from history.
+    Schema {
+        history: bool,
+    },
     Query(QueryArgs),
+    QueryAt(AtArgs),
     Run(RunArgs),
+    Events(EventsArgs),
+    History(HistoryArgs),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,9 +87,56 @@ pub struct QueryArgs {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct AtArgs {
+    /// The time asked about, as typed.
+    pub when: String,
+    pub pretty: bool,
+    pub state_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct RunArgs {
     pub interval: Duration,
     pub redact: bool,
+    pub jsonl: bool,
+    /// `None` with `--no-store`.
+    pub store: Option<StoreArgs>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct StoreArgs {
+    pub state_dir: Option<PathBuf>,
+    pub backend: BackendKind,
+    pub keep_full: Duration,
+    pub keep_rollup: Duration,
+    pub max_bytes: u64,
+}
+
+impl Default for StoreArgs {
+    fn default() -> Self {
+        Self {
+            state_dir: None,
+            backend: BackendKind::Segments,
+            keep_full: tm_store::DEFAULT_FULL_RETENTION,
+            keep_rollup: tm_store::DEFAULT_ROLLUP_RETENTION,
+            max_bytes: tm_store::DEFAULT_MAX_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct EventsArgs {
+    /// The ends of the period asked about, as typed.
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub pretty: bool,
+    pub state_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HistoryArgs {
+    pub state_dir: Option<PathBuf>,
+    pub pretty: bool,
 }
 
 pub fn parse(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
@@ -58,9 +145,11 @@ pub fn parse(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
         Some(Short('h') | Long("help")) => Command::Help,
         Some(Short('V') | Long("version")) => Command::Version,
         Some(Value(name)) => match name.to_str() {
-            Some("schema") => Command::Schema,
+            Some("schema") => return schema(parser),
             Some("query") => return query(parser),
             Some("run") => return run(parser),
+            Some("events") => return events(parser),
+            Some("history") => return history(parser),
             _ => return Err(format!("unknown command {name:?}").into()),
         },
         Some(other) => return Err(other.unexpected()),
@@ -73,50 +162,154 @@ pub fn parse(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
 }
 
 fn query(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
-    let mut args = QueryArgs {
-        interval: Duration::from_millis(500),
-        redact: true,
+    let mut interval = None;
+    let (mut redact, mut pretty) = (true, false);
+    let (mut when, mut state_dir) = (None, None);
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Long("at") => when = Some(parser.value()?.string()?),
+            Long("interval-ms") => {
+                let millis = number(&mut parser, "--interval-ms", 50, 60_000)?;
+                interval = Some(Duration::from_millis(millis));
+            }
+            Long("pretty") => pretty = true,
+            Long("no-redact") => redact = false,
+            Long("json") => {}
+            Long("state-dir") => state_dir = Some(PathBuf::from(parser.value()?)),
+            Short('h') | Long("help") => return Ok(Command::Help),
+            other => return Err(other.unexpected()),
+        }
+    }
+    match when {
+        Some(_) if interval.is_some() || !redact => {
+            Err("--interval-ms and --no-redact do not apply with --at".into())
+        }
+        Some(when) => Ok(Command::QueryAt(AtArgs {
+            when,
+            pretty,
+            state_dir,
+        })),
+        None if state_dir.is_some() => Err("--state-dir only applies with --at".into()),
+        None => Ok(Command::Query(QueryArgs {
+            interval: interval.unwrap_or(Duration::from_millis(500)),
+            redact,
+            pretty,
+        })),
+    }
+}
+
+fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
+    let mut interval = Duration::from_secs(5);
+    let (mut redact, mut jsonl, mut no_store) = (true, false, false);
+    let mut store = StoreArgs::default();
+    let mut store_option = None;
+    while let Some(arg) = parser.next()? {
+        // Remember one history option, to name it if --no-store rules it out.
+        if let Long(
+            name @ ("state-dir" | "backend" | "keep-full-hours" | "keep-rollup-days" | "max-mb"),
+        ) = arg
+        {
+            store_option = Some(format!("--{name}"));
+        }
+        match arg {
+            Long("interval") => {
+                interval = Duration::from_secs(number(&mut parser, "--interval", 1, 300)?);
+            }
+            Long("jsonl") => jsonl = true,
+            Long("no-store") => no_store = true,
+            Long("no-redact") => redact = false,
+            Long("state-dir") => store.state_dir = Some(PathBuf::from(parser.value()?)),
+            Long("backend") => store.backend = backend(&parser.value()?.string()?)?,
+            Long("keep-full-hours") => {
+                let hours = number(&mut parser, "--keep-full-hours", 1, 8760)?;
+                store.keep_full = Duration::from_secs(hours * 3600);
+            }
+            Long("keep-rollup-days") => {
+                let days = number(&mut parser, "--keep-rollup-days", 1, 3650)?;
+                store.keep_rollup = Duration::from_secs(days * 86_400);
+            }
+            Long("max-mb") => {
+                store.max_bytes = number(&mut parser, "--max-mb", 64, 1_048_576)? << 20;
+            }
+            Short('h') | Long("help") => return Ok(Command::Help),
+            other => return Err(other.unexpected()),
+        }
+    }
+    let store = match (no_store, store_option) {
+        (true, Some(option)) => {
+            return Err(format!("{option} does not apply with --no-store").into());
+        }
+        (true, None) if !jsonl => {
+            return Err("--no-store leaves run nothing to do; add --jsonl".into());
+        }
+        (true, None) => None,
+        (false, _) => Some(store),
+    };
+    Ok(Command::Run(RunArgs {
+        interval,
+        redact,
+        jsonl,
+        store,
+    }))
+}
+
+fn schema(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
+    let mut history = false;
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Long("history") => history = true,
+            Short('h') | Long("help") => return Ok(Command::Help),
+            other => return Err(other.unexpected()),
+        }
+    }
+    Ok(Command::Schema { history })
+}
+
+fn events(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
+    let mut args = EventsArgs {
+        since: None,
+        until: None,
+        pretty: false,
+        state_dir: None,
+    };
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Long("since") => args.since = Some(parser.value()?.string()?),
+            Long("until") => args.until = Some(parser.value()?.string()?),
+            Long("state-dir") => args.state_dir = Some(PathBuf::from(parser.value()?)),
+            Long("pretty") => args.pretty = true,
+            Short('h') | Long("help") => return Ok(Command::Help),
+            other => return Err(other.unexpected()),
+        }
+    }
+    Ok(Command::Events(args))
+}
+
+fn history(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
+    let mut args = HistoryArgs {
+        state_dir: None,
         pretty: false,
     };
     while let Some(arg) = parser.next()? {
         match arg {
-            Long("interval-ms") => {
-                let millis = number(&mut parser, "--interval-ms", 50, 60_000)?;
-                args.interval = Duration::from_millis(millis);
-            }
+            Long("state-dir") => args.state_dir = Some(PathBuf::from(parser.value()?)),
             Long("pretty") => args.pretty = true,
-            Long("no-redact") => args.redact = false,
-            Long("json") => {}
             Short('h') | Long("help") => return Ok(Command::Help),
             other => return Err(other.unexpected()),
         }
     }
-    Ok(Command::Query(args))
+    Ok(Command::History(args))
 }
 
-fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
-    let mut args = RunArgs {
-        interval: Duration::from_secs(5),
-        redact: true,
-    };
-    let mut jsonl = false;
-    while let Some(arg) = parser.next()? {
-        match arg {
-            Long("interval") => {
-                let seconds = number(&mut parser, "--interval", 1, 3600)?;
-                args.interval = Duration::from_secs(seconds);
-            }
-            Long("jsonl") => jsonl = true,
-            Long("no-redact") => args.redact = false,
-            Short('h') | Long("help") => return Ok(Command::Help),
-            other => return Err(other.unexpected()),
-        }
+fn backend(name: &str) -> Result<BackendKind, lexopt::Error> {
+    match name {
+        "segments" => Ok(BackendKind::Segments),
+        #[cfg(feature = "sqlite")]
+        "sqlite" => Ok(BackendKind::Sqlite),
+        #[cfg(not(feature = "sqlite"))]
+        "sqlite" => Err("this build of tmcore has no sqlite backend".into()),
+        _ => Err(format!("unknown backend {name:?}; use segments or sqlite").into()),
     }
-    if !jsonl {
-        // Until history lands there is nowhere else for snapshots to go.
-        return Err("run needs --jsonl for now; recording to disk is not built yet".into());
-    }
-    Ok(Command::Run(args))
 }
 
 /// The value of the option just parsed, as a whole number within bounds.
@@ -140,6 +333,13 @@ mod tests {
 
     fn parse_args(args: &[&str]) -> Result<Command, String> {
         parse(lexopt::Parser::from_args(args.iter().copied())).map_err(|error| error.to_string())
+    }
+
+    fn run_args(args: &[&str]) -> RunArgs {
+        match parse_args(args) {
+            Ok(Command::Run(args)) => args,
+            other => panic!("{args:?} gave {other:?}"),
+        }
     }
 
     #[test]
@@ -173,12 +373,180 @@ mod tests {
     }
 
     #[test]
-    fn run_options() {
+    fn query_at_asks_the_history() {
         assert_eq!(
-            parse_args(&["run", "--jsonl", "--interval", "2"]),
-            Ok(Command::Run(RunArgs {
-                interval: Duration::from_secs(2),
+            parse_args(&["query", "--at", "5m ago", "--state-dir", "/x", "--pretty"]),
+            Ok(Command::QueryAt(AtArgs {
+                when: "5m ago".into(),
+                pretty: true,
+                state_dir: Some("/x".into()),
+            }))
+        );
+    }
+
+    #[test]
+    fn query_options_that_belong_to_the_other_mode_are_refused() {
+        for args in [
+            &["query", "--at", "now", "--interval-ms", "100"][..],
+            &["query", "--at", "now", "--no-redact"],
+            &["query", "--state-dir", "/x"],
+            &["query", "--at"],
+        ] {
+            assert!(parse_args(args).is_err(), "{args:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn run_records_history_by_default() {
+        assert_eq!(
+            run_args(&["run"]),
+            RunArgs {
+                interval: Duration::from_secs(5),
                 redact: true,
+                jsonl: false,
+                store: Some(StoreArgs::default()),
+            }
+        );
+    }
+
+    #[test]
+    fn run_options() {
+        let args = run_args(&[
+            "run",
+            "--interval",
+            "2",
+            "--jsonl",
+            "--no-redact",
+            "--state-dir",
+            "/var/tmp/x",
+            "--keep-full-hours",
+            "6",
+            "--keep-rollup-days",
+            "30",
+            "--max-mb",
+            "64",
+        ]);
+
+        assert_eq!(args.interval, Duration::from_secs(2));
+        assert!(args.jsonl && !args.redact);
+        assert_eq!(
+            args.store,
+            Some(StoreArgs {
+                state_dir: Some("/var/tmp/x".into()),
+                backend: BackendKind::Segments,
+                keep_full: Duration::from_secs(6 * 3600),
+                keep_rollup: Duration::from_secs(30 * 86_400),
+                max_bytes: 64 << 20,
+            })
+        );
+    }
+
+    #[test]
+    fn run_can_stream_without_recording() {
+        let args = run_args(&["run", "--jsonl", "--no-store"]);
+
+        assert!(args.jsonl);
+        assert_eq!(args.store, None);
+    }
+
+    #[test]
+    fn run_with_nothing_to_do_or_conflicting_options_is_refused() {
+        assert!(
+            parse_args(&["run", "--no-store"])
+                .unwrap_err()
+                .contains("--jsonl")
+        );
+        let error = parse_args(&["run", "--jsonl", "--no-store", "--max-mb", "64"]).unwrap_err();
+        assert!(error.contains("--max-mb does not apply"), "{error}");
+    }
+
+    #[test]
+    fn backends() {
+        assert_eq!(
+            run_args(&["run", "--backend", "segments"])
+                .store
+                .unwrap()
+                .backend,
+            BackendKind::Segments
+        );
+        assert!(
+            parse_args(&["run", "--backend", "papyrus"])
+                .unwrap_err()
+                .contains("unknown backend")
+        );
+        #[cfg(feature = "sqlite")]
+        assert_eq!(
+            run_args(&["run", "--backend", "sqlite"])
+                .store
+                .unwrap()
+                .backend,
+            BackendKind::Sqlite
+        );
+        #[cfg(not(feature = "sqlite"))]
+        assert!(
+            parse_args(&["run", "--backend", "sqlite"])
+                .unwrap_err()
+                .contains("no sqlite backend")
+        );
+    }
+
+    #[test]
+    fn events_options() {
+        assert_eq!(
+            parse_args(&["events"]),
+            Ok(Command::Events(EventsArgs {
+                since: None,
+                until: None,
+                pretty: false,
+                state_dir: None,
+            }))
+        );
+        assert_eq!(
+            parse_args(&[
+                "events",
+                "--since",
+                "2h ago",
+                "--until=@1700000000",
+                "--state-dir",
+                "x",
+                "--pretty"
+            ]),
+            Ok(Command::Events(EventsArgs {
+                since: Some("2h ago".into()),
+                until: Some("@1700000000".into()),
+                pretty: true,
+                state_dir: Some("x".into()),
+            }))
+        );
+        assert!(parse_args(&["events", "--at", "now"]).is_err());
+    }
+
+    /// The unit file shipped in dist/ must start a recorder with options
+    /// this parser accepts.
+    #[test]
+    fn the_systemd_unit_starts_a_recorder() {
+        let unit = include_str!("../../../dist/systemd/user/tmcore.service");
+        let exec = unit
+            .lines()
+            .find_map(|line| line.strip_prefix("ExecStart="))
+            .expect("the unit has an ExecStart line");
+        let mut words = exec.split_whitespace();
+        assert!(words.next().unwrap().ends_with("/tmcore"));
+        let args: Vec<&str> = words.collect();
+
+        match parse_args(&args) {
+            Ok(Command::Run(run)) => assert!(run.store.is_some(), "{run:?}"),
+            other => panic!("{exec:?} parsed as {other:?}"),
+        }
+    }
+
+    #[test]
+    fn history_options() {
+        assert_eq!(
+            parse_args(&["history", "--state-dir", "x", "--pretty"]),
+            Ok(Command::History(HistoryArgs {
+                state_dir: Some("x".into()),
+                pretty: true,
             }))
         );
     }
@@ -192,14 +560,11 @@ mod tests {
             &["run", "-h"],
             &["schema", "--help"],
             &["schema", "-h"],
+            &["history", "--help"],
+            &["events", "-h"],
         ] {
             assert_eq!(parse_args(args), Ok(Command::Help), "{args:?}");
         }
-    }
-
-    #[test]
-    fn run_without_an_output_is_refused() {
-        assert!(parse_args(&["run"]).unwrap_err().contains("--jsonl"));
     }
 
     #[test]
@@ -210,14 +575,19 @@ mod tests {
             &["query", "--interval-ms", "-5"],
             &["query", "--interval-ms", "soon"],
             &["query", "--interval-ms"],
-            &["run", "--jsonl", "--interval", "0"],
-            &["run", "--jsonl", "--interval", "3601"],
-            &["run", "--jsonl", "--interval", "18446744073709551616"],
+            &["run", "--interval", "0"],
+            &["run", "--interval", "301"],
+            &["run", "--interval", "18446744073709551616"],
+            &["run", "--keep-full-hours", "0"],
+            &["run", "--keep-rollup-days", "3651"],
+            &["run", "--max-mb", "63"],
+            &["run", "--max-mb", "1048577"],
         ] {
             assert!(parse_args(args).is_err(), "{args:?} should be rejected");
         }
         assert!(parse_args(&["query", "--interval-ms", "50"]).is_ok());
-        assert!(parse_args(&["run", "--jsonl", "--interval", "3600"]).is_ok());
+        assert!(parse_args(&["run", "--interval", "300"]).is_ok());
+        assert!(parse_args(&["run", "--max-mb", "1048576"]).is_ok());
     }
 
     #[test]
@@ -230,8 +600,9 @@ mod tests {
             &["--version", "query"],
             &["query", "extra"],
             &["query", "--interval", "5"],
-            &["run", "--jsonl", "--pretty"],
+            &["run", "--pretty"],
             &["--jsonl", "run"],
+            &["history", "--at", "now"],
         ] {
             assert!(parse_args(args).is_err(), "{args:?} should be rejected");
         }

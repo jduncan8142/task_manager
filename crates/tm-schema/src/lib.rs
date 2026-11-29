@@ -37,11 +37,14 @@
 //! names and reasons, enum values this version does not know, and fields it
 //! does not know.
 //!
-//! These types check shape, not content. They do not bound sizes, counts or
-//! numeric ranges, and neither does the published JSON Schema: a document
-//! that validates is well-formed, not safe. A reader of snapshots from
-//! another host must bound them itself, and must not treat `hostname` as an
-//! identity: it is whatever the sender says.
+//! These types check shape, not content. They do not bound the length of
+//! text or the range of numbers, and neither does the published JSON
+//! Schema: a document that validates is well-formed, not safe. What they do
+//! bound, and the schema with them, is how many items a list may hold (see
+//! [`limits`]), so that a small document cannot make a reader build a huge
+//! one. A reader of snapshots from another host must bound the rest itself,
+//! and must not treat `hostname` as an identity: it is whatever the sender
+//! says.
 //!
 //! # Compatibility
 //!
@@ -62,13 +65,35 @@
 //!   MessagePack). Positional formats such as postcard or bincode cannot
 //!   represent omitted and flattened fields.
 
+mod history;
+
+pub use history::{
+    ByteStat, HistoryPoint, Resolution, Rollup, RollupCgroup, RollupPressure, RollupProcess, Stat,
+};
+
 use schemars::{JsonSchema, Schema, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Size limits a writer applies to text that comes from the host. A reader of
 /// data from another machine cannot assume the writer applied them.
+///
+/// The limits on how many items a list holds are of another kind: the types
+/// here refuse to read a list that is longer, so that data from elsewhere
+/// cannot make a reader build more than it was meant to hold.
 pub mod limits {
+    /// Processes in a snapshot.
+    pub const MAX_PROCESSES: usize = 65_536;
+    /// Cgroups in a snapshot.
+    pub const MAX_CGROUPS: usize = 65_536;
+    /// Events in a snapshot: one for each cgroup, and a few for the host.
+    pub const MAX_SNAPSHOT_EVENTS: usize = MAX_CGROUPS + 64;
+    /// Logical CPUs.
+    pub const MAX_CPUS: usize = 8192;
+    /// Collectors reported on.
+    pub const MAX_COLLECTORS: usize = 64;
+    /// Processes, and cgroups, in a rollup.
+    pub const MAX_ROLLUP_ENTRIES: usize = 64;
     /// Process name. The kernel's own limit is 15 bytes.
     pub const MAX_NAME_CHARS: usize = 64;
     /// Cgroup path.
@@ -78,6 +103,10 @@ pub mod limits {
     pub const MAX_ARGS: usize = 64;
     /// One command-line argument.
     pub const MAX_ARG_CHARS: usize = 512;
+    /// All arguments of one process together, in bytes as written in JSON
+    /// (an escaped character counts for what its escape takes). Arguments
+    /// past it are dropped, and an ellipsis marks the cut.
+    pub const MAX_CMDLINE_BYTES: usize = 4096;
     /// Hostname, kernel release and distribution name.
     pub const MAX_HOST_TEXT_CHARS: usize = 256;
 }
@@ -101,12 +130,17 @@ pub struct Snapshot {
     /// System-wide pressure stall information.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pressure: Option<Pressure>,
-    #[serde(default)]
+    /// At most 65,536; a longer list is refused when read.
+    #[serde(default, deserialize_with = "bounded::processes")]
+    #[schemars(length(max = limits::MAX_PROCESSES))]
     pub processes: Vec<Process>,
-    #[serde(default)]
+    /// At most 65,536; a longer list is refused when read.
+    #[serde(default, deserialize_with = "bounded::cgroups")]
+    #[schemars(length(max = limits::MAX_CGROUPS))]
     pub cgroups: Vec<Cgroup>,
     /// Discrete events observed during the window.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded::events")]
+    #[schemars(length(max = limits::MAX_SNAPSHOT_EVENTS))]
     pub events: Vec<Event>,
 }
 
@@ -129,6 +163,8 @@ pub struct HostInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Capabilities {
     pub mode: Mode,
+    #[serde(deserialize_with = "bounded::collectors")]
+    #[schemars(length(max = limits::MAX_COLLECTORS))]
     pub collectors: Vec<CollectorStatus>,
 }
 
@@ -168,7 +204,8 @@ pub struct CpuStat {
     #[serde(serialize_with = "finite::required", deserialize_with = "finite::read")]
     pub usage: f64,
     /// The same fraction for each online logical CPU.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded::cpus")]
+    #[schemars(length(max = limits::MAX_CPUS))]
     pub per_cpu: Vec<CpuCore>,
     #[serde(serialize_with = "finite::required", deserialize_with = "finite::read")]
     pub load1: f64,
@@ -251,7 +288,8 @@ pub struct Process {
     /// Command line. Secret-looking arguments are masked when
     /// `cmdline_redacted` is set. Empty for kernel threads and when the
     /// command line cannot be read.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded::args")]
+    #[schemars(length(max = limits::MAX_ARGS + 1))]
     pub cmdline: Vec<String>,
     /// True when the writer applied redaction to `cmdline` (whether or not
     /// anything matched). This is the writer's claim, and its rules may be
@@ -421,6 +459,81 @@ from_name!(Resource {
     "irq" => Resource::Irq,
 });
 
+/// Lists that are read only up to a length (see [`limits`]).
+pub(crate) mod bounded {
+    use std::fmt;
+    use std::marker::PhantomData;
+
+    use serde::de::{Deserialize, Deserializer, Error, SeqAccess, Visitor};
+
+    use crate::limits;
+
+    struct Bounded<T> {
+        most: usize,
+        what: &'static str,
+        item: PhantomData<T>,
+    }
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Bounded<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            write!(formatter, "a list of at most {} {}", self.most, self.what)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Vec<T>, A::Error> {
+            // Grown as items arrive: the length a sender announces is not
+            // a reason to set memory aside.
+            let mut items = Vec::new();
+            while let Some(item) = list.next_element()? {
+                if items.len() >= self.most {
+                    return Err(A::Error::custom(format_args!(
+                        "more than {} {}",
+                        self.most, self.what
+                    )));
+                }
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+
+    fn read<'de, D, T>(deserializer: D, most: usize, what: &'static str) -> Result<Vec<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        deserializer.deserialize_seq(Bounded {
+            most,
+            what,
+            item: PhantomData,
+        })
+    }
+
+    macro_rules! lists {
+        ($($name:ident: $most:expr, $what:literal;)*) => {$(
+            pub fn $name<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+            where
+                D: Deserializer<'de>,
+                T: Deserialize<'de>,
+            {
+                read(deserializer, $most, $what)
+            }
+        )*};
+    }
+
+    lists! {
+        processes: limits::MAX_PROCESSES, "processes";
+        cgroups: limits::MAX_CGROUPS, "cgroups";
+        events: limits::MAX_SNAPSHOT_EVENTS, "events";
+        collectors: limits::MAX_COLLECTORS, "collectors";
+        cpus: limits::MAX_CPUS, "CPUs";
+        // One more than is kept: the mark that some were dropped.
+        args: limits::MAX_ARGS + 1, "arguments";
+        rollup_entries: limits::MAX_ROLLUP_ENTRIES, "entries";
+    }
+}
+
 /// Reads an event by hand instead of through serde's flattened, internally
 /// tagged machinery. That machinery accepts a number as the kind (a variant
 /// index, which the JSON Schema rejects and which would change meaning when
@@ -483,11 +596,25 @@ pub fn json_schema_string() -> String {
     serde_json::to_string_pretty(&schema).expect("a JSON Schema always serializes")
 }
 
+/// The JSON Schema of [`HistoryPoint`], which is what a question about the
+/// past is answered with, pretty-printed. It contains those of [`Snapshot`]
+/// and [`Rollup`].
+pub fn history_schema_string() -> String {
+    let schema = schemars::schema_for!(HistoryPoint);
+    serde_json::to_string_pretty(&schema).expect("a JSON Schema always serializes")
+}
+
+/// Rounds a ratio to four decimal places (0.01%), as the conventions of
+/// this model require of writers.
+pub fn round_ratio(value: f64) -> f64 {
+    (value * 1e4).round() / 1e4
+}
+
 /// Readers and writers that refuse numbers JSON cannot carry. `serde_json`
 /// would write them as `null`, which no reader of these types accepts, and
 /// other encodings would carry them into a snapshot that then cannot be
 /// written as JSON.
-mod finite {
+pub(crate) mod finite {
     use serde::de::Error as _;
     use serde::ser::Error as _;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -553,11 +680,11 @@ macro_rules! from_name {
         }
     };
 }
-use from_name;
+pub(crate) use from_name;
 
 /// Lets the schema of a string enum accept values added later, as the serde
 /// reader does through its `Unknown` variant.
-fn open_string_enum(schema: &mut Schema) {
+pub(crate) fn open_string_enum(schema: &mut Schema) {
     let known = schema.clone();
     *schema = json_schema!({ "anyOf": [known, { "type": "string" }] });
 }
@@ -779,6 +906,103 @@ mod tests {
         jsonschema::validator_for(&schema).unwrap()
     }
 
+    fn rollup() -> Rollup {
+        let stat = |min, avg, max| Stat { min, avg, max };
+        Rollup {
+            schema_version: SCHEMA_VERSION,
+            start_ms: 1_700_000_040_000,
+            end_ms: 1_700_000_100_000,
+            samples: 12,
+            cpu_usage: stat(0.01, 0.1234, 0.9),
+            load1: stat(0.0, 1.5, 3.25),
+            memory_available: ByteStat {
+                min: 1 << 30,
+                avg: 2 << 30,
+                max: 3 << 30,
+            },
+            swap_used: ByteStat {
+                min: 0,
+                avg: 0,
+                max: 0,
+            },
+            pressure: RollupPressure {
+                cpu: Some(stat(0.0, 0.02, 0.3)),
+                memory: None,
+                io: Some(stat(0.0, 0.0, 0.0)),
+                irq: None,
+            },
+            processes: vec![RollupProcess {
+                pid: 4242,
+                start_ticks: 987_654,
+                uid: 1000,
+                name: "worker".into(),
+                cmdline: vec!["worker".into(), "--token=***".into()],
+                cgroup: Some("/user.slice/app.scope".into()),
+                samples: 11,
+                cpu_avg: 0.5,
+                cpu_max: 1.75,
+                rss_max: 123_456_789,
+            }],
+            cgroups: vec![RollupCgroup {
+                path: "/user.slice".into(),
+                cpu_avg: 0.6,
+                cpu_max: 2.0,
+                memory_max: 1 << 33,
+            }],
+        }
+    }
+
+    #[test]
+    fn history_points_round_trip_and_match_their_schema() {
+        let schema: Value = serde_json::from_str(&history_schema_string()).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let points = [
+            HistoryPoint {
+                requested_ms: 1_700_000_100_500,
+                resolution: Resolution::Full,
+                snapshot: Some(full()),
+                rollup: None,
+            },
+            HistoryPoint {
+                requested_ms: 1_700_000_100_500,
+                resolution: Resolution::Rollup,
+                snapshot: None,
+                rollup: Some(rollup()),
+            },
+        ];
+        for point in points {
+            let json = serde_json::to_string(&point).unwrap();
+            let value: Value = serde_json::from_str(&json).unwrap();
+            assert!(
+                validator.is_valid(&value),
+                "{:?}",
+                validator.validate(&value)
+            );
+            assert_eq!(serde_json::from_str::<HistoryPoint>(&json).unwrap(), point);
+        }
+    }
+
+    #[test]
+    fn a_history_point_of_a_later_kind_is_readable() {
+        let schema: Value = serde_json::from_str(&history_schema_string()).unwrap();
+        let later = json!({"requested_ms": 5, "resolution": "hourly", "hourly": {"x": 1}});
+
+        assert!(jsonschema::validator_for(&schema).unwrap().is_valid(&later));
+        let point: HistoryPoint = serde_json::from_value(later).unwrap();
+        assert_eq!(point.resolution, Resolution::Unknown);
+        assert_eq!((point.snapshot, point.rollup), (None, None));
+    }
+
+    #[test]
+    fn rollups_with_numbers_that_are_not_finite_are_not_written() {
+        let mut broken = rollup();
+        broken.processes[0].cpu_avg = f64::NAN;
+        assert!(serde_json::to_string(&broken).is_err());
+        let mut broken = rollup();
+        broken.cpu_usage.max = f64::INFINITY;
+        assert!(serde_json::to_string(&broken).is_err());
+    }
+
     #[test]
     fn snapshots_round_trip_through_json_text() {
         for original in [full(), bare()] {
@@ -856,6 +1080,40 @@ mod tests {
     }
 
     #[test]
+    fn lists_longer_than_a_reader_should_hold_are_refused() {
+        let with_args = |count: usize| {
+            let mut snapshot = serde_json::to_value(full()).unwrap();
+            snapshot["processes"][0]["cmdline"] = json!(vec![""; count]);
+            serde_json::from_value::<Snapshot>(snapshot)
+        };
+        // As many as a writer keeps, and the mark that there were more.
+        assert!(with_args(limits::MAX_ARGS + 1).is_ok());
+        let error = with_args(limits::MAX_ARGS + 2).unwrap_err().to_string();
+        assert!(error.contains("more than 65 arguments"), "{error}");
+        // The published schema says the same.
+        let mut snapshot = serde_json::to_value(full()).unwrap();
+        snapshot["processes"][0]["cmdline"] = json!(vec![""; limits::MAX_ARGS + 1]);
+        assert!(schema().is_valid(&snapshot));
+        snapshot["processes"][0]["cmdline"] = json!(vec![""; limits::MAX_ARGS + 2]);
+        assert!(!schema().is_valid(&snapshot));
+
+        let mut rollup = serde_json::to_value(rollup()).unwrap();
+        rollup["cgroups"] = json!(vec![rollup["cgroups"][0].clone(); 65]);
+        let error = serde_json::from_value::<Rollup>(rollup).unwrap_err();
+        assert!(
+            error.to_string().contains("more than 64 entries"),
+            "{error}"
+        );
+
+        // Read from text too, where a list's length is not known ahead.
+        let mut snapshot = serde_json::to_value(bare()).unwrap();
+        snapshot["cpu"]["per_cpu"] = json!(vec![json!({"id": 0, "usage": 0.0}); 8193]);
+        let text = serde_json::to_string(&snapshot).unwrap();
+        let error = serde_json::from_str::<Snapshot>(&text).unwrap_err();
+        assert!(error.to_string().contains("more than 8192 CPUs"), "{error}");
+    }
+
+    #[test]
     fn optional_collections_default_to_empty() {
         let mut json = serde_json::to_value(bare()).unwrap();
         let object = json.as_object_mut().unwrap();
@@ -913,6 +1171,9 @@ mod tests {
         // checked one way by design: once in the enum (written by the
         // derive) and once in the hand-written reader.
         assert_eq!(float_checks(include_str!("lib.rs")), (10, 2, vec![]));
+        // The history types: three in `Stat`, two each in the process and
+        // cgroup summaries.
+        assert_eq!(float_checks(include_str!("history.rs")), (7, 0, vec![]));
     }
 
     /// Looks at every float field declared in `source` (before its tests)

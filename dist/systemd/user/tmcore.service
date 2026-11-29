@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Records this machine's history as the user who enables it. Nothing
+# installs or enables this file for you:
+#
+#   install -Dm755 target/release/tmcore ~/.local/bin/tmcore
+#   install -Dm644 dist/systemd/user/tmcore.service \
+#       ~/.config/systemd/user/tmcore.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now tmcore
+#
+# It runs only while that user has a session, unless lingering is on
+# (loginctl enable-linger). History goes to ~/.local/state/tm/history
+# (or $XDG_STATE_HOME/tm/history), where `tmcore query --at`, `tmcore
+# events` and `tmcore history` look for it.
+
+[Unit]
+Description=Task manager core: collector and history recorder
+Documentation=https://github.com/jduncan8142/task_manager
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/tmcore run
+Restart=on-failure
+RestartSec=10
+
+# Stay out of the way of the work being observed.
+Nice=10
+IOSchedulingClass=idle
+# A ceiling far above normal use (under 10 MiB), so a fault cannot eat the
+# machine, and above what a machine crowded on purpose has been seen to
+# cost (about 290 MiB on the machine that gave the most; see ADR 0004).
+# On a crowded machine the figure systemd shows can sit at this ceiling:
+# it counts what the kernel remembers of the files read, which the kernel
+# gives back. Ignored if the memory controller is not delegated to the
+# user.
+MemoryMax=512M
+
+# History holds command lines: owner-only files.
+UMask=0077
+
+# Hardening that does not need privileges. Options that give the service
+# its own view of the filesystem or of user ids (ProtectSystem, ProtectHome,
+# PrivateUsers and the like) are left out on purpose: in a user unit they
+# imply a user namespace, in which other users' processes all appear to be
+# owned by "nobody", and the snapshots would record that.
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+# It listens on nothing and connects to nothing. Its one pair of local
+# sockets is how a stop signal wakes it.
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# History holds command lines, and so would a core dump.
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

@@ -2,11 +2,15 @@
 //! Runs the built `tmcore` binary and checks its command-line contract.
 
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::process::{Command, Output, Stdio};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
 
-use tm_schema::Snapshot;
+use tempfile::TempDir;
+use tm_schema::{HistoryPoint, Resolution, Snapshot};
 
 fn command() -> Command {
     Command::new(env!("CARGO_BIN_EXE_tmcore"))
@@ -41,6 +45,13 @@ fn schema_prints_the_snapshot_json_schema() {
     let schema: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(schema["title"], "Snapshot");
     assert!(schema["properties"]["processes"].is_object());
+
+    let output = tmcore(&["schema", "--history"]);
+    assert!(output.status.success());
+    let schema: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(schema["title"], "HistoryPoint");
+    assert!(schema["$defs"]["Rollup"].is_object());
+    assert!(schema["$defs"]["Snapshot"].is_object());
 }
 
 #[test]
@@ -75,7 +86,8 @@ fn command_line_mistakes_are_usage_errors() {
         &tmcore(&["query", "--interval-ms", "1"]),
         "between 50 and 60000",
     );
-    assert_usage_error(&tmcore(&["run"]), "--jsonl");
+    assert_usage_error(&tmcore(&["run", "--no-store"]), "--jsonl");
+    assert_usage_error(&tmcore(&["query", "--at", "last tuesday"]), "cannot read");
 }
 
 #[test]
@@ -134,7 +146,7 @@ fn query_pretty_prints_on_request() {
 #[test]
 fn run_streams_one_snapshot_per_line_until_the_reader_leaves() {
     let mut child = command()
-        .args(["run", "--jsonl", "--interval", "1"])
+        .args(["run", "--jsonl", "--no-store", "--interval", "1"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -153,4 +165,238 @@ fn run_streams_one_snapshot_per_line_until_the_reader_leaves() {
         second.interval_ms
     );
     assert!(status.success(), "a closed pipe is a clean exit: {status}");
+}
+
+/// Starts a recorder writing below `state`, sampling every second.
+fn recorder(state: &Path) -> Child {
+    command()
+        .args(["run", "--interval", "1", "--state-dir"])
+        .arg(state)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Asks a running tmcore to stop, as `systemctl stop` or Ctrl-C would.
+fn terminate(child: &Child) {
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn with_state<S: AsRef<OsStr>>(args: &[S], state: &Path) -> Output {
+    command()
+        .args(args)
+        .arg("--state-dir")
+        .arg(state)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn run_records_history_that_survives_a_stop_and_can_be_queried() {
+    let state = TempDir::new().unwrap();
+    let mut recording = recorder(state.path());
+    std::thread::sleep(Duration::from_millis(2600));
+    terminate(&recording);
+    let status = recording.wait().unwrap();
+    assert!(status.success(), "a stop signal is a clean exit: {status}");
+
+    // The snapshots of the unfinished minute were written out on the way.
+    let report = with_state(&["history"], state.path());
+    assert!(report.status.success(), "{}", stderr(&report));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&report)).unwrap();
+    assert_eq!(report["backend"], "segments");
+    assert!(report["dir"].as_str().unwrap().ends_with("/history"));
+    assert!(report["full"]["records"].as_u64().unwrap() >= 1);
+    assert_eq!(report["full"]["records"], report["rollup"]["records"]);
+    assert!(report["disk_bytes"].as_u64().unwrap() > 0);
+
+    let answer = with_state(&["query", "--at", "now"], state.path());
+    assert!(answer.status.success(), "{}", stderr(&answer));
+    let point: HistoryPoint = serde_json::from_str(&stdout(&answer)).unwrap();
+    assert_eq!(point.resolution, Resolution::Full);
+    let snapshot = point.snapshot.unwrap();
+    assert!(snapshot.taken_at_ms <= point.requested_ms);
+    assert!(
+        snapshot
+            .processes
+            .iter()
+            .any(|process| process.name == "tmcore")
+    );
+
+    // An idle test machine has no OOM kills or pressure spikes to show, but
+    // the question is answered.
+    let events = with_state(&["events", "--since", "1h ago"], state.path());
+    assert!(events.status.success(), "{}", stderr(&events));
+    let events: Vec<tm_schema::Event> = serde_json::from_str(&stdout(&events)).unwrap();
+    assert!(events.iter().all(|event| event.at_ms > 0));
+    let mistyped = with_state(&["events", "--since", "yesterday-ish"], state.path());
+    assert_eq!(mistyped.status.code(), Some(2));
+
+    let too_early = with_state(&["query", "--at", "2h ago"], state.path());
+    assert_eq!(too_early.status.code(), Some(1));
+    assert!(too_early.stdout.is_empty());
+    assert!(stderr(&too_early).contains("nothing was recorded around that time"));
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn the_sqlite_backend_records_and_answers_too() {
+    let state = TempDir::new().unwrap();
+    let mut recording = command()
+        .args([
+            "run",
+            "--interval",
+            "1",
+            "--backend",
+            "sqlite",
+            "--state-dir",
+        ])
+        .arg(state.path())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(2600));
+    terminate(&recording);
+    assert!(recording.wait().unwrap().success());
+
+    let report = with_state(&["history"], state.path());
+    assert!(report.status.success(), "{}", stderr(&report));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&report)).unwrap();
+    assert_eq!(report["backend"], "sqlite");
+    assert!(report["full"]["records"].as_u64().unwrap() >= 1);
+
+    let answer = with_state(&["query", "--at", "now"], state.path());
+    assert!(answer.status.success(), "{}", stderr(&answer));
+    let point: HistoryPoint = serde_json::from_str(&stdout(&answer)).unwrap();
+    assert_eq!(point.resolution, Resolution::Full);
+
+    // The directory keeps its format: the default backend is refused.
+    let other = command()
+        .args(["run", "--interval", "1", "--state-dir"])
+        .arg(state.path())
+        .output()
+        .unwrap();
+    assert_eq!(other.status.code(), Some(1));
+    assert!(stderr(&other).contains("sqlite"), "{}", stderr(&other));
+}
+
+#[test]
+fn a_closed_terminal_or_a_quit_also_writes_out_the_unfinished_minute() {
+    for signal in ["-HUP", "-QUIT"] {
+        let state = TempDir::new().unwrap();
+        let mut recording = recorder(state.path());
+        std::thread::sleep(Duration::from_millis(1600));
+        let sent = Command::new("kill")
+            .args([signal, &recording.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let status = recording.wait().unwrap();
+        assert!(status.success(), "{signal}: {status}");
+
+        let report = with_state(&["history"], state.path());
+        assert!(report.status.success(), "{signal}: {}", stderr(&report));
+        let report: serde_json::Value = serde_json::from_str(&stdout(&report)).unwrap();
+        assert!(report["full"]["records"].as_u64().unwrap() >= 1, "{signal}");
+    }
+}
+
+#[test]
+fn a_recorder_that_cannot_write_out_its_last_minute_does_not_exit_cleanly() {
+    let state = TempDir::new().unwrap();
+    let mut recording = recorder(state.path());
+    std::thread::sleep(Duration::from_millis(1600));
+    // Snapshots can no longer be written. As root that stops nothing, and
+    // if a minute happened to end in the meantime the file is open
+    // already: in both cases there is nothing to see.
+    let full = state.path().join("history/full");
+    let untouched = std::fs::read_dir(&full).unwrap().count() == 0;
+    let read_only = std::fs::Permissions::from_mode(0o500);
+    std::fs::set_permissions(&full, read_only).unwrap();
+    let blocked = std::fs::File::create(full.join("probe")).is_err();
+
+    terminate(&recording);
+    let status = recording.wait().unwrap();
+    let mut said = String::new();
+    recording
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut said)
+        .unwrap();
+
+    let writable = std::fs::Permissions::from_mode(0o700);
+    std::fs::set_permissions(&full, writable).unwrap();
+    if blocked && untouched {
+        assert!(!status.success(), "{status}");
+        assert!(said.contains("denied"), "{said}");
+    }
+}
+
+#[test]
+fn damaged_event_records_are_reported_after_the_readable_ones() {
+    let state = TempDir::new().unwrap();
+    let mut recording = recorder(state.path());
+    std::thread::sleep(Duration::from_millis(1600));
+    terminate(&recording);
+    assert!(recording.wait().unwrap().success());
+    // A record that is no record at all: a valid frame around garbage.
+    let events = state.path().join("history/events");
+    let mut frame = Vec::new();
+    frame.extend_from_slice(b"TMS1");
+    frame.extend_from_slice(&1_000u64.to_le_bytes());
+    frame.extend_from_slice(&2_000u64.to_le_bytes());
+    frame.extend_from_slice(&7u32.to_le_bytes());
+    frame.extend_from_slice(b"garbage");
+    std::fs::write(events.join("0000000000000000.seg"), frame).unwrap();
+
+    let output = with_state(&["events"], state.path());
+
+    assert_eq!(output.status.code(), Some(1));
+    let listed: Vec<tm_schema::Event> = serde_json::from_str(&stdout(&output)).unwrap();
+    assert!(listed.is_empty());
+    assert!(
+        stderr(&output).contains("1 damaged event record"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn only_one_recorder_may_use_a_state_directory() {
+    let state = TempDir::new().unwrap();
+    let mut first = recorder(state.path());
+    std::thread::sleep(Duration::from_millis(500));
+
+    let second = recorder(state.path()).wait_with_output().unwrap();
+
+    assert_eq!(second.status.code(), Some(1));
+    assert!(
+        stderr(&second).contains("another recorder"),
+        "{}",
+        stderr(&second)
+    );
+    terminate(&first);
+    assert!(first.wait().unwrap().success());
+}
+
+#[test]
+fn asking_about_history_that_does_not_exist_fails_plainly() {
+    let state = TempDir::new().unwrap();
+
+    for args in [&["history"][..], &["query", "--at", "now"]] {
+        let output = with_state(args, state.path());
+
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(
+            stderr(&output).contains("no history in"),
+            "{}",
+            stderr(&output)
+        );
+    }
 }

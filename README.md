@@ -4,7 +4,7 @@ A Linux task manager that is easy to read at a glance and deep enough for real
 troubleshooting, with GUI, CLI/TUI and AI (MCP) front ends for local and remote
 systems.
 
-**Status: early development.** The core can sample a machine and print what it sees as JSON. There is no history, remote access or front end yet.
+**Status: early development.** The core can sample a machine, print what it sees as JSON, record history and answer what the machine looked like at a past time. There is no remote access or front end yet, and the history format may still change.
 
 ## Design in one paragraph
 
@@ -19,7 +19,7 @@ progress, and [docs/adr](docs/adr) for recorded decisions.
 
 ## Build
 
-Developed and tested with Rust 1.100. The declared minimum is 1.88, which
+Developed and tested with Rust 1.100. The declared minimum is 1.89, which
 nothing checks yet.
 
 ```sh
@@ -28,14 +28,21 @@ cargo build --release
 
 ## Use
 
-So far there is only the core, which samples the machine it runs on. After
-building, the binary is `target/release/tmcore`:
+So far there is only the core, which samples the machine it runs on and
+records its history. After building, the binary is `target/release/tmcore`:
 
 ```sh
 tmcore=target/release/tmcore
 $tmcore query --pretty               # one snapshot as JSON
-$tmcore run --jsonl --interval 5     # one snapshot per line, every 5 seconds
 $tmcore schema                       # the JSON Schema of a snapshot
+
+$tmcore run                          # record history until stopped (Ctrl-C)
+$tmcore run --jsonl --no-store       # or just print a snapshot per line
+$tmcore query --at "10m ago"         # the machine as it was then
+$tmcore schema --history             # the JSON Schema of that answer
+$tmcore query --at 2026-11-28T21:05:00-06:00
+$tmcore events --since "1d ago"      # OOM kills and pressure spikes
+$tmcore history --pretty             # how much is recorded, and where
 ```
 
 A snapshot holds host CPU, memory and pressure, every process, and the
@@ -59,6 +66,38 @@ option of a program it has no rule for, or as a value that itself looks
 like an option. The full list is in the documentation of
 `crates/tm-collect/src/redact.rs`.
 
+### History
+
+`tmcore run` keeps full snapshots for 24 hours (up to an hour more) and
+one-minute summaries and events for 7 days (up to a day more), in
+`~/.local/state/tm/history` (or under `$XDG_STATE_HOME`), readable by you
+only, within a 512 MiB cap (it can be over by what is being written: per
+kind of record a file of up to 8 MiB and one record, usually a few
+megabytes in all). All of that
+is adjustable; see `tmcore --help`. A query for a past time answers with a
+full snapshot where one is kept and otherwise with that minute's summary
+(extremes and averages for the host, and the processes and cgroups that
+used the most CPU and memory), and says which it gave. Up to a minute of
+the most recent history is lost if the recorder is killed outright
+(`kill -9`, power loss); Ctrl-C, `systemctl stop` and closing the terminal
+write it out first.
+
+To record whenever you are logged in, there is a systemd user unit, which
+nothing installs for you:
+
+```sh
+install -Dm755 target/release/tmcore ~/.local/bin/tmcore
+install -Dm644 dist/systemd/user/tmcore.service ~/.config/systemd/user/tmcore.service
+systemctl --user daemon-reload
+systemctl --user enable --now tmcore
+```
+
+Two history formats exist for now, append-only segment files (the default)
+and SQLite (`cargo build --release --features sqlite`, then
+`tmcore run --backend sqlite`). One of them will be removed once they have
+been compared over a full day; see
+[docs/spikes/T1-store-format.md](docs/spikes/T1-store-format.md).
+
 ## Development
 
 CI is local for now: `scripts/ci.sh` runs rustfmt, clippy, the tests and
@@ -68,7 +107,7 @@ cargo-deny. It needs the `rustfmt` and `clippy` components and `cargo-deny`
 ```sh
 ./scripts/ci.sh
 ./scripts/install-hooks.sh   # once per clone: run CI before every push
-./scripts/footprint.sh 60 target/release/tmcore run --jsonl   # CPU and memory used
+./scripts/footprint.sh 60 target/release/tmcore run --jsonl --no-store   # CPU and memory used
 ./scripts/crosscheck.sh      # compare a snapshot with ps and systemd-cgtop
 ```
 

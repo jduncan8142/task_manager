@@ -1,0 +1,190 @@
+# 0003: How history is kept
+
+Date: 2026-11-28. Status: accepted, except the on-disk format, which is
+provisional until spike [T1](../spikes/T1-store-format.md) has its 24-hour
+run.
+
+## Context
+
+Phase 2 adds history: what the machine looked like at a time in the past.
+[ADR 0001](0001-initial-decisions.md) set the shape (a day of full detail,
+a week of one-minute summaries, a size cap, configurable) and left the
+on-disk format to a spike.
+
+## Decisions
+
+1. **Three tiers, one record per minute.** The recorder compresses the
+   snapshots of the current wall-clock minute as they arrive, and
+   summarizes them as it goes. When the minute ends it writes them as one
+   record of the *full* tier, the summary as one record of the *rollup*
+   tier, and any events in them as one record of the *events* tier. Each
+   tier is written whether or not another could be. Full records are kept
+   for 24 hours, rollups and events for 7 days; both limits are options.
+   "Kept for" is a minimum: the default backend removes a whole segment
+   file once everything in it is old enough, so snapshots can stay up to an
+   hour longer, and rollups and events up to a day longer.
+2. **A record is JSON lines compressed with zstd, with a checksum.** JSON
+   because the schema types are the contract and need a self-describing
+   encoding; one frame per minute because consecutive snapshots are nearly
+   the same text, which is where the compression comes from (about 6 KB
+   per snapshot on the dev workstation, against about 300 KB of JSON).
+   Sizes are bounded on both sides. The writer adds no snapshot to a
+   record that holds 48 MiB of snapshots before compression, 16,384
+   events or 4 MiB of events, so a minute too large for one record
+   becomes several, and a single snapshot larger than 48 MiB is not kept
+   in full (its summary and events are). A reader takes one record into
+   memory at a time, and does not take what no writer here produces. It
+   passes over a record of more than 64 MiB of snapshots, 4 MiB of a
+   summary or 16 MiB of events as stored (without, so far, counting it
+   as damaged). It refuses one that decompresses to more than 64 MiB,
+   4 MiB and 32 MiB; a compression window over 16 MiB (this writer's is
+   2 MiB); a single event longer than 64 KiB; and a list longer than the
+   schema's types accept: in a snapshot 65,536 processes, 65,536
+   cgroups, 65,600 events, 8,192 CPUs, 64 collectors and 65 arguments
+   to a process, in a summary 64 processes and 64 cgroups. The
+   published JSON Schema states the same limits (`maxItems`); it bounds
+   nothing else. A snapshot record is first read only for when its
+   snapshots were taken, and then the one asked for is read in full.
+3. **Two backends behind one trait, until T1 decides.** `segments`
+   (default): append-only files. A file holds an hour of snapshots, or a
+   day of rollups or of events, or less: a new one is started at 8 MiB, so
+   that old data can always be removed in small pieces. Old data is removed
+   a whole file at a time and nothing is rewritten in place. A file's name
+   says which hour or day its records start in and in what order the files
+   of that hour or day were begun, no more: readers look through all the
+   files of an hour or day, so records written after the clock stepped
+   back are found like any others. `sqlite`: one
+   database in WAL mode, built only with the `sqlite` cargo feature because
+   it adds about 2 MB to the binary (2.2 MB without it, 4.3 MB with;
+   stripped release builds, Rust 1.100). A
+   history directory keeps the backend it was created with, and a build
+   without SQLite refuses a SQLite directory instead of starting a second
+   history beside it. The loser of T1 is removed.
+4. **One writer, any number of readers.** The recorder holds an exclusive
+   lock on the directory for as long as it runs; a second recorder on the
+   same directory fails at once. `tmcore query --at`, `tmcore events` and
+   `tmcore history` read the files directly, with the recorder running or
+   not, and see everything up to the last finished minute; a file the
+   recorder removes meanwhile is, to them, simply gone. A stop signal
+   (SIGINT, SIGTERM, SIGHUP, SIGQUIT) writes out the unfinished minute
+   first.
+5. **A rollup is a summary, not a smaller snapshot.** It holds the
+   minimum, mean and maximum of host CPU, load, available memory, swap and
+   pressure, and the processes and cgroups that mattered: the union of the
+   ten busiest and the ten largest of each. Everything else about that
+   minute is gone once its full record ages out. Rollup types are part of
+   `tm-schema`.
+6. **A query for a time answers with the last thing recorded at or before
+   it**: a full snapshot if one is kept and readable, otherwise the rollup
+   whose window holds that time, and the answer says which. A rollup's
+   window begins one sampling interval before its first snapshot, which is
+   when the first measurement in it began; `tmcore run` accepts intervals
+   up to five minutes, so no record spans more than six. If the nearest
+   data is older
+   than five minutes, and older than two of the sampling intervals in use
+   at the time, the answer is "nothing was recorded", not stale data
+   presented as that moment.
+7. **Retention follows the recorded timestamps, the size cap follows disk
+   use.** After each write, records older than their tier's limit go (a
+   segment file once the hour or day it is named for, and the six minutes
+   a record can reach beyond it, are past the limit), then,
+   while the store is over its cap, the oldest data goes: full snapshots
+   first, then rollups, events last. What is being written always stays: a
+   segment file (up to 8 MiB and one record) per tier, or with SQLite the
+   last record of each tier. That is how far the store can be over its cap,
+   and it is what is protected, not whatever carries the latest timestamp:
+   data dated later than what is being written, left by a clock that was
+   ahead, is the first to go. The default cap is 512 MiB. The smallest
+   `tmcore run` accepts is 64 MiB: below that the snapshots that must stay
+   (one record can be tens of megabytes on a machine made to look huge)
+   could use the whole cap and push out every rollup and event.
+8. **History is private to its owner.** The directory is mode 0700 and
+   files 0600, because it holds command lines (redacted at collection, see
+   [ADR 0002](0002-collection.md), which lowers the risk and does not
+   remove it). Before making or using the directory, the recorder checks
+   that no other user could redirect or replace part of the path to it: it
+   refuses a symbolic link on the path made by another user, a directory on
+   the real path owned by another user or writable by everyone without the
+   sticky bit, the history directory itself being a link or someone
+   else's, and, inside it, a lock file, tier directory, segment or
+   database that is a link or someone else's. Directories that are missing
+   are made one at a time, with the path checked again before each, so
+   that a link put in the place of one about to be made is found and not
+   followed. "Another user" does not include root, whose links and
+   directories are everywhere on the way. Members of a
+   group that may write to a directory on the path are trusted. Reading
+   bounds the size of what it decodes but otherwise trusts the directory:
+   point `--state-dir` only at history you or your own recorder wrote.
+9. **Where it lives.** `<state dir>/history`, where the state directory is
+   `--state-dir`, else `$STATE_DIRECTORY` (systemd), else
+   `$XDG_STATE_HOME/tm`, else `~/.local/state/tm`.
+10. **A systemd user unit is shipped, not installed.**
+    `dist/systemd/user/tmcore.service` runs `tmcore run` with the hardening
+    options that need no privileges. Options that give a service its own
+    view of the filesystem or of user ids are left out: in a user unit they
+    imply a user namespace, in which every other user's processes appear to
+    belong to "nobody", and the snapshots would record that. It has been
+    run as a transient unit with the same options; it has not yet been
+    loaded from the file.
+11. **New dependencies.** `zstd` (the C library, built from the crate's
+    bundled source) for compression; `signal-hook` to turn stop signals
+    into a clean shutdown without `unsafe` in this workspace; `serde` in
+    `tmcore` for the report types; `rusqlite` with bundled SQLite, only
+    under the `sqlite` feature. `tempfile` is test-only. They are not
+    free: the default binary grows from about 0.85 MB at the end of phase 1
+    to 2.2 MB, nearly all of it zstd (built without its legacy-format
+    decoders and dictionary builder, which nothing here uses). zstd and its
+    bindings are BSD-licensed, which the license check now allows. The
+    declared minimum Rust version rises from 1.88 to 1.89, which the
+    `rusqlite` release with a fixed SQLite needs (RUSTSEC-2026-0459 affects
+    the older bundled copy).
+
+## Consequences and known limits
+
+- The recorder holds the compressed minute in progress, its summary, and
+  one snapshot at a time: 8 to 9 MiB at the 5 s default against 4 MiB for
+  sampling alone, and it does not grow with a shorter interval. It does
+  grow with the size of a snapshot, which ADR
+  [0004](0004-collection-limits.md) bounds: on a machine made to look as
+  large as is read at all, the recorder peaked between 127 and 211 MiB
+  here and at up to 287 MiB elsewhere (the figures, and what they do and
+  do not cover, are in that ADR). The shipped unit allows 512 MiB.
+- Up to a minute of history is lost if the recorder is killed without a
+  chance to flush (SIGKILL, the OOM killer), or loses power.
+- If a write fails (a full disk), what was not written of that minute is
+  dropped and the recorder exits with the error; under the shipped unit
+  systemd restarts it.
+- Retention trusts the clock. A clock set far into the future makes the
+  recorder treat everything it holds as expired. Data recorded while the
+  clock was ahead outlives its retention until real time catches up or the
+  cap squeezes it out. A clock stepped back makes records overlap in time;
+  queries still answer, from whichever record starts latest before the
+  time asked.
+- A damaged frame header in a segment file hides the rest of that file (at
+  most 8 MiB, or an hour of snapshots or a day of rollups), and the next
+  write to it cuts the file there. A damaged payload fails its checksum and
+  costs that one record: a question about that minute is answered from its
+  rollup, and `tmcore events` leaves the record out, prints the rest and
+  exits with an error that says how many were left out.
+- A minute written as several records has several rollups, each covering
+  part of it.
+- `tmcore events` counts at most 64 MiB of events for one question, read
+  a record at a time; with what the count leaves out, that is about
+  twice as much in memory. A period that holds more is
+  answered with the events of the records that start earliest and an
+  error that says so; `--since` and `--until` choose a shorter one.
+  Printing them takes about as much again.
+- A directory made to be expensive costs a reader more than its size.
+  Before the limits in item 2, a reviewer made `tmcore events` use
+  1.5 GiB with a directory of 112 KB and `tmcore query --at` 2.3 GiB
+  with one of 40 KB. With them, reviewers' worst were 335 MiB for
+  `tmcore query --at`, and 396 MiB with `--pretty` (a snapshot at every
+  list limit, 6 KB on disk), and 259 MiB for `tmcore events` (176 KB on
+  disk); nothing grew with what a file claimed to hold instead of what
+  it held. A record at the limit on decompressed size could cost more
+  than the first figure; that was not tried.
+- SQLite does not return freed pages to the filesystem, so the database
+  file stays at its high-water mark, plus a write-ahead log that is cut
+  back to 8 MiB after each checkpoint; the cap counts pages in use.
+- CPU cost of recording is in the T1 write-up. The 0.5% target from
+  [T2](../spikes/T2-footprint.md) is still not met.

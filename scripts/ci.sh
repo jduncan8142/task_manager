@@ -22,6 +22,11 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 step "cargo test"
 cargo test --workspace --all-features --locked
 
+# The default build leaves optional features out; it has to work too.
+step "cargo clippy and test, default features"
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked --quiet
+
 step "cargo deny check"
 cargo deny check
 

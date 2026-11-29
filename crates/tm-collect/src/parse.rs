@@ -6,7 +6,8 @@
 //! arithmetic saturates, and strings are clipped.
 
 use tm_schema::limits::{
-    MAX_ARG_CHARS, MAX_ARGS, MAX_HOST_TEXT_CHARS, MAX_NAME_CHARS, MAX_PATH_CHARS,
+    MAX_ARG_CHARS, MAX_ARGS, MAX_CMDLINE_BYTES, MAX_CPUS, MAX_HOST_TEXT_CHARS, MAX_NAME_CHARS,
+    MAX_PATH_CHARS,
 };
 use tm_schema::{MemStat, ProcState, PsiLine, PsiResource};
 
@@ -41,7 +42,11 @@ pub fn stat(text: &str) -> Option<StatFile> {
             out.total = cpu_times(fields)?;
             seen_total = true;
         } else if let Some(id) = key.strip_prefix("cpu") {
-            out.per_cpu.push((id.parse().ok()?, cpu_times(fields)?));
+            let cpu = (id.parse().ok()?, cpu_times(fields)?);
+            // No machine has more; a capture might claim to.
+            if out.per_cpu.len() < MAX_CPUS {
+                out.per_cpu.push(cpu);
+            }
         } else if key == "btime" {
             out.boot_time_s = fields.next()?.parse().ok()?;
             seen_boot_time = true;
@@ -160,7 +165,7 @@ fn percent(text: &str) -> Option<f64> {
 /// Finer digits are measurement noise. Dropping them keeps the JSON short
 /// and makes every ratio survive a round trip through JSON text exactly.
 pub fn ratio(value: f64) -> f64 {
-    (value * 1e4).round() / 1e4
+    tm_schema::round_ratio(value)
 }
 
 /// Parses a float, rejecting NaN and infinities: JSON cannot carry them.
@@ -276,11 +281,36 @@ pub fn cmdline(bytes: &[u8]) -> Vec<String> {
     args
 }
 
-/// Clips each argument to [`MAX_ARG_CHARS`], marking a cut with an ellipsis.
-pub fn clip_args(args: &mut [String]) {
-    for arg in args {
+/// How many bytes `text` takes inside a JSON string as it is stored: a
+/// quote, a backslash and the common control characters take two, other
+/// control characters six. Limits on text are counted this way, so that
+/// they bound what a snapshot takes in a record. Printed for a terminal,
+/// more characters are escaped, and the same text can take more.
+pub fn json_bytes(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\n' | b'\t' | b'\r' | 0x08 | 0x0c => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// Clips each argument to [`MAX_ARG_CHARS`] and the command line as a whole
+/// to [`MAX_CMDLINE_BYTES`], marking each cut with an ellipsis.
+pub fn clip_args(args: &mut Vec<String>) {
+    let mut total = 0;
+    for index in 0..args.len() {
+        let arg = &mut args[index];
         if arg.chars().nth(MAX_ARG_CHARS).is_some() {
             *arg = clip(arg, MAX_ARG_CHARS);
+        }
+        total += json_bytes(arg);
+        if total > MAX_CMDLINE_BYTES {
+            // This argument goes too; the first always stays.
+            args.truncate(index.max(1));
+            args.push("\u{2026}".to_owned());
+            return;
         }
     }
 }
@@ -588,6 +618,56 @@ full avg10=5.00 avg60=0.00 avg300=0.00 total=789
         clip_args(&mut args);
         assert_eq!(args[0].chars().count(), MAX_ARG_CHARS + 1);
         assert!(args[0].ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn text_is_measured_as_json_will_write_it() {
+        for text in [
+            "",
+            "plain",
+            "é 名",
+            "a\"b\\c",
+            "l1\nl2\tx\r",
+            "\u{1}\u{1f}\u{7f}",
+        ] {
+            let written = serde_json::to_string(text).unwrap();
+            assert_eq!(json_bytes(text), written.len() - 2, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn control_characters_count_for_what_they_take_when_written() {
+        // 700 control characters are 4,200 bytes of JSON: past the limit,
+        // though only 700 bytes long.
+        let mut args = vec!["x".to_owned(), "\u{1}".repeat(350), "\u{1}".repeat(350)];
+
+        clip_args(&mut args);
+
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[2], "\u{2026}");
+    }
+
+    #[test]
+    fn a_command_line_is_clipped_as_a_whole_too() {
+        // 256 two-byte characters to an argument: 512 bytes.
+        let per_arg = MAX_ARG_CHARS / 2;
+        let fit = MAX_CMDLINE_BYTES / (2 * per_arg);
+        let mut args = vec!["é".repeat(per_arg); fit];
+        let all = args.clone();
+
+        clip_args(&mut args);
+        assert_eq!(args, all, "exactly at the limit, nothing is cut");
+
+        args.push("x".to_owned());
+        clip_args(&mut args);
+        assert_eq!(args.len(), fit + 1);
+        assert_eq!(args[..fit], all[..]);
+        assert_eq!(args[fit], "\u{2026}");
+
+        // Clipping what was already clipped changes nothing more.
+        let once = args.clone();
+        clip_args(&mut args);
+        assert_eq!(args, once);
     }
 
     #[test]

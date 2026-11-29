@@ -23,7 +23,17 @@ version = 2
 # Every crate is checked: unpublished and vendored ones, and those used only
 # by tests (Zlib and MIT-0 come in through the test-only jsonschema crate).
 include-dev = true
-allow = ["GPL-3.0-or-later", "MIT", "Apache-2.0", "Unicode-3.0", "Zlib", "MIT-0"]
+# The BSD licenses are those of zstd and its bindings.
+allow = [
+    "GPL-3.0-or-later",
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "Zlib",
+    "MIT-0",
+]
 confidence-threshold = 0.9
 
 [bans]

@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Record payloads: one JSON document per line, compressed with zstd.
+//!
+//! JSON because the schema types need a self-describing encoding, and
+//! because consecutive snapshots are nearly identical text, which zstd
+//! compresses well when a whole minute shares one frame.
+
+use std::io::{self, Read, Write};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+/// Largest payload accepted after decompression. The writer ends a record
+/// of snapshots at three quarters of this (see `MAX_CHUNK_BYTES`); it only
+/// stops a corrupt or hostile record from exhausting memory.
+pub const MAX_DECODED_BYTES: u64 = 64 << 20;
+
+const LEVEL: i32 = 3;
+/// Largest decompression window accepted: 2^24 bytes, 16 MiB.
+const MAX_WINDOW_LOG: u32 = 24;
+
+/// Builds a record payload an item at a time, compressing as it goes, so
+/// that a minute of snapshots is never held in memory uncompressed.
+pub struct Writer {
+    encoder: zstd::stream::Encoder<'static, Vec<u8>>,
+    items: usize,
+    raw_bytes: u64,
+}
+
+impl Writer {
+    pub fn new() -> io::Result<Self> {
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), LEVEL)?;
+        // The checksum lets a reader tell a damaged record from a valid one.
+        encoder.include_checksum(true)?;
+        Ok(Self {
+            encoder,
+            items: 0,
+            raw_bytes: 0,
+        })
+    }
+
+    /// Adds one item, already serialized as a line of JSON without the
+    /// line end.
+    pub fn push_json(&mut self, json: &[u8]) -> io::Result<()> {
+        self.encoder.write_all(json)?;
+        self.encoder.write_all(b"\n")?;
+        self.items += 1;
+        self.raw_bytes += json.len() as u64 + 1;
+        Ok(())
+    }
+
+    pub fn items(&self) -> usize {
+        self.items
+    }
+
+    /// What a reader will have to hold to decode the payload so far.
+    pub fn raw_bytes(&self) -> u64 {
+        self.raw_bytes
+    }
+
+    pub fn finish(self) -> io::Result<Vec<u8>> {
+        self.encoder.finish()
+    }
+}
+
+pub fn encode<T: Serialize>(items: &[T]) -> io::Result<Vec<u8>> {
+    let mut writer = Writer::new()?;
+    for item in items {
+        writer.push_json(&serde_json::to_vec(item).map_err(io::Error::other)?)?;
+    }
+    writer.finish()
+}
+
+#[cfg(test)]
+pub fn decode<T: DeserializeOwned>(payload: &[u8]) -> io::Result<Vec<T>> {
+    decode_within(payload, MAX_DECODED_BYTES).map(|(items, _)| items)
+}
+
+/// [`decode`] with the limit on the decompressed size given. Also returns
+/// that size.
+pub fn decode_within<T: DeserializeOwned>(payload: &[u8], limit: u64) -> io::Result<(Vec<T>, u64)> {
+    let text = decompress(payload, limit)?;
+    let items = lines(&text).map(parse).collect::<io::Result<_>>()?;
+    Ok((items, text.len() as u64))
+}
+
+/// The items of a decompressed record, each still as text.
+pub fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+}
+
+/// Reads one item.
+pub fn parse<T: DeserializeOwned>(line: &[u8]) -> io::Result<T> {
+    serde_json::from_slice(line).map_err(invalid)
+}
+
+/// The text of a record, if it is no more than `limit` bytes.
+pub fn decompress(payload: &[u8], limit: u64) -> io::Result<Vec<u8>> {
+    // Whatever goes wrong here, the cause is the record's content.
+    let mut text = Vec::new();
+    let mut decoder = zstd::stream::Decoder::new(payload).map_err(invalid)?;
+    // The writer's level uses a window of a few megabytes. A frame that
+    // asks for a far larger one was not written here.
+    decoder.window_log_max(MAX_WINDOW_LOG).map_err(invalid)?;
+    decoder
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut text)
+        .map_err(invalid)?;
+    if text.len() as u64 > limit {
+        return Err(invalid("record is larger than the decoding limit"));
+    }
+    Ok(text)
+}
+
+pub fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn items_round_trip() {
+        let items = vec![vec![1u32, 2, 3], vec![], vec![4]];
+
+        let payload = encode(&items).unwrap();
+
+        assert_eq!(decode::<Vec<u32>>(&payload).unwrap(), items);
+        assert!(
+            decode::<Vec<u32>>(&encode::<Vec<u32>>(&[]).unwrap())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn repetitive_items_compress() {
+        let items = vec!["the same line of text, again and again".to_owned(); 500];
+
+        let payload = encode(&items).unwrap();
+
+        assert!(payload.len() < 500, "{} bytes", payload.len());
+    }
+
+    #[test]
+    fn damage_is_detected() {
+        let mut payload = encode(&vec!["some text that is long enough to matter"; 50]).unwrap();
+        let middle = payload.len() / 2;
+        payload[middle] ^= 0x55;
+
+        let kind = |payload: &[u8]| decode::<String>(payload).unwrap_err().kind();
+        assert_eq!(kind(&payload), io::ErrorKind::InvalidData);
+        assert_eq!(kind(b"not zstd at all"), io::ErrorKind::InvalidData);
+        assert_eq!(
+            kind(&payload[..payload.len() / 3]),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn a_record_that_expands_past_the_limit_is_refused() {
+        // Small on disk, large once decompressed.
+        let items = vec!["a".repeat(1000); 100];
+        let payload = encode(&items).unwrap();
+        assert!(payload.len() < 1000);
+        let expanded = 100 * (1000 + 3) as u64;
+
+        let (decoded, size) = decode_within::<String>(&payload, expanded).unwrap();
+        assert_eq!((decoded, size), (items, expanded));
+        let error = decode_within::<String>(&payload, expanded - 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("decoding limit"), "{error}");
+    }
+
+    #[test]
+    fn a_record_compressed_with_a_larger_window_than_ours_is_refused() {
+        // What another tool, or someone with a purpose, might write: a
+        // window of 128 MiB, which a reader would have to allocate.
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), LEVEL).unwrap();
+        encoder
+            .set_parameter(zstd::zstd_safe::CParameter::WindowLog(27))
+            .unwrap();
+        encoder.write_all(b"\"text\"\n").unwrap();
+        let payload = encoder.finish().unwrap();
+
+        let error = decode::<String>(&payload).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn items_of_the_wrong_shape_are_invalid_data() {
+        let payload = encode(&["text"]).unwrap();
+
+        let error = decode::<u32>(&payload).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+}
