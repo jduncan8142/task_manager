@@ -610,16 +610,17 @@ fn the_cap_holds_within_an_hour_too() {
 }
 
 #[test]
-fn data_from_a_clock_that_was_ahead_does_not_outlive_the_cap() {
+fn data_from_a_clock_that_was_ahead_is_the_first_to_go_under_the_cap() {
     each_backend(|kind| {
         let dir = TempDir::new().unwrap();
         let mut config = config(&dir, kind);
+        // Room for about two of the snapshots written below.
         config.max_bytes = 500 << 10;
         let mut store = Store::open(config).unwrap();
         // A minute recorded while the clock was a year ahead.
         let ahead = T0 + 365 * 24 * HOUR;
         store.record(bulky(ahead + SECOND, 200 << 10)).unwrap();
-        for hour in 0..6 {
+        for hour in 0..3 {
             store
                 .record(bulky(T0 + hour * HOUR + SECOND, 200 << 10))
                 .unwrap();
@@ -627,13 +628,163 @@ fn data_from_a_clock_that_was_ahead_does_not_outlive_the_cap() {
         store.flush().unwrap();
 
         let reader = reader(&dir);
-        // What is being written survives; the stray record is not exempt.
-        let newest = reader.at(T0 + 5 * HOUR + 2 * SECOND).unwrap().unwrap();
-        assert_eq!(newest.resolution, Resolution::Full);
-        let stats = reader.stats().unwrap();
-        assert!(stats.full.records >= 1, "{stats:?}");
-        assert!(stats.disk_bytes <= (500 + 450) << 10, "{stats:?}");
+        // The stray snapshot went before any of the current ones did.
+        let stray = reader.at(ahead + 2 * SECOND).unwrap();
+        assert!(
+            stray.is_none_or(|point| point.resolution != Resolution::Full),
+            "the stray snapshot is still there"
+        );
+        for hour in 1..3 {
+            let point = reader.at(T0 + hour * HOUR + 2 * SECOND).unwrap().unwrap();
+            assert_eq!(point.resolution, Resolution::Full, "hour {hour}");
+        }
     });
+}
+
+#[test]
+fn a_clock_step_back_inside_an_hour_does_not_defeat_the_cap_or_hide_records() {
+    let dir = TempDir::new().unwrap();
+    let mut config = config(&dir, BackendKind::Segments);
+    config.max_bytes = 16 << 20;
+    let mut store = Store::open(config).unwrap();
+    let minute = |number: u64| T0 + number * 60 * SECOND + SECOND;
+    // Enough to roll over to new segment files within the hour...
+    for number in 40..46 {
+        store.record(bulky(minute(number), 3 << 20)).unwrap();
+    }
+    // ...then the clock is set back half an hour, and recording goes on.
+    for number in 5..35 {
+        store.record(bulky(minute(number), 3 << 20)).unwrap();
+    }
+    store.flush().unwrap();
+
+    let reader = reader(&dir);
+    let stats = reader.stats().unwrap();
+    // No single file grew past its size, so the cap could do its work.
+    assert!(stats.disk_bytes <= (16 + 12) << 20, "{stats:?}");
+    for segment in fs::read_dir(dir.path().join("history/full")).unwrap() {
+        let len = segment.unwrap().metadata().unwrap().len();
+        assert!(len <= 12 << 20, "a segment of {len} bytes");
+    }
+    // The latest minutes written are found in full, though the files they
+    // are in have names later than their times.
+    for number in [33, 34] {
+        let point = reader.at(minute(number) + SECOND).unwrap().unwrap();
+        assert_eq!(point.resolution, Resolution::Full, "minute {number}");
+        assert_eq!(point.snapshot.unwrap().taken_at_ms, minute(number));
+    }
+}
+
+#[test]
+fn a_clock_that_stands_still_does_not_grow_one_segment_without_bound() {
+    let dir = TempDir::new().unwrap();
+    let mut backend = open_backend(dir.path(), BackendKind::Segments, true).unwrap();
+    // Twenty records of 3 MiB, all claiming the same start.
+    for _ in 0..20 {
+        backend
+            .append(Tier::Full, T0 + SECOND, T0 + SECOND, &vec![7u8; 3 << 20])
+            .unwrap();
+    }
+
+    let mut files = 0;
+    for segment in fs::read_dir(dir.path().join("full")).unwrap() {
+        files += 1;
+        let len = segment.unwrap().metadata().unwrap().len();
+        assert!(len <= 9 << 20, "a segment of {len} bytes");
+    }
+    assert!(files >= 7, "{files} files");
+    assert_eq!(backend.stats(Tier::Full).unwrap().records, 20);
+    assert!(
+        backend
+            .latest_at(Tier::Full, T0 + 2 * SECOND)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn a_restart_into_a_full_segment_starts_a_new_one() {
+    let dir = TempDir::new().unwrap();
+    for round in 0..3u64 {
+        // A new writer each time, as after a restart.
+        let mut backend = open_backend(dir.path(), BackendKind::Segments, true).unwrap();
+        let start = T0 + round * 60 * SECOND;
+        backend
+            .append(
+                Tier::Full,
+                start,
+                start + SECOND,
+                &vec![round as u8; 7 << 20],
+            )
+            .unwrap();
+    }
+
+    let backend = open_backend(dir.path(), BackendKind::Segments, false).unwrap();
+    assert_eq!(fs::read_dir(dir.path().join("full")).unwrap().count(), 3);
+    assert_eq!(backend.stats(Tier::Full).unwrap().records, 3);
+    let latest = backend
+        .latest_at(Tier::Full, T0 + 90 * SECOND)
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.payload[0], 1);
+}
+
+#[test]
+fn each_tier_is_written_even_if_another_cannot_be() {
+    let dir = TempDir::new().unwrap();
+    let mut store = store(&dir, BackendKind::Segments);
+    // Where the snapshot files should go there is a plain file: nothing
+    // can be created below it, whoever tries.
+    let full = dir.path().join("history/full");
+    fs::remove_dir(&full).unwrap();
+    fs::write(&full, b"in the way").unwrap();
+    let mut snapshot = snapshot(T0 + SECOND);
+    snapshot.events.push(oom_kill(T0 + SECOND));
+    store.record(snapshot).unwrap();
+
+    let result = store.flush();
+
+    assert!(result.is_err());
+    // Put the directory back so that the history can be read.
+    fs::remove_file(&full).unwrap();
+    fs::create_dir(&full).unwrap();
+    let reader = reader(&dir);
+    let stats = reader.stats().unwrap();
+    assert_eq!(
+        (
+            stats.full.records,
+            stats.rollup.records,
+            stats.events.records
+        ),
+        (0, 1, 1)
+    );
+    let point = reader.at(T0 + 2 * SECOND).unwrap().unwrap();
+    assert_eq!(point.resolution, Resolution::Rollup);
+}
+
+#[test]
+fn a_frame_that_claims_more_than_a_record_may_hold_ends_the_segment() {
+    let dir = TempDir::new().unwrap();
+    let mut backend = open_backend(dir.path(), BackendKind::Segments, true).unwrap();
+    backend.append(Tier::Full, T0, T0, b"first").unwrap();
+    drop(backend);
+    // A header announcing a payload over the limit, with nothing behind it
+    // that a reader should try to allocate for.
+    let path = segment_path(&dir);
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let mut header = Vec::new();
+    header.extend_from_slice(b"TMS1");
+    header.extend_from_slice(&(T0 + 1).to_le_bytes());
+    header.extend_from_slice(&(T0 + 1).to_le_bytes());
+    header.extend_from_slice(&(backend::MAX_RECORD_BYTES as u32 + 1).to_le_bytes());
+    file.write_all(&header).unwrap();
+    drop(file);
+
+    let backend = open_backend(dir.path(), BackendKind::Segments, false).unwrap();
+
+    assert_eq!(backend.stats(Tier::Full).unwrap().records, 1);
+    let latest = backend.latest_at(Tier::Full, T0 + SECOND).unwrap().unwrap();
+    assert_eq!(latest.payload, b"first");
 }
 
 #[test]
@@ -651,6 +802,8 @@ fn a_minute_too_large_for_one_record_is_written_as_several() {
     let reader = reader(&dir);
     let stats = reader.stats().unwrap();
     assert!(stats.full.records >= 2, "{stats:?}");
+    // Each part of the minute has a summary of its own.
+    assert_eq!(stats.rollup.records, stats.full.records, "{stats:?}");
     for step in 0..5 {
         let at = T0 + step * 5 * SECOND;
         let point = reader.at(at).unwrap().unwrap();
@@ -865,6 +1018,83 @@ fn a_history_directory_that_is_a_symbolic_link_is_refused() {
         assert!(error.to_string().contains("symbolic link"), "{error}");
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     });
+}
+
+#[test]
+fn a_tier_directory_that_is_a_symbolic_link_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let history = dir.path().join("history");
+    fs::create_dir(&history).unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, history.join("full")).unwrap();
+
+    let error = Store::open(config(&dir, BackendKind::Segments))
+        .err()
+        .unwrap();
+
+    assert!(error.to_string().contains("not a directory"), "{error}");
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
+#[test]
+fn missing_directories_on_the_way_are_made_for_the_owner_only() {
+    let dir = TempDir::new().unwrap();
+
+    let _store = Store::open(Config::new(dir.path().join("a/b/history"))).unwrap();
+
+    for made in ["a", "a/b", "a/b/history"] {
+        assert_eq!(mode(&dir.path().join(made)), 0o700, "{made}");
+    }
+}
+
+#[test]
+fn a_link_to_nowhere_on_the_way_is_not_made_into_a_directory() {
+    let dir = TempDir::new().unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    std::os::unix::fs::symlink(&elsewhere, dir.path().join("a")).unwrap();
+
+    let result = Store::open(Config::new(dir.path().join("a/history")));
+
+    assert!(result.is_err());
+    assert!(!elsewhere.exists());
+}
+
+#[test]
+fn a_summary_stays_small_however_many_processes_and_cgroups_come_and_go() {
+    let mut summary = rollup::Summary::default();
+    for sample in 0..12u32 {
+        let mut snapshot = snapshot(T0 + u64::from(sample) * 5 * SECOND);
+        // Thousands that are new in every snapshot, each with a long
+        // command line, and one of each kind that is there throughout.
+        snapshot.processes = (0..3000u32)
+            .map(|n| {
+                let mut process = process(1_000_000 + sample * 3000 + n, Some(0.01), 4096);
+                process.cmdline = vec!["x".repeat(4000)];
+                process
+            })
+            .collect();
+        snapshot.processes.push(process(7, Some(0.9), 1 << 30));
+        snapshot.cgroups = (0..3000)
+            .map(|n| cgroup(&format!("/gone-{sample}-{n}"), Some(0.01), Some(4096)))
+            .collect();
+        snapshot
+            .cgroups
+            .push(cgroup("/steady", Some(0.8), Some(1 << 30)));
+        summary.add(&snapshot);
+
+        let (processes, texts, cgroups) = summary.held();
+        assert!(processes <= rollup::MAX_TRACKED, "{processes} processes");
+        assert!(texts <= 2 * rollup::TEXT_LEADERS, "{texts} command lines");
+        assert!(cgroups <= rollup::MAX_TRACKED, "{cgroups} cgroups");
+    }
+
+    // Who mattered over the window is still there, with all its samples.
+    let rollup = summary.finish().unwrap();
+    let steady = rollup.processes.iter().find(|p| p.pid == 7).unwrap();
+    assert_eq!(steady.samples, 12);
+    assert_eq!(steady.cmdline, ["proc7", "--flag"]);
+    assert!(rollup.cgroups.iter().any(|c| c.path == "/steady"));
 }
 
 #[test]

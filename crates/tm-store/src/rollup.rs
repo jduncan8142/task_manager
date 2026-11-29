@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Summarizes a window of snapshots into a [`Rollup`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tm_schema::{
     ByteStat, Pressure, PsiResource, Rollup, RollupCgroup, RollupPressure, RollupProcess,
@@ -10,6 +10,15 @@ use tm_schema::{
 
 /// How many entries each ranking (by CPU, by memory) contributes.
 pub const TOP: usize = 10;
+/// For how many leaders of each ranking the command line and cgroup are
+/// kept while a window is summarized. More than [`TOP`], because the
+/// leaders change as snapshots are added.
+pub(crate) const TEXT_LEADERS: usize = 4 * TOP;
+/// Most processes, and most cgroups, tracked while a window is summarized.
+/// Past this, those furthest from either ranking are forgotten, so that
+/// processes or cgroups that come and go by the thousand cannot make a
+/// summary grow.
+pub(crate) const MAX_TRACKED: usize = 4096;
 
 /// Summarizes `snapshots`. `None` if there are none.
 pub fn summarize(snapshots: &[Snapshot]) -> Option<Rollup> {
@@ -21,8 +30,9 @@ pub fn summarize(snapshots: &[Snapshot]) -> Option<Rollup> {
 }
 
 /// A rollup in the making. Snapshots are added one at a time, so the window
-/// they come from need not be held in memory; what is kept is about the
-/// size of one of them.
+/// they come from need not be held in memory. What is kept is bounded: a
+/// few numbers for each of at most [`MAX_TRACKED`] processes and cgroups,
+/// and the command lines of the current leaders only.
 #[derive(Default)]
 pub struct Summary {
     samples: u32,
@@ -37,8 +47,49 @@ pub struct Summary {
     swap_used: Bytes,
     pressure: [Ratios; 4],
     /// Keyed by pid and start time, so a reused pid is a different process.
-    processes: HashMap<(u32, u64), (RollupProcess, Rate)>,
+    processes: HashMap<ProcessKey, Tracked>,
+    /// Command line and cgroup of the processes that lead a ranking.
+    texts: HashMap<ProcessKey, (Vec<String>, Option<String>)>,
     cgroups: HashMap<String, (Rate, u64)>,
+}
+
+type ProcessKey = (u32, u64);
+
+/// What is remembered of a process while a window is summarized.
+#[derive(Default)]
+struct Tracked {
+    uid: u32,
+    name: String,
+    samples: u32,
+    cpu: Rate,
+    rss_max: u64,
+}
+
+/// The processes that are among the `count` leaders by mean CPU use or by
+/// largest memory.
+fn leading_processes(
+    processes: &HashMap<ProcessKey, Tracked>,
+    count: usize,
+) -> HashSet<ProcessKey> {
+    let by_cpu = processes.iter().map(|(key, t)| (*key, t.cpu.mean()));
+    let by_memory = processes.iter().map(|(key, t)| (*key, t.rss_max));
+    leaders(by_cpu.collect(), count)
+        .chain(leaders(by_memory.collect(), count))
+        .collect()
+}
+
+/// The `count` leaders by `rank` among `entries`, in no particular order.
+fn leaders<K: Copy, R: PartialOrd>(
+    mut entries: Vec<(K, R)>,
+    count: usize,
+) -> impl Iterator<Item = K> {
+    if entries.len() > count {
+        let descending =
+            |a: &(K, R), b: &(K, R)| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal);
+        entries.select_nth_unstable_by(count, descending);
+        entries.truncate(count);
+    }
+    entries.into_iter().map(|(key, _)| key)
 }
 
 impl Summary {
@@ -81,33 +132,34 @@ impl Summary {
         }
 
         for process in &snapshot.processes {
-            let (entry, cpu) = self
+            let tracked = self
                 .processes
                 .entry((process.pid, process.start_ticks))
-                .or_insert_with(|| {
-                    let entry = RollupProcess {
-                        pid: process.pid,
-                        start_ticks: process.start_ticks,
-                        uid: process.uid,
-                        name: String::new(),
-                        cmdline: Vec::new(),
-                        cgroup: None,
-                        samples: 0,
-                        cpu_avg: 0.0,
-                        cpu_max: 0.0,
-                        rss_max: 0,
-                    };
-                    (entry, Rate::default())
-                });
+                .or_default();
             // Identity fields keep the last value seen in the window.
-            entry.uid = process.uid;
-            entry.name.clone_from(&process.name);
-            entry.cmdline.clone_from(&process.cmdline);
-            entry.cgroup.clone_from(&process.cgroup);
-            entry.samples = entry.samples.saturating_add(1);
-            entry.rss_max = entry.rss_max.max(process.rss);
-            cpu.add(process.cpu);
+            tracked.uid = process.uid;
+            tracked.name.clone_from(&process.name);
+            tracked.samples = tracked.samples.saturating_add(1);
+            tracked.rss_max = tracked.rss_max.max(process.rss);
+            tracked.cpu.add(process.cpu);
         }
+        // Who leads either ranking now. Everyone else is forgotten if
+        // there are too many, and only the leaders' text is kept.
+        if self.processes.len() > MAX_TRACKED {
+            let keep = leading_processes(&self.processes, MAX_TRACKED / 4);
+            self.processes.retain(|key, _| keep.contains(key));
+        }
+        let leading = leading_processes(&self.processes, TEXT_LEADERS);
+        self.texts.retain(|key, _| leading.contains(key));
+        for process in &snapshot.processes {
+            let key = (process.pid, process.start_ticks);
+            if leading.contains(&key) {
+                let (cmdline, cgroup) = self.texts.entry(key).or_default();
+                cmdline.clone_from(&process.cmdline);
+                cgroup.clone_from(&process.cgroup);
+            }
+        }
+
         for cgroup in &snapshot.cgroups {
             if cgroup.path == "/" {
                 continue;
@@ -120,6 +172,27 @@ impl Summary {
             cpu.add(cgroup.cpu);
             *memory_max = (*memory_max).max(cgroup.memory_current.unwrap_or(0));
         }
+        if self.cgroups.len() > MAX_TRACKED {
+            let by_cpu = self
+                .cgroups
+                .iter()
+                .map(|(path, (cpu, _))| (path, cpu.mean()));
+            let by_memory = self
+                .cgroups
+                .iter()
+                .map(|(path, (_, memory))| (path, *memory));
+            let keep: HashSet<String> = leaders(by_cpu.collect(), MAX_TRACKED / 4)
+                .chain(leaders(by_memory.collect(), MAX_TRACKED / 4))
+                .cloned()
+                .collect();
+            self.cgroups.retain(|path, _| keep.contains(path));
+        }
+    }
+
+    /// How many processes, command lines and cgroups are held.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> (usize, usize, usize) {
+        (self.processes.len(), self.texts.len(), self.cgroups.len())
     }
 
     /// When the first and the last snapshot added were taken.
@@ -130,10 +203,23 @@ impl Summary {
     /// The rollup of everything added. `None` if nothing was.
     pub fn finish(self) -> Option<Rollup> {
         let [cpu, memory, io, irq] = self.pressure.map(|ratios| ratios.stat());
-        let processes = self.processes.into_values().map(|(mut entry, cpu)| {
-            entry.cpu_avg = cpu.avg();
-            entry.cpu_max = cpu.max;
-            entry
+        let mut texts = self.texts;
+        let processes = self.processes.into_iter().map(|(key, tracked)| {
+            // A process that came to lead only after it was last seen has
+            // no text; that takes a contrived window.
+            let (cmdline, cgroup) = texts.remove(&key).unwrap_or_default();
+            RollupProcess {
+                pid: key.0,
+                start_ticks: key.1,
+                uid: tracked.uid,
+                name: tracked.name,
+                cmdline,
+                cgroup,
+                samples: tracked.samples,
+                cpu_avg: tracked.cpu.avg(),
+                cpu_max: tracked.cpu.max,
+                rss_max: tracked.rss_max,
+            }
         });
         let cgroups = self
             .cgroups
@@ -264,12 +350,17 @@ impl Rate {
         }
     }
 
-    fn avg(&self) -> f64 {
+    /// The mean so far, for ranking.
+    fn mean(&self) -> f64 {
         if self.count == 0 {
             0.0
         } else {
-            round_ratio(self.sum / f64::from(self.count))
+            self.sum / f64::from(self.count)
         }
+    }
+
+    fn avg(&self) -> f64 {
+        round_ratio(self.mean())
     }
 }
 

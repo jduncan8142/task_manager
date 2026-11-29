@@ -45,7 +45,8 @@ MemoryDenyWriteExecute=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 RestrictNamespaces=yes
-# It opens no sockets at all; this leaves the local kind for libraries.
+# It listens on nothing and connects to nothing. Its one pair of local
+# sockets is how a stop signal wakes it.
 RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service

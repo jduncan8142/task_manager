@@ -7,7 +7,8 @@ command-line length and about OOM kills seen first in a child.
 ## Context
 
 Once the core records history (ADR [0003](0003-history.md)) it runs for
-days and keeps a minute of snapshots in memory. The third review round of
+days, under a memory limit if it runs from the shipped unit. The third
+review round of
 phase 1 measured what local users can make that cost without doing
 anything forbidden: 400 processes sharing one 256 KiB command line took a
 sample from 0.04 s to 4.6 s of CPU, and 2,000 processes with 37 KB of
@@ -25,24 +26,51 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    start is the useful part.
 2. **A sample reads at most 8 MiB of command lines, and a snapshot holds
    at most that** (one option of the sampler). Reading and redacting are
-   what a long command line costs, and both stop at the budget. A process
-   whose command line could not be read keeps the one last read for it, or
-   shows an ellipsis if there is none, and is first in line at the next
-   sample, so that processes which force a re-read every time cannot
-   starve the rest. If the command lines known do not fit a snapshot, the
+   what a long command line costs, and both stop at the budget. No more
+   than 16 KiB of one command line is read, four times what is kept of
+   one, so a single process cannot use much of the budget; an argument the
+   read stopped inside of is shown as an ellipsis, since half a secret is
+   not recognised as one. A process whose command line could not be read
+   shows the one last read for it under the same name (after an `exec` the
+   old arguments would be wrong), or an ellipsis if there is none. Those
+   waiting are read first at the next sample, the longest wait first, and
+   a process that makes itself new again by renaming itself goes to the
+   end of the line, so processes that force a re-read every time cannot
+   starve the rest. In a snapshot the budget counts a command line as it
+   is written, in JSON (a control character takes six bytes there), plus
+   48 bytes for each argument, which is about what an argument costs in
+   memory however short it is. If the command lines known do not fit, the
    longest are shortened until they do: whoever has the most to say gives
    way first. The same holds for what is remembered between samples.
-   Either way the `proc` collector's status says the list is incomplete. A
-   machine's command lines normally total well under 100 KB, and only a
-   twelfth are re-read per sample, so none of this happens in ordinary
-   use. Worst case, redaction then costs about half a second per sample.
+   Whenever a command line shown is not a fresh and whole one for any of
+   these reasons, the `proc` collector's status says the list is
+   incomplete. A machine's command lines normally total well under 100 KB,
+   and only a twelfth are re-read per sample, so none of this happens in
+   ordinary use. Worst case, a sample that uses the whole budget cost 0.4
+   to 0.55 s of CPU when the first review round of phase 2 measured it.
 3. **Cgroup names are bounded too**, because whoever may make cgroups
    chooses them: the cgroup list of a snapshot holds at most 4 MiB of
    paths (the walk stops there and says so, as it does at its other
    limits), and the cgroup names of all processes together at most 1 MiB
    (the longest are left out first; a name cut short would be another
-   cgroup's).
-4. **OOM kills are settled from the leaves up.** What is known to have
+   cgroup's). A cgroup's children are listed only as far as there is room
+   left for them, so one cgroup with a million children costs no more
+   than the limit.
+4. **A snapshot holds at most 32,768 processes and 20,000 cgroups** (two
+   options of the sampler). Each costs a few hundred bytes however little
+   it says, and whoever may start processes or make cgroups decides how
+   many there are. Past the limit the processes with the lowest pids and
+   the cgroups nearest the root are kept, and the collector's status says
+   the list is incomplete. Ordinary machines have hundreds to a few
+   thousand of each.
+5. **A rollup in the making is bounded as well.** It follows at most
+   4,096 processes and as many cgroups; when there are more, those that
+   lead by CPU or by memory so far stay and the rest are forgotten, and
+   command lines are held only for the 40 leaders of each ranking. On a
+   machine that turns over more processes in a minute than that, a
+   process that would have made the top ten only by its last samples can
+   be missed.
+6. **OOM kills are settled from the leaves up.** What is known to have
    happened below a cgroup (its children's kills, and what they in turn
    know) is passed to its parent, and a cgroup owes its parent's view only
    until the next reading. A kill seen first in a grandchild is therefore
@@ -50,18 +78,20 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
    up (non-hierarchical counters) does not swallow a later kill, and a
    cgroup whose children could not be listed marks the tree incomplete, so
    that those children are not taken for new when they reappear.
-5. **A token in the place of a user is a secret.** In a URL or after `-u`,
+7. **A token in the place of a user is a secret.** In a URL or after `-u`,
    when the password is empty or a placeholder (`x`, `x-oauth-basic`), the
    user part is masked instead; `-u :token` masks the token.
 
 ## Not done
 
-- A ceiling on the number of processes or cgroups in a snapshot. Each
-  costs a few hundred bytes besides its text, so a machine with tens of
-  thousands of them makes snapshots of several megabytes, and the recorder
-  holds one at a time plus a summary of about the same size. A user who
-  can start that many processes can cost the recorder tens of megabytes;
-  the shipped unit caps it at 256 MB.
+- Making the limits small enough to be invisible. A local user who
+  starts tens of thousands of processes or makes that many cgroups still
+  costs the recorder memory: with 40,000 processes and 25,000 cgroups
+  made up for the purpose, long command lines, everything new at every
+  sample, recording peaked between 105 and 135 MB (release build, Rust
+  1.100, `crates/tmcore/tests/footprint.rs`, which says how to run it),
+  against 8 MB for a made-up desktop. The shipped unit allows 256 MB.
+  This was measured in a test process, not yet under the unit's limit.
 - Remembering the redaction of identical command lines. With the budget in
   place it would only save CPU in the benign case of many identical
   workers, which is already cheap.

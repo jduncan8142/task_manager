@@ -110,7 +110,7 @@ Non-systemd and container hosts: `systemd`/`journal` collectors report unavailab
 
 ## 6. History and export
 
-- Local store: full-resolution tier for 24h, 1-minute rollup tier for 7d, discrete events (OOM kills, unit failures, PSI threshold crossings) kept for the rollup window. All limits configurable, with a disk cap that the store enforces by trimming oldest data, full detail before summaries. Trimming is by segment and the newest segment of each tier stays, so the cap has a floor (16 MiB is the smallest accepted).
+- Local store: full-resolution tier for 24h, 1-minute rollup tier for 7d, discrete events (OOM kills, unit failures, PSI threshold crossings) kept for the rollup window. All limits configurable, with a disk cap that the store enforces by trimming oldest data, full detail before summaries. Trimming is by segment and the segment being written in each tier stays, so the cap has a floor (64 MiB is the smallest accepted).
 - Files are owner-only (0600); they contain command lines.
 - Export (C9), user-configured, off by default. The records server is an existing TSDB outside this project, so core is only ever a client:
   - **Push sinks**, one cargo feature each behind a common sink trait. Candidates: Prometheus remote-write, OTLP, InfluxDB line protocol. The first sink is whichever the server in use speaks (open question 1).

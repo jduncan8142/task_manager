@@ -22,6 +22,21 @@ pub trait Source {
     /// Names of the subdirectories of `path`, in no particular order.
     fn dirs(&self, path: &str) -> io::Result<Vec<String>>;
 
+    /// The first `limit` bytes of a file, for when no more will be used.
+    fn read_up_to(&self, path: &str, limit: usize) -> io::Result<Vec<u8>> {
+        let mut content = self.read(path)?;
+        content.truncate(limit);
+        Ok(content)
+    }
+
+    /// At most `limit` of the subdirectories of `path`, whichever come
+    /// first, for when a directory may hold more than is wanted.
+    fn dirs_up_to(&self, path: &str, limit: usize) -> io::Result<Vec<String>> {
+        let mut names = self.dirs(path)?;
+        names.truncate(limit);
+        Ok(names)
+    }
+
     /// Reads a file as text, replacing invalid UTF-8.
     fn read_text(&self, path: &str) -> io::Result<String> {
         Ok(String::from_utf8_lossy(&self.read(path)?).into_owned())
@@ -76,17 +91,30 @@ impl Default for LocalFs {
 
 impl Source for LocalFs {
     fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        self.read_up_to(path, MAX_FILE_BYTES)
+    }
+
+    fn read_up_to(&self, path: &str, limit: usize) -> io::Result<Vec<u8>> {
         let file = fs::File::open(self.locate(path)?)?;
         // Sized so that a typical kernel file arrives in one read call;
         // starting empty costs two extra system calls per file.
         let mut content = Vec::with_capacity(4096);
-        file.take(MAX_FILE_BYTES as u64).read_to_end(&mut content)?;
+        let limit = limit.min(MAX_FILE_BYTES);
+        file.take(limit as u64).read_to_end(&mut content)?;
         Ok(content)
     }
 
     fn dirs(&self, path: &str) -> io::Result<Vec<String>> {
+        self.dirs_up_to(path, usize::MAX)
+    }
+
+    fn dirs_up_to(&self, path: &str, limit: usize) -> io::Result<Vec<String>> {
         let mut names = Vec::new();
         for entry in fs::read_dir(self.locate(path)?)? {
+            if names.len() >= limit {
+                // Stop reading the directory: it may have any number more.
+                break;
+            }
             let entry = entry?;
             // Links to directories are not listed, so a walk stays in the
             // tree it started in.
@@ -195,6 +223,20 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{path}");
             assert!(source.dirs(path).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn listings_and_reads_stop_at_a_given_limit() {
+        let source = LocalFs::new();
+        // /proc has many directories and its files generate on reading.
+        assert_eq!(source.dirs_up_to("proc", 3).unwrap().len(), 3);
+        assert!(source.dirs_up_to("proc", 0).unwrap().is_empty());
+        assert_eq!(source.read_up_to("proc/self/stat", 5).unwrap().len(), 5);
+
+        let mut memory = MemSource::default();
+        memory.insert("a/1/x", "one").insert("a/2/x", "two");
+        assert_eq!(memory.dirs_up_to("a", 1).unwrap(), ["1"]);
+        assert_eq!(memory.read_up_to("a/1/x", 2).unwrap(), b"on");
     }
 
     #[test]

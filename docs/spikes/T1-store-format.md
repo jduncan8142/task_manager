@@ -10,20 +10,22 @@ same records (a zstd-compressed minute of JSON, see
 [ADR 0003](../adr/0003-history.md)) and pass the same tests.
 
 - **segments** (default): append-only files, one per hour of snapshots, one
-  per day of rollups and of events. No dependency beyond zstd.
+  per day of rollups and of events, or less: a new file is started at
+  8 MiB. No dependency beyond zstd.
 - **sqlite**: one SQLite database in WAL mode, a row per record. Behind the
   `sqlite` cargo feature.
 
 ## What is known so far
 
-Short smoke runs (150 s each, 5 s interval, dev workstation, about 580
-processes and 176 cgroups, release build, `scripts/footprint.sh`):
+Short smoke runs (130 s each, 5 s interval, dev workstation, about 580
+processes and 176 cgroups, release build, `scripts/footprint.sh`; the
+second set in [T2](T2-footprint.md)):
 
 | | no history | segments | sqlite |
 |---|---|---|---|
 | CPU, share of one core | 0.78% | 0.62% | 0.66% |
 | Memory (RSS) | 4.2 MB | 8.9 MB | 11.6 MB |
-| Binary size (stripped release) | | 2.0 MB | 4.1 MB |
+| Binary size (stripped release, Rust 1.100) | | 2.2 MB | 4.3 MB |
 | `query --at` (1 and 2 minutes ago) | | about 10 ms | about 10 ms |
 
 Both wrote about 6 KB per snapshot and 3.6 KB per one-minute rollup, which
@@ -52,9 +54,12 @@ and query latency over a day of data is not measured at all.
    cannot show either: a segment file goes only once everything in it is
    over 24 hours old, so the snapshot tier first shrinks at about 25 hours,
    and at an estimated 140 MB the 512 MiB cap is never reached. So either
-   the run lasts at least 27 hours, or (better, and it can run alongside)
-   a second pair of recorders uses `--keep-full-hours 1` and a cap small
-   enough to bite, such as `--max-mb 16`.
+   the run lasts at least 27 hours, or (better, and they can run
+   alongside) more recorders show one thing each: a pair with
+   `--keep-full-hours 1` for retention, which then keeps too little to
+   reach any cap, and a pair with `--max-mb 64`, the smallest accepted,
+   for the cap, which at the estimated 100 MB a day of snapshots is
+   reached after about 15 hours.
 5. Behaviour across suspend and resume, and across a recorder restart.
 
 ## How it could be run

@@ -276,6 +276,20 @@ pub fn cmdline(bytes: &[u8]) -> Vec<String> {
     args
 }
 
+/// How many bytes `text` takes inside a JSON string as this project writes
+/// it: a quote, a backslash and the common control characters take two,
+/// other control characters six. Limits on text are counted this way, so
+/// that they bound what a snapshot takes once written.
+pub fn json_bytes(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\n' | b'\t' | b'\r' | 0x08 | 0x0c => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
+}
+
 /// Clips each argument to [`MAX_ARG_CHARS`] and the command line as a whole
 /// to [`MAX_CMDLINE_BYTES`], marking each cut with an ellipsis.
 pub fn clip_args(args: &mut Vec<String>) {
@@ -285,7 +299,7 @@ pub fn clip_args(args: &mut Vec<String>) {
         if arg.chars().nth(MAX_ARG_CHARS).is_some() {
             *arg = clip(arg, MAX_ARG_CHARS);
         }
-        total += arg.len();
+        total += json_bytes(arg);
         if total > MAX_CMDLINE_BYTES {
             // This argument goes too; the first always stays.
             args.truncate(index.max(1));
@@ -598,6 +612,33 @@ full avg10=5.00 avg60=0.00 avg300=0.00 total=789
         clip_args(&mut args);
         assert_eq!(args[0].chars().count(), MAX_ARG_CHARS + 1);
         assert!(args[0].ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn text_is_measured_as_json_will_write_it() {
+        for text in [
+            "",
+            "plain",
+            "é 名",
+            "a\"b\\c",
+            "l1\nl2\tx\r",
+            "\u{1}\u{1f}\u{7f}",
+        ] {
+            let written = serde_json::to_string(text).unwrap();
+            assert_eq!(json_bytes(text), written.len() - 2, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn control_characters_count_for_what_they_take_when_written() {
+        // 700 control characters are 4,200 bytes of JSON: past the limit,
+        // though only 700 bytes long.
+        let mut args = vec!["x".to_owned(), "\u{1}".repeat(350), "\u{1}".repeat(350)];
+
+        clip_args(&mut args);
+
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[2], "\u{2026}");
     }
 
     #[test]

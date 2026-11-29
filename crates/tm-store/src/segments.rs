@@ -9,8 +9,11 @@
 //! payload. Records are only ever appended, and old data is removed a whole
 //! segment at a time, so nothing is rewritten in place.
 //!
-//! A segment is named after the time its first record starts (the first
-//! one of an hour or day, after the start of that hour or day).
+//! A segment's name is a time within the hour or day its records start in:
+//! the start of that hour or day for the first segment, and for a later
+//! one the start of its first record, or just after the name before it if
+//! the clock has not moved on. Within an hour or day, names say in which
+//! order segments were begun; they are not a bound on the times inside.
 //!
 //! A reader may run while a writer appends and removes. It sees whole
 //! frames; a frame that is cut short (the writer was mid-append, or the
@@ -23,7 +26,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::backend::{Backend, MAX_RECORD_BYTES, Record, Tier, TierStats};
@@ -32,8 +35,10 @@ const MAGIC: [u8; 4] = *b"TMS1";
 const HEADER_LEN: u64 = 24;
 const HOUR_MS: u64 = 3_600_000;
 const DAY_MS: u64 = 24 * HOUR_MS;
-/// No record covers more time than this. The store writes one a minute.
-const LONGEST_RECORD_MS: u64 = 5 * 60_000;
+/// No record covers more time than this: a minute of snapshots, and for a
+/// rollup one sampling interval before that, which `tmcore` keeps to five
+/// minutes at most.
+const LONGEST_RECORD_MS: u64 = 6 * 60_000;
 /// A segment that has reached this size gets no more records. What the
 /// size cap cannot remove is the segment being written, so this, plus one
 /// record, is how far each tier can overshoot it.
@@ -43,6 +48,9 @@ pub struct Segments {
     dir: PathBuf,
     /// The segment being appended to in each tier, by its name.
     open: [Option<(u64, File)>; 3],
+    /// Where the record last appended to each tier starts: "now", as far
+    /// as this writer knows.
+    last_start: [Option<u64>; 3],
 }
 
 /// Where one record sits inside a segment file.
@@ -68,15 +76,28 @@ impl Segments {
     pub fn open(dir: &Path, create: bool) -> io::Result<Self> {
         if create {
             for tier in Tier::ALL {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(dir.join(tier.name()))?;
+                let path = dir.join(tier.name());
+                match fs::DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+                // Not followed if it is a link: the records would then go
+                // wherever it points.
+                let found = fs::symlink_metadata(&path)?;
+                if !found.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} is not a directory", path.display()),
+                    ));
+                }
+                crate::ours_alone(&found, &path)?;
             }
         }
         Ok(Self {
             dir: dir.to_owned(),
             open: [None, None, None],
+            last_start: [None; 3],
         })
     }
 
@@ -199,15 +220,18 @@ impl Segments {
             .into_iter()
             .rfind(|(name, _)| Self::group_end(tier, *name) == group_end);
         let name = match newest {
-            // Never a name earlier than an existing one: after a clock step
-            // back, the record joins the segment that is there.
             Some((name, path)) => {
                 let has_room =
                     or_gone(fs::metadata(&path).map(|file| file.len()))? + frame_len <= ROLL_BYTES;
-                if has_room || name >= start_ms {
+                // A new segment is named after its first record, or just
+                // after the newest if the clock has not moved past that
+                // (it was set back, or stands still). Only at the very end
+                // of the hour or day is there no name left to give.
+                let next = start_ms.max(name.saturating_add(1));
+                if has_room || next >= group_end {
                     name
                 } else {
-                    start_ms
+                    next
                 }
             }
             None => group_end - Self::span_ms(tier),
@@ -219,14 +243,7 @@ impl Segments {
             .mode(0o600)
             .custom_flags(crate::NOFOLLOW)
             .open(&path)?;
-        // Inside a directory that is ours alone this cannot happen; if the
-        // directory was not always ours, a file may have been left in it.
-        if file.metadata()?.uid() != rustix::process::geteuid().as_raw() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{} belongs to another user", path.display()),
-            ));
-        }
+        crate::ours_alone(&file.metadata()?, &path)?;
         // A crash can leave half a frame at the end. Readers stop at it,
         // so anything appended after it would be invisible: cut it off.
         let (_, valid_len) = Self::scan(&path)?;
@@ -275,22 +292,40 @@ impl Backend for Segments {
         frame.extend_from_slice(&end_ms.to_le_bytes());
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         frame.extend_from_slice(payload);
-        file.write_all(&frame)?;
-        file.sync_data()
+        let written = file.write_all(&frame).and_then(|()| file.sync_data());
+        if written.is_err() {
+            // Part of a frame may be in the file. Opening it afresh next
+            // time cuts that off; appending after it would hide what
+            // follows from readers.
+            self.open[slot] = None;
+        }
+        self.last_start[slot] = Some(start_ms);
+        written
     }
 
     fn latest_at(&self, tier: Tier, at_ms: u64) -> io::Result<Option<Record>> {
-        for (name, path) in self.segments(tier)?.iter().rev() {
-            if *name > at_ms {
+        let span = Self::span_ms(tier);
+        let segments = self.segments(tier)?;
+        // The hour or day a segment belongs to says when its records start;
+        // its name within that does not (see the module documentation). So
+        // go back group by group, and look through all of a group.
+        for group in segments.chunk_by(|a, b| a.0 / span == b.0 / span).rev() {
+            if group[0].0 / span * span > at_ms {
                 continue;
             }
-            let frames = Self::frames(path)?;
-            let latest = frames
-                .iter()
-                .filter(|frame| frame.start_ms <= at_ms)
-                .max_by_key(|frame| frame.start_ms);
-            if let Some(frame) = latest
-                && let Some(record) = Self::read(path, frame)?
+            let mut latest: Option<(&Path, Frame)> = None;
+            for (_, path) in group {
+                for frame in Self::frames(path)? {
+                    let later = latest
+                        .as_ref()
+                        .is_none_or(|(_, found)| frame.start_ms >= found.start_ms);
+                    if frame.start_ms <= at_ms && later {
+                        latest = Some((path, frame));
+                    }
+                }
+            }
+            if let Some((path, frame)) = latest
+                && let Some(record) = Self::read(path, &frame)?
             {
                 return Ok(Some(record));
             }
@@ -299,12 +334,13 @@ impl Backend for Segments {
     }
 
     fn range(&self, tier: Tier, from_ms: u64, to_ms: u64) -> io::Result<Vec<Record>> {
+        let span = Self::span_ms(tier);
         let mut records = Vec::new();
         for (name, path) in self.segments(tier)? {
             // Records start within the segment's hour or day and may end a
             // little after it.
             let ends_by = Self::group_end(tier, name).saturating_add(LONGEST_RECORD_MS);
-            if name > to_ms || ends_by <= from_ms {
+            if name / span * span > to_ms || ends_by <= from_ms {
                 continue;
             }
             for frame in Self::frames(&path)? {
@@ -331,15 +367,21 @@ impl Backend for Segments {
     }
 
     fn drop_oldest(&mut self, tier: Tier) -> io::Result<bool> {
+        let slot = Self::slot(tier);
+        let span = Self::span_ms(tier);
         let segments = self.segments(tier)?;
-        // The segment being written stays, whatever its name says about
-        // its age (a clock that was ahead leaves names from the future).
-        // Before anything is written, the newest stands in for it.
-        let kept = match &self.open[Self::slot(tier)] {
+        // The segment being written stays. Before anything is written, the
+        // newest stands in for it.
+        let kept = match &self.open[slot] {
             Some((name, _)) => Some(*name),
             None => segments.last().map(|(name, _)| *name),
         };
-        match segments.iter().find(|(name, _)| Some(*name) != kept) {
+        let mut removable = segments.iter().filter(|(name, _)| Some(*name) != kept);
+        // First to go is anything from an hour or day that has not begun
+        // yet: what a clock that was ahead left behind. Then the oldest.
+        let stray = self.last_start[slot]
+            .and_then(|now| removable.clone().find(|(name, _)| name / span * span > now));
+        match stray.or_else(|| removable.next()) {
             Some((name, path)) => {
                 self.remove(tier, *name, path)?;
                 Ok(true)

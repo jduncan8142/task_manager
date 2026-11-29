@@ -32,7 +32,7 @@ Options for query:
   --state-dir <DIR>     With --at: where the history is
 
 Options for run:
-  --interval <SECS>         Time between snapshots (1-3600, default 5)
+  --interval <SECS>         Time between snapshots (1-300, default 5)
   --jsonl                   Also print one snapshot per line
   --no-store                Do not record history (needs --jsonl)
   --no-redact               Do not mask secret-looking command-line
@@ -43,7 +43,8 @@ Options for run:
                             (default 24; up to an hour more)
   --keep-rollup-days <N>    How long one-minute summaries and events are
                             kept at least (default 7; up to a day more)
-  --max-mb <N>              Disk space the history may use (default 512)
+  --max-mb <N>              Disk space the history may use (64 or more,
+                            default 512)
 
 Options for events:
   --since <WHEN>        Oldest event wanted (default: all that are kept)
@@ -212,7 +213,7 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
         }
         match arg {
             Long("interval") => {
-                interval = Duration::from_secs(number(&mut parser, "--interval", 1, 3600)?);
+                interval = Duration::from_secs(number(&mut parser, "--interval", 1, 300)?);
             }
             Long("jsonl") => jsonl = true,
             Long("no-store") => no_store = true,
@@ -228,7 +229,7 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
                 store.keep_rollup = Duration::from_secs(days * 86_400);
             }
             Long("max-mb") => {
-                store.max_bytes = number(&mut parser, "--max-mb", 16, 1_048_576)? << 20;
+                store.max_bytes = number(&mut parser, "--max-mb", 64, 1_048_576)? << 20;
             }
             Short('h') | Long("help") => return Ok(Command::Help),
             other => return Err(other.unexpected()),
@@ -575,17 +576,17 @@ mod tests {
             &["query", "--interval-ms", "soon"],
             &["query", "--interval-ms"],
             &["run", "--interval", "0"],
-            &["run", "--interval", "3601"],
+            &["run", "--interval", "301"],
             &["run", "--interval", "18446744073709551616"],
             &["run", "--keep-full-hours", "0"],
             &["run", "--keep-rollup-days", "3651"],
-            &["run", "--max-mb", "15"],
+            &["run", "--max-mb", "63"],
             &["run", "--max-mb", "1048577"],
         ] {
             assert!(parse_args(args).is_err(), "{args:?} should be rejected");
         }
         assert!(parse_args(&["query", "--interval-ms", "50"]).is_ok());
-        assert!(parse_args(&["run", "--interval", "3600"]).is_ok());
+        assert!(parse_args(&["run", "--interval", "300"]).is_ok());
         assert!(parse_args(&["run", "--max-mb", "1048576"]).is_ok());
     }
 

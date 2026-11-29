@@ -44,6 +44,7 @@ See PLAN.md for design and phase exit criteria. Check items off as they complete
 - [ ] Phase 2 PR through the review gate and merged
 - [ ] Store format spike (T1): 24h run with both formats, then decide and remove the loser (docs/spikes/T1-store-format.md). If SQLite goes, the minimum Rust version can go back to 1.88.
 - [ ] 24h recording shown to stay within the disk cap (phase exit criterion)
+- [x] Limits on what a crowded machine can cost the recorder: processes and cgroups per snapshot, rollup in the making, command-line reads (ADR 0004); measured with `crates/tmcore/tests/footprint.rs`
 - [x] Compress and summarize snapshots as they arrive instead of buffering a minute in memory (recorder uses about 9 MB, 4 MB without history)
 
 ## Phase 3 — API + remote

@@ -2,8 +2,9 @@
 //! Runs the built `tmcore` binary and checks its command-line contract.
 
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
@@ -301,6 +302,38 @@ fn a_closed_terminal_or_a_quit_also_writes_out_the_unfinished_minute() {
         assert!(report.status.success(), "{signal}: {}", stderr(&report));
         let report: serde_json::Value = serde_json::from_str(&stdout(&report)).unwrap();
         assert!(report["full"]["records"].as_u64().unwrap() >= 1, "{signal}");
+    }
+}
+
+#[test]
+fn a_recorder_that_cannot_write_out_its_last_minute_does_not_exit_cleanly() {
+    let state = TempDir::new().unwrap();
+    let mut recording = recorder(state.path());
+    std::thread::sleep(Duration::from_millis(1600));
+    // Snapshots can no longer be written. As root that stops nothing, and
+    // if a minute happened to end in the meantime the file is open
+    // already: in both cases there is nothing to see.
+    let full = state.path().join("history/full");
+    let untouched = std::fs::read_dir(&full).unwrap().count() == 0;
+    let read_only = std::fs::Permissions::from_mode(0o500);
+    std::fs::set_permissions(&full, read_only).unwrap();
+    let blocked = std::fs::File::create(full.join("probe")).is_err();
+
+    terminate(&recording);
+    let status = recording.wait().unwrap();
+    let mut said = String::new();
+    recording
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut said)
+        .unwrap();
+
+    let writable = std::fs::Permissions::from_mode(0o700);
+    std::fs::set_permissions(&full, writable).unwrap();
+    if blocked && untouched {
+        assert!(!status.success(), "{status}");
+        assert!(said.contains("denied"), "{said}");
     }
 }
 

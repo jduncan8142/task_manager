@@ -33,14 +33,19 @@ on-disk format to a spike.
    record becomes several, and a single snapshot larger than that is not
    kept in full (its summary and events are). A reader refuses a record
    over 64 MiB, one that decompresses to more than 256 MiB, and one whose
-   compression window is larger than this writer uses.
+   compression window is over 16 MiB (this writer's is 2 MiB).
 3. **Two backends behind one trait, until T1 decides.** `segments`
    (default): append-only files. A file holds an hour of snapshots, or a
    day of rollups or of events, or less: a new one is started at 8 MiB, so
    that old data can always be removed in small pieces. Old data is removed
-   a whole file at a time and nothing is rewritten in place. `sqlite`: one
+   a whole file at a time and nothing is rewritten in place. A file's name
+   says which hour or day its records start in and in what order the files
+   of that hour or day were begun, no more: readers look through all the
+   files of an hour or day, so records written after the clock stepped
+   back are found like any others. `sqlite`: one
    database in WAL mode, built only with the `sqlite` cargo feature because
-   it adds about 2 MB to the binary (2.0 MB without it, 4.1 MB with). A
+   it adds about 2 MB to the binary (2.2 MB without it, 4.3 MB with;
+   stripped release builds, Rust 1.100). A
    history directory keeps the backend it was created with, and a build
    without SQLite refuses a SQLite directory instead of starting a second
    history beside it. The loser of T1 is removed.
@@ -62,19 +67,26 @@ on-disk format to a spike.
    it**: a full snapshot if one is kept and readable, otherwise the rollup
    whose window holds that time, and the answer says which. A rollup's
    window begins one sampling interval before its first snapshot, which is
-   when the first measurement in it began. If the nearest data is older
+   when the first measurement in it began; `tmcore run` accepts intervals
+   up to five minutes, so no record spans more than six. If the nearest
+   data is older
    than five minutes, and older than two of the sampling intervals in use
    at the time, the answer is "nothing was recorded", not stale data
    presented as that moment.
 7. **Retention follows the recorded timestamps, the size cap follows disk
-   use.** After each write, records older than their tier's limit go, then,
+   use.** After each write, records older than their tier's limit go (a
+   segment file once the hour or day it is named for, and the six minutes
+   a record can reach beyond it, are past the limit), then,
    while the store is over its cap, the oldest data goes: full snapshots
    first, then rollups, events last. What is being written always stays: a
    segment file (up to 8 MiB and one record) per tier, or with SQLite the
    last record of each tier. That is how far the store can be over its cap,
    and it is what is protected, not whatever carries the latest timestamp:
-   data left by a clock that was ahead goes like any other. The default cap
-   is 512 MiB and the smallest accepted is 16 MiB.
+   data dated later than what is being written, left by a clock that was
+   ahead, is the first to go. The default cap is 512 MiB. The smallest
+   `tmcore run` accepts is 64 MiB: below that the snapshots that must stay
+   (one record can be tens of megabytes on a machine made to look huge)
+   could use the whole cap and push out every rollup and event.
 8. **History is private to its owner.** The directory is mode 0700 and
    files 0600, because it holds command lines (redacted at collection, see
    [ADR 0002](0002-collection.md), which lowers the risk and does not
@@ -83,7 +95,12 @@ on-disk format to a spike.
    refuses a symbolic link on the path made by another user, a directory on
    the real path owned by another user or writable by everyone without the
    sticky bit, the history directory itself being a link or someone
-   else's, and files in it that are links or someone else's. Members of a
+   else's, and, inside it, a lock file, tier directory, segment or
+   database that is a link or someone else's. Directories that are missing
+   are made one at a time, with the path checked again before each, so
+   that a link put in the place of one about to be made is found and not
+   followed. "Another user" does not include root, whose links and
+   directories are everywhere on the way. Members of a
    group that may write to a directory on the path are trusted. Reading
    bounds the size of what it decodes but otherwise trusts the directory:
    point `--state-dir` only at history you or your own recorder wrote.
@@ -104,7 +121,7 @@ on-disk format to a spike.
     `tmcore` for the report types; `rusqlite` with bundled SQLite, only
     under the `sqlite` feature. `tempfile` is test-only. They are not
     free: the default binary grows from about 0.85 MB at the end of phase 1
-    to 2.0 MB, nearly all of it zstd (built without its legacy-format
+    to 2.2 MB, nearly all of it zstd (built without its legacy-format
     decoders and dictionary builder, which nothing here uses). zstd and its
     bindings are BSD-licensed, which the license check now allows. The
     declared minimum Rust version rises from 1.88 to 1.89, which the
@@ -116,8 +133,9 @@ on-disk format to a spike.
 - The recorder holds the compressed minute in progress, its summary, and
   one snapshot at a time: about 9 MB at the 5 s default against 4 MB for
   sampling alone, and it does not grow with a shorter interval. It does
-  grow with the size of a snapshot; ADR [0004](0004-collection-limits.md)
-  bounds the text in one, not the number of processes.
+  grow with the size of a snapshot, which ADR
+  [0004](0004-collection-limits.md) bounds: on a machine made to look as
+  large as is read at all, the recorder peaked between 105 and 135 MB.
 - Up to a minute of history is lost if the recorder is killed without a
   chance to flush (SIGKILL, the OOM killer), or loses power.
 - If a write fails (a full disk), what was not written of that minute is

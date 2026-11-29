@@ -35,13 +35,14 @@ impl Sqlite {
             // Create the file ourselves so that it is never, even briefly,
             // readable by others. SQLite gives its journal files the same
             // permissions as the database.
-            OpenOptions::new()
+            let file = OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(false)
                 .mode(0o600)
                 .custom_flags(crate::NOFOLLOW)
                 .open(&path)?;
+            crate::ours_alone(&file.metadata()?, &path)?;
             let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
             let connection = Connection::open_with_flags(&path, flags).map_err(other)?;
             connection
@@ -204,14 +205,30 @@ impl Backend for Sqlite {
         let Some(kept) = kept else {
             return Ok(false);
         };
-        let oldest: Option<i64> = self
-            .connection
-            .query_row(
-                "SELECT MIN(start_ms) FROM records WHERE tier = ?1 AND start_ms <> ?2",
-                params![tier, kept],
-                |row| row.get(0),
-            )
-            .map_err(other)?;
+        // First to go is anything dated after the record last written:
+        // what a clock that was ahead left behind. Then the oldest.
+        let stray: Option<i64> = match self.last_start[tier as usize] {
+            Some(now) => self
+                .connection
+                .query_row(
+                    "SELECT MIN(start_ms) FROM records WHERE tier = ?1 AND start_ms > ?2",
+                    params![tier, now.saturating_add(DROP_SPAN_MS)],
+                    |row| row.get(0),
+                )
+                .map_err(other)?,
+            None => None,
+        };
+        let oldest: Option<i64> = match stray {
+            Some(stray) => Some(stray),
+            None => self
+                .connection
+                .query_row(
+                    "SELECT MIN(start_ms) FROM records WHERE tier = ?1 AND start_ms <> ?2",
+                    params![tier, kept],
+                    |row| row.get(0),
+                )
+                .map_err(other)?,
+        };
         let Some(oldest) = oldest else {
             return Ok(false);
         };

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! History on disk: full snapshots for a day, one-minute rollups and events
-//! for a week, under a hard size cap.
+//! for a week, under a size cap.
 //!
 //! A [`Store`] is the single writer. It compresses the snapshots of the
 //! current wall-clock minute as they arrive and, when the minute ends,
@@ -78,15 +78,16 @@ impl BackendKind {
 pub struct Config {
     pub dir: PathBuf,
     pub backend: BackendKind,
-    /// How long full snapshots are kept.
+    /// How long full snapshots are kept at least. Segment files go whole,
+    /// so up to an hour longer.
     pub full_retention: Duration,
-    /// How long rollups and events are kept.
+    /// How long rollups and events are kept at least; with segment files
+    /// up to a day longer.
     pub rollup_retention: Duration,
     /// Disk space the store may use. When it is exceeded the oldest data
-    /// goes, full snapshots first. Data goes in the backend's unit of
-    /// removal and the newest unit of each tier always stays, so a cap
-    /// smaller than that (with segment files: an hour of snapshots and a
-    /// day of rollups) cannot be met.
+    /// goes, full snapshots first. What is being written stays (a segment
+    /// file of a few megabytes per tier, or with SQLite the last record of
+    /// each tier), and that is how far the store can be over.
     pub max_bytes: u64,
 }
 
@@ -128,6 +129,7 @@ impl Store {
             .mode(0o600)
             .custom_flags(NOFOLLOW)
             .open(config.dir.join("lock"))?;
+        ours_alone(&lock.metadata()?, &config.dir.join("lock"))?;
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
             |errno| {
                 if errno == rustix::io::Errno::WOULDBLOCK {
@@ -367,7 +369,12 @@ impl Reader {
                 Err(error) => damaged = Some(error),
             }
         }
-        if let Some(record) = self.backend.latest_at(Tier::Rollup, at_ms)? {
+        // A window begins just after its start: the snapshot taken at that
+        // very millisecond is the last of the window before.
+        if let Some(record) = self
+            .backend
+            .latest_at(Tier::Rollup, at_ms.saturating_sub(1))?
+        {
             let rollup = codec::decode::<Rollup>(&record.payload)?.pop();
             let covers = |rollup: &Rollup| {
                 // A window is at least as long as one sampling interval.
@@ -437,38 +444,61 @@ fn private_dir(dir: &Path) -> io::Result<()> {
         )
     };
 
-    // The path as given, as far as it exists.
-    let mut existing = PathBuf::new();
-    let mut prefix = PathBuf::new();
-    for part in dir.components() {
-        prefix.push(part);
-        match fs::symlink_metadata(&prefix) {
-            Ok(found) if found.file_type().is_symlink() && !ours(found.uid()) => {
-                return Err(refuse(&prefix, "is a symbolic link made by another user"));
+    // What is missing is made one directory at a time, with the path
+    // checked again before each. Made all at once, a link that someone put
+    // where a directory was about to be made would be followed. Checked
+    // first, whatever is found there is refused unless it is ours: what
+    // passed the checks cannot be replaced by anyone else, and what was
+    // just made is ours inside a directory that passed them.
+    let mut rounds = dir.components().count() + 8;
+    loop {
+        // The path as given, as far as it exists.
+        let mut existing = PathBuf::new();
+        let mut missing = None;
+        let mut prefix = PathBuf::new();
+        for part in dir.components() {
+            prefix.push(part);
+            match fs::symlink_metadata(&prefix) {
+                Ok(found) if found.file_type().is_symlink() && !ours(found.uid()) => {
+                    return Err(refuse(&prefix, "is a symbolic link made by another user"));
+                }
+                Ok(_) => existing.clone_from(&prefix),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    missing = Some(prefix);
+                    break;
+                }
+                Err(error) => return Err(error),
             }
-            Ok(_) => existing.clone_from(&prefix),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+        }
+        // Where that really is.
+        let mut prefix = PathBuf::new();
+        for part in existing.canonicalize()?.components() {
+            prefix.push(part);
+            let found = fs::symlink_metadata(&prefix)?;
+            let open_to_all = found.mode() & 0o002 != 0 && found.mode() & 0o1000 == 0;
+            if !ours(found.uid()) {
+                return Err(refuse(&prefix, "belongs to another user"));
+            }
+            if open_to_all {
+                return Err(refuse(&prefix, "can be rearranged by any user"));
+            }
+        }
+        let Some(missing) = missing else {
+            break;
+        };
+        rounds -= 1;
+        if rounds == 0 {
+            return Err(refuse(&missing, "keeps appearing and vanishing"));
+        }
+        match fs::DirBuilder::new().mode(0o700).create(&missing) {
+            Ok(()) => {}
+            // Something was put there since the look above. The next round
+            // says whether it may stay.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     }
-    // Where that really is.
-    let mut prefix = PathBuf::new();
-    for part in existing.canonicalize()?.components() {
-        prefix.push(part);
-        let found = fs::symlink_metadata(&prefix)?;
-        let open_to_all = found.mode() & 0o002 != 0 && found.mode() & 0o1000 == 0;
-        if !ours(found.uid()) {
-            return Err(refuse(&prefix, "belongs to another user"));
-        }
-        if open_to_all {
-            return Err(refuse(&prefix, "can be rearranged by any user"));
-        }
-    }
 
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
     let found = fs::symlink_metadata(&dir)?;
     if found.file_type().is_symlink() {
         return Err(io::Error::new(
@@ -481,6 +511,19 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     }
     // A directory that already existed keeps the mode it had.
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+}
+
+/// Refuses what another user made. Nothing of the kind can appear inside a
+/// directory that is ours alone; in one that was not always ours, something
+/// may have been left.
+pub(crate) fn ours_alone(found: &fs::Metadata, path: &Path) -> io::Result<()> {
+    if found.uid() == rustix::process::geteuid().as_raw() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{} belongs to another user", path.display()),
+    ))
 }
 
 /// Which backend, if any, has data in `dir`. An error if it is one this

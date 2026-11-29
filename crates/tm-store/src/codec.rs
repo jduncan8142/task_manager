@@ -157,6 +157,22 @@ mod tests {
     }
 
     #[test]
+    fn a_record_compressed_with_a_larger_window_than_ours_is_refused() {
+        // What another tool, or someone with a purpose, might write: a
+        // window of 128 MiB, which a reader would have to allocate.
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), LEVEL).unwrap();
+        encoder
+            .set_parameter(zstd::zstd_safe::CParameter::WindowLog(27))
+            .unwrap();
+        encoder.write_all(b"\"text\"\n").unwrap();
+        let payload = encoder.finish().unwrap();
+
+        let error = decode::<String>(&payload).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
     fn items_of_the_wrong_shape_are_invalid_data() {
         let payload = encode(&["text"]).unwrap();
 
