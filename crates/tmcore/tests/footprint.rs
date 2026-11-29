@@ -17,6 +17,12 @@
 //! systemd-run --user --scope -p MemoryMax=512M -p MemorySwapMax=0 <test binary> --ignored --nocapture --exact crowd_standing
 //! ```
 //! The figures are in `docs/adr/0004-collection-limits.md`.
+//!
+//! One case measures something else: `crowd_at_the_limits_fits_a_record`
+//! reports how large a snapshot is as JSON, against what one record of the
+//! store holds (`docs/adr/0003-history.md`, item 2). It does not build
+//! the largest snapshot there can be: reviewers have built larger, and
+//! the store does not depend on there being none.
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,8 +42,9 @@ struct Made {
     /// Every process is in a cgroup of its own whose name is as long as
     /// names get, in characters of three bytes.
     long_cgroups: bool,
-    /// Every process is in a cgroup of its own with a name of 250 bytes,
-    /// which is as long as all of them can be and still be kept.
+    /// Every process is in a cgroup of its own with a name of 250 bytes.
+    /// All of them are kept; so they would be at 256 bytes, which a test
+    /// of the sampler shows.
     full_names: bool,
     /// Every name and number is as long as it can be: process names of
     /// control characters, counters of twenty digits, pressure reported
@@ -289,11 +296,11 @@ fn crowd_of_short_arguments_turning_over() {
     );
 }
 
-/// The largest snapshot the collector makes at its default limits has to
-/// fit a record, or it is kept as its summary and events only.
+/// A snapshot with long names and numbers everywhere, against what a
+/// record holds. One that does not fit is stored without its text.
 #[test]
 #[ignore = "a measurement; see the top of the file"]
-fn largest_snapshot_fits_a_record() {
+fn crowd_at_the_limits_fits_a_record() {
     // Arguments of control characters, which take six bytes each written.
     let cmdline = [vec![1u8; 500], vec![0]].concat().repeat(40);
     let mut machine = machine(40_000, 25_000, false, &cmdline);
@@ -319,7 +326,7 @@ fn largest_snapshot_fits_a_record() {
         }
     }
     println!(
-        "largest snapshot: {:.1} MiB of JSON; a record holds {} MiB",
+        "largest of these snapshots: {:.1} MiB of JSON; a record holds {} MiB",
         largest as f64 / f64::from(1 << 20),
         tm_store::MAX_CHUNK_BYTES >> 20
     );

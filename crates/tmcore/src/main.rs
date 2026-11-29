@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Serialize;
 use tm_collect::{HostFacts, LocalFs, Options, Sampler};
 use tm_schema::{Mode, Snapshot};
-use tm_store::{Reader, Store, StoreStats};
+use tm_store::{Cut, Reader, Store, StoreStats};
 
 use cli::{AtArgs, Command, EventsArgs, HistoryArgs, QueryArgs, RunArgs, StoreArgs};
 
@@ -145,13 +145,13 @@ fn run(args: &RunArgs) -> io::Result<()> {
     let stop = stop_signal()?;
     let mut probe = Probe::new(args.redact);
     let mut due = Instant::now();
-    // Snapshots too large to keep in full, as last reported, and when.
-    let mut not_kept = (0, None::<Instant>);
+    // Snapshots too large to keep whole, as last reported, and when.
+    let mut said = (Cut::default(), None::<Instant>);
     let outcome = loop {
         if let Err(error) = sample_once(&mut probe, store.as_mut(), args.jsonl) {
             break Err(error);
         }
-        report_not_kept(store.as_ref(), &mut not_kept);
+        report_cut(store.as_ref(), &mut said, false);
         due += args.interval;
         let wait = due
             .checked_duration_since(Instant::now())
@@ -167,27 +167,42 @@ fn run(args: &RunArgs) -> io::Result<()> {
         }
     };
     let flushed = store.as_mut().map_or(Ok(()), Store::flush);
+    // What was cut since the last report is said before leaving.
+    report_cut(store.as_ref(), &mut said, true);
     outcome.and(flushed)
 }
 
-/// Says on standard error, at most once a minute, that snapshots were too
-/// large to keep in full. Their absence from the history would otherwise
-/// look like data that has aged out.
-fn report_not_kept(store: Option<&Store>, reported: &mut (u64, Option<Instant>)) {
-    let Some(count) = store.map(Store::snapshots_not_kept) else {
+/// How often at most `tmcore run` says that snapshots were cut.
+const CUT_REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// Says on standard error that snapshots were too large to keep whole: at
+/// most once a minute while recording, and once more at the end (`last`)
+/// if the counts have risen since. A stored snapshot that lacks its text
+/// says so itself; one that was not kept at all would otherwise look like
+/// data that has aged out.
+fn report_cut(store: Option<&Store>, said: &mut (Cut, Option<Instant>), last: bool) {
+    let Some(cut) = store.map(Store::snapshots_cut) else {
         return;
     };
-    let quiet = reported
-        .1
-        .is_some_and(|at| at.elapsed() < Duration::from_secs(60));
-    if count > reported.0 && !quiet {
-        eprintln!(
-            "tmcore: {} snapshot(s) so far were too large to keep in full; \
-             their summaries and events were recorded",
-            count
-        );
-        *reported = (count, Some(Instant::now()));
+    let since_said = said.1.filter(|_| !last).map(|at| at.elapsed());
+    if let Some(line) = cut_line(cut, said.0, since_said) {
+        // Recording goes on whether or not anyone reads standard error.
+        let _ = writeln!(io::stderr(), "{line}");
+        *said = (cut, Some(Instant::now()));
     }
+}
+
+/// What to say about the snapshots cut so far, if anything: nothing when
+/// the counts are as last said, or when that was less than a minute ago.
+fn cut_line(cut: Cut, said: Cut, since_said: Option<Duration>) -> Option<String> {
+    let quiet = since_said.is_some_and(|since| since < CUT_REPORT_EVERY);
+    (cut != said && !quiet).then(|| {
+        format!(
+            "tmcore: snapshots too large to keep whole so far: {} kept without command \
+             lines and processes' cgroup names, {} kept as summary and events only",
+            cut.without_text, cut.not_kept
+        )
+    })
 }
 
 fn sample_once(probe: &mut Probe, store: Option<&mut Store>, jsonl: bool) -> io::Result<()> {
@@ -385,6 +400,30 @@ fn printable(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_cut_are_reported_when_the_counts_change_and_at_most_once_a_minute() {
+        let cut = |without_text, not_kept| Cut {
+            without_text,
+            not_kept,
+        };
+        let second = Duration::from_secs(1);
+        // Nothing cut, nothing said, however long ago anything was.
+        assert_eq!(cut_line(cut(0, 0), cut(0, 0), None), None);
+        // The first is said at once, with both counts.
+        let line = cut_line(cut(1, 2), cut(0, 0), None).unwrap();
+        assert!(line.contains("1 kept without command lines"), "{line}");
+        assert!(line.contains("2 kept as summary and events only"), "{line}");
+        // More within the minute waits for the minute to pass.
+        assert_eq!(cut_line(cut(5, 2), cut(1, 2), Some(59 * second)), None);
+        let line = cut_line(cut(5, 2), cut(1, 2), Some(60 * second)).unwrap();
+        assert!(line.contains("5 kept without"), "{line}");
+        // Either count rising is news; the same counts never are.
+        assert!(cut_line(cut(5, 3), cut(5, 2), Some(61 * second)).is_some());
+        assert_eq!(cut_line(cut(5, 3), cut(5, 3), Some(3600 * second)), None);
+        // At the end the minute is not waited for.
+        assert!(cut_line(cut(6, 3), cut(5, 3), None).is_some());
+    }
 
     #[test]
     fn terminal_steering_characters_are_escaped_in_json() {

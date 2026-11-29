@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
-use tm_schema::{Event, HistoryPoint, Resolution, Rollup, Snapshot};
+use tm_schema::{CollectorStatus, Event, HistoryPoint, Resolution, Rollup, Snapshot};
 
 use backend::Backend;
 pub use backend::{Tier, TierStats};
@@ -71,13 +71,19 @@ const MAX_EVENT_QUERY_BYTES: u64 = 64 << 20;
 /// written here is about a megabyte at the very most.
 const MAX_ROLLUP_RECORD_BYTES: u64 = 4 << 20;
 /// Most uncompressed bytes of snapshots in one record. A minute that holds
-/// more is written as several records, and a single snapshot as large as
-/// this is not kept in full (its rollup and events are, and
-/// [`Store::snapshots_not_kept`] counts it). Above the largest snapshot the
-/// collector makes at its default limits, which is about 53 MiB when
-/// every name and number on the machine is as long as it can be, and
-/// below what a reader accepts of one record, 64 MiB.
+/// more is written as several records. A single snapshot as large as this
+/// is kept without its text, or failing that not kept (see
+/// [`Store::record`]). The collector at its default limits makes
+/// snapshots this large only when names and numbers are about as long as
+/// they can be (figures in ADR 0003, item 2). It is below what a reader
+/// accepts of one record, decompressed and as stored.
 pub const MAX_CHUNK_BYTES: u64 = 60 << 20;
+const _: () = assert!(MAX_CHUNK_BYTES <= codec::MAX_DECODED_BYTES);
+// As stored: zstd adds at most 1/256 and a few dozen bytes to what does
+// not compress at all.
+const _: () = assert!(
+    MAX_CHUNK_BYTES + (MAX_CHUNK_BYTES >> 8) + (64 << 10) <= backend::MAX_RECORD_BYTES as u64
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -133,9 +139,7 @@ pub struct Store {
     config: Config,
     /// The record in progress.
     minute: Option<Minute>,
-    /// Snapshots too large for any record, of which only the summary and
-    /// the events were kept.
-    not_kept: u64,
+    cut: Cut,
     /// Held for as long as the store lives; the lock goes when it closes.
     _lock: File,
 }
@@ -189,22 +193,41 @@ impl Store {
             backend: open_backend(&config.dir, config.backend, true)?,
             config,
             minute: None,
-            not_kept: 0,
+            cut: Cut::default(),
             _lock: lock,
         })
     }
 
     /// Adds a snapshot. Snapshots are written out when their minute ends;
     /// call [`Store::flush`] before exiting to keep the last ones.
-    pub fn record(&mut self, snapshot: Snapshot) -> io::Result<()> {
-        let json = serde_json::to_vec(&snapshot).map_err(io::Error::other)?;
+    ///
+    /// A snapshot too large for a record is kept without its command lines
+    /// and its processes' cgroup names, and says so in its `proc`
+    /// collector's status; its summary and events are of the whole of it.
+    /// One too large even then is kept as summary and events only. Both
+    /// are counted (see [`Store::snapshots_cut`]).
+    pub fn record(&mut self, mut snapshot: Snapshot) -> io::Result<()> {
+        let mut json = serde_json::to_vec(&snapshot).map_err(io::Error::other)?;
+        let whole = (json.len() as u64) < MAX_CHUNK_BYTES;
+        if !whole {
+            // What can go is the text, which is also what makes a snapshot
+            // this large. It is put back for the summary.
+            drop(std::mem::take(&mut json));
+            let text = Text::take(&mut snapshot);
+            let without = serde_json::to_vec(&snapshot).map_err(io::Error::other);
+            text.put_back(&mut snapshot);
+            json = without?;
+        }
+        let kept = (json.len() as u64) < MAX_CHUNK_BYTES;
         let number = snapshot.taken_at_ms / MINUTE_MS;
         let ended = self.minute.as_ref().is_some_and(|minute| {
+            let full = minute.snapshots.raw_bytes() + json.len() as u64 >= MAX_CHUNK_BYTES;
             minute.number != number
                 || minute.summary_samples >= MAX_PENDING
                 || minute.events.items() >= MAX_RECORD_EVENTS
                 || minute.events.raw_bytes() >= MAX_RECORD_EVENT_BYTES
-                || minute.snapshots.raw_bytes() + json.len() as u64 >= MAX_CHUNK_BYTES
+                // One that is not kept takes no room among the snapshots.
+                || (kept && full)
         });
         if ended {
             self.flush()?;
@@ -213,16 +236,21 @@ impl Store {
             Some(minute) => minute,
             empty => empty.insert(Minute::new(number)?),
         };
-        if !minute.add(&snapshot, &json)? {
-            self.not_kept += 1;
+        // Summarized as it came, whatever is kept of it.
+        minute.summarize(&snapshot)?;
+        if kept {
+            minute.keep(&json, snapshot.taken_at_ms)?;
+            self.cut.without_text += u64::from(!whole);
+        } else {
+            self.cut.not_kept += 1;
         }
         Ok(())
     }
 
     /// How many snapshots this store was given that were too large to keep
-    /// in full. Their summaries and events were recorded.
-    pub fn snapshots_not_kept(&self) -> u64 {
-        self.not_kept
+    /// whole.
+    pub fn snapshots_cut(&self) -> Cut {
+        self.cut
     }
 
     /// Writes out the record in progress (snapshots, their rollup and their
@@ -321,22 +349,105 @@ impl Minute {
         })
     }
 
-    /// Adds a snapshot. Whether it was kept in full.
-    fn add(&mut self, snapshot: &Snapshot, json: &[u8]) -> io::Result<bool> {
+    /// Takes a snapshot into the summary and its events into the record.
+    fn summarize(&mut self, snapshot: &Snapshot) -> io::Result<()> {
         self.summary.add(snapshot);
         self.summary_samples += 1;
         for event in &snapshot.events {
             let json = serde_json::to_vec(event).map_err(io::Error::other)?;
             self.events.push_json(&json)?;
         }
-        // A snapshot too large for any record is summarized only.
-        let fits = (json.len() as u64) < MAX_CHUNK_BYTES;
-        if fits {
-            self.snapshots.push_json(json)?;
-            let taken = snapshot.taken_at_ms;
-            self.kept = (self.kept.0.min(taken), self.kept.1.max(taken));
+        Ok(())
+    }
+
+    /// Takes a snapshot, as it is to be stored, into the record.
+    fn keep(&mut self, json: &[u8], taken_at_ms: u64) -> io::Result<()> {
+        self.snapshots.push_json(json)?;
+        self.kept = (self.kept.0.min(taken_at_ms), self.kept.1.max(taken_at_ms));
+        Ok(())
+    }
+}
+
+/// Snapshots that were too large to keep whole, by what became of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cut {
+    /// Kept without command lines and processes' cgroup names.
+    pub without_text: u64,
+    /// Not kept; only their summaries and events were.
+    pub not_kept: u64,
+}
+
+/// What the `proc` collector of a snapshot says that is stored without
+/// its text.
+const TEXT_LEFT_OUT: &str = "incomplete: this snapshot was too large to store whole, and is \
+    stored without command lines and without the cgroup names of processes";
+
+/// What [`Text::take`] took out of a snapshot, to be put back.
+struct Text {
+    /// Each process's command line and cgroup name, in the snapshot's
+    /// order.
+    processes: Vec<(Vec<String>, Option<String>)>,
+    /// The reason the `proc` collector gave before, or `None` if it had no
+    /// status and one was added at the end.
+    proc_reason: Option<Option<String>>,
+}
+
+impl Text {
+    /// Takes out of a snapshot the text that whoever runs processes
+    /// chooses, and says so where a reader looks for what is missing.
+    fn take(snapshot: &mut Snapshot) -> Self {
+        let processes = snapshot.processes.iter_mut().map(|process| {
+            // A process without a command line (a kernel thread) stays so.
+            let mark = match process.cmdline.is_empty() {
+                true => Vec::new(),
+                false => vec!["\u{2026}".to_owned()],
+            };
+            let cmdline = std::mem::replace(&mut process.cmdline, mark);
+            (cmdline, process.cgroup.take())
+        });
+        let processes = processes.collect();
+        let collectors = &mut snapshot.capabilities.collectors;
+        let proc_reason = match collectors.iter_mut().find(|status| status.name == "proc") {
+            Some(status) => {
+                let earlier = status.reason.take();
+                status.reason = Some(match &earlier {
+                    Some(earlier) => format!("{TEXT_LEFT_OUT}; before that, {earlier}"),
+                    None => TEXT_LEFT_OUT.to_owned(),
+                });
+                Some(earlier)
+            }
+            None => {
+                collectors.push(CollectorStatus {
+                    name: "proc".to_owned(),
+                    available: true,
+                    reason: Some(TEXT_LEFT_OUT.to_owned()),
+                });
+                None
+            }
+        };
+        Self {
+            processes,
+            proc_reason,
         }
-        Ok(fits)
+    }
+
+    /// Makes the snapshot what it was before [`Text::take`].
+    fn put_back(self, snapshot: &mut Snapshot) {
+        for (process, (cmdline, cgroup)) in snapshot.processes.iter_mut().zip(self.processes) {
+            process.cmdline = cmdline;
+            process.cgroup = cgroup;
+        }
+        let collectors = &mut snapshot.capabilities.collectors;
+        match self.proc_reason {
+            Some(earlier) => {
+                if let Some(status) = collectors.iter_mut().find(|status| status.name == "proc") {
+                    status.reason = earlier;
+                }
+            }
+            None => {
+                collectors.pop();
+            }
+        }
     }
 }
 
