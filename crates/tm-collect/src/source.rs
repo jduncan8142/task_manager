@@ -120,7 +120,9 @@ impl Source for LocalFs {
                 Ok(kind) => kind,
                 // Gone since it was listed. /proc lists a process that is
                 // on its way out without saying what kind of entry it is,
-                // and asking then finds nothing.
+                // and asking then finds nothing. Cgroup directories are
+                // listed here too, but that filesystem always says the
+                // kind, so this is not reached for them.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };

@@ -1,8 +1,9 @@
 # 0003: How history is kept
 
-Date: 2026-11-28. Status: accepted, except the on-disk format, which is
-provisional until spike [T1](../spikes/T1-store-format.md) has its 24-hour
-run.
+Date: 2026-11-28, last changed 2026-11-30. Status: accepted, except the
+on-disk format. Spike [T1](../spikes/T1-store-format.md) has had its
+24-hour run and recommends segments. That is not decided yet, and until
+it is both formats are here.
 
 ## Context
 
@@ -34,8 +35,9 @@ on-disk format to a spike.
    for one record becomes several, each with a summary of its own: a
    machine whose snapshots are over 30 MiB each gets a summary for every
    snapshot, not one a minute. A single snapshot of 60 MiB or more is
-   stored without its command lines and its processes' cgroup names,
-   which is up to 16 MiB of it, and its `proc` collector's status says
+   stored without its command lines (each one that is not empty becomes
+   the single argument `…`) and its processes' cgroup names, which is up
+   to 16 MiB of it, and its `proc` collector's status says
    so; its summary and events are made from the whole of it. One that is
    too large even then is kept as summary and events only, without
    ending the record in progress. `tmcore run` reports both on standard
@@ -50,8 +52,12 @@ on-disk format to a spike.
    numbers wider than a kernel prints; and 71.1 MiB with names as long as
    the sampler itself allows. The last three are over the limit and were
    built before snapshots were stored without their text. Their text is
-   about 16 MiB, so by arithmetic they are now stored without it; nobody
-   has built them again to see. A test in `tm-store` does it with a
+   about 16 MiB, so by arithmetic they are now stored without it.
+   Reviewers of the change that stores them so built others through the
+   sampler at its default limits and recorded them: 60.8 MiB (stored as
+   46.5 MiB), 68.2 MiB, and 69.1 to 69.2 MiB (stored as 54.5 MiB), each
+   read back. The most any reached without its text was 54.55 MiB, 9%
+   under the limit, a margin nothing in the code guarantees. A test in `tm-store` does it with a
    snapshot made by hand. A reader takes one record into memory at a time,
    and does not take what no writer here produces. It passes over a record
    of more than 64 MiB of snapshots, 4 MiB of a summary or 16 MiB of events
@@ -144,9 +150,9 @@ on-disk format to a spike.
     options that need no privileges. Options that give a service its own
     view of the filesystem or of user ids are left out: in a user unit they
     imply a user namespace, in which every other user's processes appear to
-    belong to "nobody", and the snapshots would record that. It has been
-    run as a transient unit with the same options; it has not yet been
-    loaded from the file.
+    belong to "nobody", and the snapshots would record that. It ran
+    from the file for the 24 hours of T1's run, installed as the README
+    says, with the default backend.
 11. **New dependencies.** `zstd` (the C library, built from the crate's
     bundled source) for compression; `signal-hook` to turn stop signals
     into a clean shutdown without `unsafe` in this workspace; `serde` in
@@ -163,7 +169,8 @@ on-disk format to a spike.
 ## Consequences and known limits
 
 - The recorder holds the compressed minute in progress, its summary, and
-  one snapshot at a time: 8 to 9 MiB at the 5 s default against 4 MiB for
+  one snapshot at a time: 8 to 9 MiB at the 5 s default in short runs (a
+  median of 9.5 to 12.5 MiB over the day of T1's run) against 4 MiB for
   sampling alone, and it does not grow with a shorter interval. It does
   grow with the size of a snapshot, which ADR
   [0004](0004-collection-limits.md) bounds: on a machine made to look as
@@ -217,6 +224,9 @@ on-disk format to a spike.
   data; `tmcore history` shows only the oldest record moving.
 - SQLite does not return freed pages to the filesystem, so the database
   file stays at its high-water mark, plus a write-ahead log that is cut
-  back to 8 MiB after each checkpoint; the cap counts pages in use.
-- CPU cost of recording is in the T1 write-up. The 0.5% target from
+  back to 8 MiB after each checkpoint; the cap counts pages in use. In the
+  24-hour run of T1 a store capped at 64 MiB took 68 MiB on disk: a file
+  of 64.1 MiB and a log of about 4 MiB.
+- CPU cost of recording is in the T1 write-up: 0.85 to 0.87% of one core
+  over a day, with either backend. The 0.5% target from
   [T2](../spikes/T2-footprint.md) is still not met.

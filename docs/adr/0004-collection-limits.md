@@ -1,6 +1,6 @@
 # 0004: Limits on what one sample may cost
 
-Date: 2026-11-28. Status: accepted. Adds to
+Date: 2026-11-28, last changed 2026-11-30. Status: accepted. Adds to
 [0002](0002-collection.md); replaces what its items 7 and 10 say about
 command-line length and about OOM kills seen first in a child.
 
@@ -126,8 +126,9 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
   made up for the purpose (`crates/tmcore/tests/footprint.rs`, which
   says how to run it), three to five runs of each case on the dev
   workstation (release build, Rust 1.100, the code as merged in #3;
-  what came after changed only what becomes of a snapshot of 48 MiB or
-  more, and they were not run again) peaked at:
+  what came after changed what becomes of a snapshot of 48 MiB or more
+  and lets smaller ones share a record of up to 60 MiB where it was 48,
+  and they were not run again) peaked at:
 
   | Case | Peak, MiB |
   |---|---|
@@ -177,7 +178,8 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
   to 60 MiB more than before, when none of those snapshots was kept in
   full; nothing was killed under 384 or 512 MiB, and 288 MiB was the lowest
   limit it survived. The kernel gives the memory it holds back when the
-  limit is reached, and in some thirty such runs nothing was killed.
+  limit is reached, and in some thirty runs under a limit before that
+  change nothing was killed.
   Someone watching the service's memory will see it at its limit on a
   crowded machine; that is not a leak. The shipped unit allows 512 MiB.
 - Remembering the redaction of identical command lines. With the budget in

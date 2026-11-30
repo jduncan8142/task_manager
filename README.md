@@ -94,8 +94,9 @@ systemctl --user enable --now tmcore
 
 Two history formats exist for now, append-only segment files (the default)
 and SQLite (`cargo build --release --features sqlite`, then
-`tmcore run --backend sqlite`). One of them will be removed once they have
-been compared over a full day; see
+`tmcore run --backend sqlite`). They have been compared over a full day,
+and the comparison recommends removing SQLite, so a new history is best
+not started with it; see
 [docs/spikes/T1-store-format.md](docs/spikes/T1-store-format.md).
 
 ## Development
