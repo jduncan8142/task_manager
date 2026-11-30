@@ -1,8 +1,8 @@
 # 0003: How history is kept
 
-Date: 2026-11-28. Status: accepted, except the on-disk format, which is
-provisional until spike [T1](../spikes/T1-store-format.md) has its 24-hour
-run.
+Date: 2026-11-28, last changed 2026-11-30. Status: accepted, except the
+on-disk format. Spike [T1](../spikes/T1-store-format.md) has had its
+24-hour run and recommends segments; SQLite is here until it is removed.
 
 ## Context
 
@@ -34,8 +34,9 @@ on-disk format to a spike.
    for one record becomes several, each with a summary of its own: a
    machine whose snapshots are over 30 MiB each gets a summary for every
    snapshot, not one a minute. A single snapshot of 60 MiB or more is
-   stored without its command lines and its processes' cgroup names,
-   which is up to 16 MiB of it, and its `proc` collector's status says
+   stored without its command lines (each one that is not empty becomes
+   the single argument `…`) and its processes' cgroup names, which is up
+   to 16 MiB of it, and its `proc` collector's status says
    so; its summary and events are made from the whole of it. One that is
    too large even then is kept as summary and events only, without
    ending the record in progress. `tmcore run` reports both on standard
@@ -217,6 +218,9 @@ on-disk format to a spike.
   data; `tmcore history` shows only the oldest record moving.
 - SQLite does not return freed pages to the filesystem, so the database
   file stays at its high-water mark, plus a write-ahead log that is cut
-  back to 8 MiB after each checkpoint; the cap counts pages in use.
-- CPU cost of recording is in the T1 write-up. The 0.5% target from
+  back to 8 MiB after each checkpoint; the cap counts pages in use. In the
+  24-hour run of T1 a store capped at 64 MiB took 68 MiB on disk: a file
+  of 64.1 MiB and a log of about 4 MiB.
+- CPU cost of recording is in the T1 write-up: 0.85 to 0.87% of one core
+  over a day, with either backend. The 0.5% target from
   [T2](../spikes/T2-footprint.md) is still not met.

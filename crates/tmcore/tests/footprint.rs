@@ -46,9 +46,9 @@ struct Made {
     /// All of them are kept; so they would be at 256 bytes, which a test
     /// of the sampler shows.
     full_names: bool,
-    /// Every name and number is as long as it can be: process names of
-    /// control characters, counters of twenty digits, pressure reported
-    /// for every cgroup.
+    /// Names and numbers are long: process names of control characters,
+    /// counters of twenty digits, pressure reported for every cgroup. Not
+    /// the longest there can be; ADR 0003, item 2, has larger ones.
     widest: bool,
     /// Every cgroup reports another OOM kill at each sample.
     kills: bool,
