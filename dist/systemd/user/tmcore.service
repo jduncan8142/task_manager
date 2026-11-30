@@ -27,9 +27,10 @@ RestartSec=10
 # Stay out of the way of the work being observed.
 Nice=10
 IOSchedulingClass=idle
-# A ceiling far above normal use (under 10 MiB), so a fault cannot eat the
-# machine, and above what a machine crowded on purpose has been seen to
-# cost (about 325 MiB in the worst run so far; see ADR 0004).
+# A ceiling far above normal use (about 10 MiB of its own and under 13
+# over a day; 33 MiB with the files it read counted in), so a fault
+# cannot eat the machine, and above what a machine crowded on purpose has
+# been seen to cost (about 325 MiB in the worst run so far; see ADR 0004).
 # On a crowded machine the figure systemd shows can sit at this ceiling:
 # it counts what the kernel remembers of the files read, which the kernel
 # gives back. Ignored if the memory controller is not delegated to the

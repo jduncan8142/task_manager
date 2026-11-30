@@ -1,8 +1,8 @@
 # T1: which on-disk format for history?
 
 Date: 2026-11-28, results added 2026-11-30. Phase 2. **Measured over a
-day. Recommendation: keep segments and remove SQLite. SQLite is still in
-the tree; removing it is a change of its own.**
+day. Recommendation: keep segments and remove SQLite. That is for the
+maintainer to decide; until then both are in the tree.**
 
 ## The candidates
 
@@ -28,9 +28,10 @@ that matters at this scale. Whichever loses is removed, along with the
 
 Six recorders ran side by side on the dev workstation for 24.4 hours from
 the morning of 2026-11-29, built from the commit that merged #4 (release
-build, Rust 1.100, Linux 7.0, systemd 259). The machine was in ordinary
-use meanwhile: a desktop session with a browser and an editor, builds,
-this repository's CI a few times, and a night left idle. All six sampled
+build, Rust 1.100, Linux 7.0, systemd 259), a Sunday morning to a Monday
+morning. The machine was in ordinary use meanwhile: a desktop session
+with a browser and an editor, builds, this repository's CI a few times,
+and a night left idle. All six sampled
 every 5 seconds, the default.
 
 | | Backend | Options | There to show |
@@ -46,7 +47,11 @@ A ran the binary built without SQLite from `dist/systemd/user/tmcore.service`,
 installed and enabled as the README says: the first time that unit was
 loaded from its file. B to F ran the binary built with `--features sqlite`
 as transient user units that systemd restarts ten seconds after a failure,
-as the shipped unit does.
+as the shipped unit does. Whether those five also carried the unit's
+hardening options was not recorded, so the run says nothing about SQLite
+under them. The state directories were as the store makes them:
+directories 0700, and every file 0600, SQLite's write-ahead log and its
+index among them.
 
 Every ten minutes a timer logged, for each recorder, the CPU time of its
 process (`utime + stime` in `/proc/<pid>/stat`), its `VmRSS` and `VmHWM`,
@@ -60,10 +65,10 @@ and the scripts that made and read it are not in the repository.
 
 | | Backend | CPU, share of one core | RSS, median | RSS, highest | Cgroup memory peak |
 |---|---|---|---|---|---|
-| A | segments | 0.87% | 9.6 MiB | 12.6 MiB | 33 MiB |
+| A | segments | 0.87% | 9.5 MiB | 12.6 MiB | 33 MiB |
 | B | sqlite | 0.86% | 13.6 MiB | 17.2 MiB | 42 MiB |
 | C | segments | 0.85% | 10.6 MiB | 13.8 MiB | 21 MiB |
-| D | sqlite | 0.87% | 14.4 MiB | 17.7 MiB | 26 MiB |
+| D | sqlite | 0.87% | 14.3 MiB | 17.7 MiB | 25 MiB |
 | E | segments | 0.86% | 12.5 MiB | 13.6 MiB | 35 MiB |
 | F | sqlite | 0.86% | 13.3 MiB | 15.3 MiB | 43 MiB |
 
@@ -75,16 +80,23 @@ CPU is the same for both. It is also above the 0.64% of the short runs
 in [T2](T2-footprint.md), and the 0.5% target is still not met. Each
 figure was measured with five other recorders sampling.
 
+Memory is above the short runs too, which gave 8 to 9 MiB for segments.
 SQLite holds about 4 MiB more than the segments recorder beside it, except
-in the last pair, where it is under 1 MiB. C and E ran the larger binary
-and sit 1 to 3 MiB above A, so some of what is charged to SQLite here is
-the binary and not the store. The binaries are 2.2 MB without SQLite and
-4.3 MB with it (stripped release).
+in the last pair, where it is under 1 MiB. The three segments recorders
+differ among themselves by up to 3 MiB, so the difference between the
+backends is not much more than the spread within one. Every segments
+recorder stayed inside the 15 MB that T2 allows; B and D went to 17.2
+and 17.7 MiB at their highest.
+
+The binaries are 2.2 MB without SQLite and 4.3 MB with it (stripped
+release).
 
 ### What a day takes on disk
 
 Both backends wrote the same records at the same rate: one of snapshots
-and one rollup a minute.
+and one rollup a minute. The figures per day are the growth from hour 1
+to hour 23, the same window for both. Sizes per record are in KB of
+1,000 bytes, sizes per day in MiB.
 
 | | Per record | Per day |
 |---|---|---|
@@ -92,17 +104,20 @@ and one rollup a minute.
 | Rollups | 3.1 KB | 4.25 MiB |
 | Events | six in the whole run | 548 bytes |
 
-That is what the short runs extrapolated to (about 100 MB and 5 MB).
+In MB that is 106 and 4.5 a day, against the 100 and 5 the short runs
+extrapolated to.
 
 After 24 hours A's directory held 105.6 MiB, which is the records and
 nothing else to speak of. B's database was 108.3 MiB by `tmcore history`,
-3% more than its records, and its directory 112.2 MiB: the write-ahead log
-stayed at about 4 MiB for the whole run. After a clean stop the log is gone
-and the file alone remains.
+3% more than its records, and its directory 112.2 MiB. The difference is
+the write-ahead log. The run's log does not hold its size, only the
+directory and the store's own count, and those were never more than
+about 4 MiB apart; the file itself was sized once, at the end, at 4.0 MiB.
+After a stop, clean or not, the log is gone and built again.
 
-At the default retention a store settles at about 135 to 140 MiB: 24 to 25
-hours of snapshots and 7 to 8 days of rollups. The 512 MiB default cap is
-not approached.
+At the default retention a store would settle at about 131 to 140 MiB: 24
+to 25 hours of snapshots and 7 to 8 days of rollups. The 512 MiB default
+cap is not approached.
 
 ### Retention
 
@@ -116,8 +131,14 @@ to the end:
 
 Both held. SQLite removes rows at the cutoff; segments remove a file once
 everything in it is old enough, so they hold up to an hour more, as the
-option's help says. D's database stayed at 10.3 MiB while holding 8.7 MiB
-of records: SQLite reuses freed pages and does not give them back.
+option's help says. To be exact it is an hour and six minutes, and 1.98
+hours is only the longest the ten-minute log caught: by the code the
+longest held was about 2.1 hours.
+
+D's own count grew with its rollups to 10.3 MiB for 8.7 MiB of records.
+That is not freed pages, which the count leaves out. A reviewer who
+rebuilt such a table found the same ratio and the reason: a rollup of
+3.1 KB takes a page of 4 KiB to itself. The same slack is B's 3%.
 
 With the defaults, A removed its first file of snapshots between 24.2 and
 24.4 hours (the log has an entry every ten minutes): the file of the run's
@@ -131,25 +152,30 @@ reached it at about hour 15.
 | | Directory, largest | Range once at the cap | Snapshots held at the cap | Rollups and events |
 |---|---|---|---|---|
 | E, segments | 63.9 MiB | 59.4 to 63.9 MiB | 12.8 to 15.0 h | all kept |
-| F, sqlite | 68.2 MiB | about 68 MiB | 13.2 to 14.6 h | all kept |
+| F, sqlite | 68.2 MiB | 65.9 to 68.2 MiB | 13.2 to 14.6 h | all kept |
 
-E never went over its cap. Each time it reaches it an hour's file goes,
-about 4.5 MiB, which is the range.
+E was never seen over its cap in the log's 148 entries. Each time it
+reaches it the oldest hour's file goes, some 4 MiB.
 
 F's own count never went over 64.0 MiB, and its directory was 68.2 MiB.
 [ADR 0003](../adr/0003-history.md) says why: the cap counts pages in use.
 The file stays at its high-water mark (64.1 MiB after the run) and the
-write-ahead log of about 4 MiB is beside it. The log does not grow with the
-cap, so this is 6.5% at the smallest cap and under 1% at the default.
+write-ahead log of about 4 MiB is beside it. On this machine that is 6.5%
+at the smallest cap and would be under 1% at the default. The log can be
+larger than it was here: it is cut back to 8 MiB after a checkpoint, and
+a single record can be tens of MiB on a crowded machine. That was not
+measured.
 
 A 24-hour recording within its disk cap is an exit criterion of phase 2.
-E meets it. No recorder at the default cap came near it.
+E meets it, on this day's data. No recorder at the default cap came near
+it.
 
 ### Reading it back
 
 Run against A's and B's stores after 24 hours, with their recorders still
-writing: 21 runs of each command, the first not counted. The times
-include starting the process. The file cache was warm. A `query --at`
+writing: 21 runs of each command, the first not counted. Both stores were
+read with the binary built with SQLite. The times include starting the
+process. The file cache was warm. A `query --at`
 answer is about 330 KB of JSON.
 
 | Command | segments, median (range) | sqlite, median (range) |
@@ -172,8 +198,10 @@ such file or directory` and systemd restarted it ten seconds later. B did
 three times, C twice, D and E once, A and F never. That is the fault #5
 fixed, found by this run three hours in; the binaries of the run predate
 the fix. One of C's exits came during a CI run of #5's own tests, which
-start thousands of processes. The other six came unprovoked: about one for
-each recorder each day (six in 146 recorder-hours). After every one the
+start thousands of processes. The other six were not during a run of
+those tests: about one for each recorder each day (six in 146
+recorder-hours). What else the machine was doing at those moments was not
+recorded; one came 65 seconds after an I/O pressure event. After every one the
 store was readable and recording carried on. An event recorded twenty
 seconds before one of the exits is in that recorder's store. What such an
 exit loses of the minute being written was not measured.
@@ -186,11 +214,12 @@ snapshot from before the restart.
 
 ### Events
 
-Five recorders hold the same six events, all `pressure_high`: four for
-CPU and two for I/O, each with a ten-second average of 20 to 22% against
-the threshold of 20%. C holds five. The one it lacks peaked at 20.7%:
-recorders sample at moments of their own, and one that barely crosses the
-threshold is seen by some and not by others. One of the CPU events is the
+Five recorders hold six events at the same moments, all `pressure_high`:
+four for CPU and two for I/O, each with a ten-second average of 20 to 22%
+against the threshold of 20%. C holds five. The one it lacks was recorded
+by the others at 20.7%, which is the reading at which each first saw the
+threshold crossed: recorders sample at moments of their own, and one that
+barely crosses is seen by some and not by others. One of the CPU events is the
 CI run. There were no OOM kills, and no recorder reported a snapshot too
 large to store whole.
 
@@ -199,8 +228,11 @@ large to store whole.
 - Suspend and resume. The machine does not sleep.
 - Latency with a cold file cache.
 - Rollup retention, which takes more than seven days, and the default cap.
-- Another machine, or another day. This was one day on one desktop with
-  about 600 processes and 200 cgroups.
+- The cap under what it is for: large records, or a flood of events
+  ([ADR 0003](../adr/0003-history.md), under its consequences). Both
+  recorders kept every rollup and event because nothing pressed on them.
+- Another machine, or another day. This was one day, mostly a Sunday, on
+  one desktop with about 600 processes and 200 cgroups.
 - What an unplanned exit loses.
 
 ## Recommendation
@@ -215,9 +247,9 @@ cap, where segments keep up to an hour more and give back an hour at a
 time. Neither matters at this scale, and both are how segments are
 documented to behave.
 
-What it costs is 2.1 MB of binary, a few MiB of memory, a bundled C
-library with advisories of its own to follow, and a minimum Rust version of
-1.89 where 1.88 would do.
+What it costs is 2.1 MB of binary, a few MiB of memory, the second of two
+bundled C libraries with its advisories to follow (zstd stays either
+way), and a minimum Rust version of 1.89 where 1.88 would do.
 
-**Segments stay. SQLite, the `sqlite` feature, `rusqlite` and the
-`--backend` option should go.** That is not done here.
+**Recommended: segments stay, and SQLite, the `sqlite` feature, `rusqlite`
+and the `--backend` option go.** That is not decided and not done here.

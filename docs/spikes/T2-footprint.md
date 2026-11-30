@@ -9,6 +9,10 @@ Memory figures in this write-up are resident set sizes in MiB (what
 **Answer so far: memory yes (about 4 MiB sampling, 8 to 9 MiB recording), CPU
 not yet (0.6 to 0.8% at the 5 second default).**
 
+Those are short runs. Over a day ([T1](T1-store-format.md), 2026-11-30)
+the recorder as shipped used 0.87% of one core and a median of 9.5 MiB,
+12.6 MiB at its highest: memory still yes, CPU further from the target.
+
 ## Setup
 
 - One machine: 16 logical CPUs, 24 GB, Linux 7.0, about 580 processes and 176

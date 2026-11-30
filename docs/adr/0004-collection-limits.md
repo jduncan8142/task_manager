@@ -178,7 +178,8 @@ input, which is all phase 1 promised. A recorder needs a ceiling.
   to 60 MiB more than before, when none of those snapshots was kept in
   full; nothing was killed under 384 or 512 MiB, and 288 MiB was the lowest
   limit it survived. The kernel gives the memory it holds back when the
-  limit is reached, and in some thirty such runs nothing was killed.
+  limit is reached, and in some thirty runs under a limit before that
+  change nothing was killed.
   Someone watching the service's memory will see it at its limit on a
   crowded machine; that is not a leak. The shipped unit allows 512 MiB.
 - Remembering the redaction of identical command lines. With the budget in
