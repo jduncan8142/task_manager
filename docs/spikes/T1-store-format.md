@@ -139,9 +139,10 @@ to the end:
 
 Both held. SQLite removes rows at the cutoff; segments remove a file once
 everything in it is old enough, so they hold up to an hour more, as the
-option's help says. To be exact it is an hour and six minutes, and 1.98
-hours is only the longest the ten-minute log caught: by the code the
-longest held was about 2.1 hours.
+option's help says. To be exact it is an hour and seven minutes (six for
+the longest a record can reach, and retention runs as a minute is
+written), and 1.98 hours is only the longest the ten-minute log caught:
+by the code the longest held was about 2.1 hours.
 
 D's own count grew with its rollups to 10.3 MiB for 8.7 MiB of records.
 That is not freed pages, which the count leaves out. A reviewer who
@@ -176,8 +177,9 @@ cut back to 8 MiB, or to the write then being made if that is larger,
 and a single record can be tens of MiB on a crowded machine; and for as
 long as a reader is in the middle of a query the log cannot start again
 at all. None of that was measured. SQLite also keeps the rows that
-retention or the cap removed in its free pages until they are written over, so `--keep-full-hours`
-bounds what a query returns and not what the file holds.
+retention or the cap removed in its free pages until they are written
+over, so `--keep-full-hours` bounds what a query returns and not what
+the file holds.
 
 A 24-hour recording within its disk cap is an exit criterion of phase 2.
 E meets it, on this day's data. No recorder at the default cap came near
@@ -265,10 +267,15 @@ their logs are not in the repository.
 Both hold the minute being collected in memory and write it when the
 next minute's first snapshot arrives, so a recorder that is stopped
 without warning loses what it holds whatever the format: up to a minute
-and one sampling interval where the interval divides a minute, as the
-default of 5 s does (65 seconds), and up to a minute and two intervals
-where it does not. A reviewer measured the age of the newest stored
-snapshot: at most 64.9 s at 5 s, 70 s at 7 s, 120 s at 40 s.
+and two sampling intervals, which is 70 seconds at the default of 5 s.
+Usually it is a minute and one interval where the interval divides a
+minute, 65 seconds at the default. The second interval goes when a
+recorder's samples fall within a few milliseconds of a minute's end, so
+that a minute now and then holds one snapshot more; and a sample that is
+late adds its delay. Reviewers measured the age of the newest stored
+snapshot on the built binary: 65 s at 5 s for recorders started at
+ordinary moments, and 70 s at some writes for two started 2 ms before a
+5 s mark; 70 s at 7 s; 120 s at 40 s; 180 s at 90 s.
 
 - **segments** write a record with one call and sync it (`fdatasync`)
   before going on. They never sync a directory, so the name of a new
@@ -279,8 +286,9 @@ snapshot: at most 64.9 s at 5 s, 70 s at 7 s, 120 s at 40 s.
   nothing at a commit: only at a checkpoint, which comes about every
   4 MiB of log (some 40 minutes of the workstation's history, by two
   reviewers' simulations), and when a log is begun. Until then a record
-  is as safe as the kernel's own write-back makes it. It is now set to `FULL`, which syncs the log at
-  every commit. SQLite does sync the directory when it makes its log.
+  is as safe as the kernel's own write-back makes it. It is now set to
+  `FULL`, which syncs the log at every commit. SQLite does sync the
+  directory when it makes its log.
 
 With `FULL`, a minute costs SQLite a sync for each record it adds, two or
 three, which is what segments cost (an `fsync` where segments use
@@ -288,9 +296,11 @@ three, which is what segments cost (an `fsync` where segments use
 tier and for every minute of records the cap removes, where segments
 remove a file without a sync. Reviewers counted them: two a minute for
 either format on a new store; for SQLite three once retention removed
-snapshots each minute and four once it removed rollups too; and about a
-thousand or more in one write when the cap had that many small records
-to remove, two seconds in which nothing was sampled.
+snapshots each minute and four once it removed rollups too; and about
+950 to 1,570 in one write, in three tests, when the cap had that many
+small records to remove. One of those writes took over two seconds,
+which at an interval of 1 or 2 s delays the next sample, and the cap
+does the same again at each write until the small records are gone.
 
 ### A killed recorder
 
@@ -359,8 +369,9 @@ after the recorders started, 16 times, with the kernel's default
 write-back (dirty pages written after 30 seconds). Then 6 more times,
 120 to 200 seconds in, with write-back put off to ten minutes in the
 guest, to see what does not depend on the kernel's timing. After each
-cut the guest was started again, the filesystem recovered its journal, and each store
-was read as above, with a query for each of the last eight minutes.
+cut the guest was started again, the filesystem recovered its journal,
+and each store was read as above, with a query for each of the last
+eight minutes.
 
 The same schedule was run twice: with SQLite as it was (`NORMAL`), and
 with `FULL`. Segments ran both times.
@@ -441,15 +452,16 @@ which says little about ordinary running.
 
 ## Decision
 
-2026-12-01: the maintainer keeps both formats for now, "until we can
-test for the power loss case. We have to make sure we aren't losing data
-in this unclean shutdown state and per app data will be needed."
+2026-12-01: the maintainer said he was thinking of keeping both formats
+for now, until the power-loss case could be tested; that the project has
+to make sure no data is lost in an unclean stop; and that data per app
+will be needed.
 
-The decision between the formats is open. Two things about the first
-point are the maintainer's to say. Whether the tests above are enough:
-they are a guest's power cuts, with the limits listed. And whether what
-both formats lose by design is acceptable: the minute in memory, 65
-seconds at the default interval.
+The decision between the formats is open. Two things about unclean stops
+are the maintainer's to say. Whether the tests above are enough: they
+are a guest's power cuts, with the limits listed. And whether what both
+formats lose by design is acceptable: what is in memory, up to 70
+seconds at the default interval and usually 65.
 
 On data per app, this write-up's reading, which has not been put to the
 maintainer, and which takes it as a second reason where it may have been
