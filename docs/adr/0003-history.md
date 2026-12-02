@@ -183,10 +183,12 @@ on-disk format to a spike.
 - Up to a minute and one sampling interval of history is lost if the
   recorder is killed without a chance to flush (SIGKILL, the OOM killer),
   or loses power: what it held in memory. Both backends were killed and
-  had their power cut in a guest to see that it is no more (T1 write-up,
-  under unclean stops). With SQLite that took syncing at every commit:
-  as first set up it lost minutes it had written. A stop between a
-  minute's snapshots and its rollup leaves that minute without a rollup.
+  had their power cut in a guest, and in those tests it was no more (T1
+  write-up, under unclean stops, with what they do not show). With SQLite
+  that took syncing at every commit: as first set up it lost minutes it
+  had written. A stop between a minute's snapshots and its rollup leaves
+  that minute without a rollup, and one after the rollup without its
+  events.
 - If a write fails (a full disk), what was not written of that minute is
   dropped and the recorder exits with the error; under the shipped unit
   systemd restarts it.
@@ -236,5 +238,6 @@ on-disk format to a spike.
   24-hour run of T1 a store capped at 64 MiB took 68 MiB on disk: a file
   of 64.1 MiB and a log of about 4 MiB.
 - What a recorder costs in CPU, sampling included, is in the T1 write-up:
-  0.85 to 0.87% of one core over a day, with either backend. The 0.5% target from
+  0.85 to 0.87% of one core over a day, with either backend (SQLite then
+  synced less often than it does now). The 0.5% target from
   [T2](../spikes/T2-footprint.md) is still not met.

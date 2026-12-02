@@ -77,9 +77,9 @@ megabytes in all). All of that
 is adjustable; see `tmcore --help`. A query for a past time answers with a
 full snapshot where one is kept and otherwise with that minute's summary
 (extremes and averages for the host, and the processes and cgroups that
-used the most CPU and memory), and says which it gave. Up to a minute of
-the most recent history is lost if the recorder is killed outright
-(`kill -9`, power loss); Ctrl-C, `systemctl stop` and closing the terminal
+used the most CPU and memory), and says which it gave. Up to a minute and
+one sampling interval of the most recent history is lost if the recorder
+is killed outright (`kill -9`, power loss); Ctrl-C, `systemctl stop` and closing the terminal
 write it out first.
 
 To record whenever you are logged in, there is a systemd user unit, which
@@ -96,7 +96,7 @@ Two history formats exist for now, append-only segment files (the default)
 and SQLite (`cargo build --release --features sqlite`, then
 `tmcore run --backend sqlite`). They have been compared over a full day,
 and the comparison recommends removing SQLite, so a new history is best
-not started with it; see
+not started with it. Both are kept for now and the choice is open; see
 [docs/spikes/T1-store-format.md](docs/spikes/T1-store-format.md).
 
 ## Development

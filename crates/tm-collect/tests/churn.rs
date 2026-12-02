@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Reads the real `/proc` while processes come and go. A process that
 //! exits between being listed and being looked at must not fail a
-//! listing, or a sample. Before that was so, it ended a recorder on the
-//! dev workstation six times in 146 recorder-hours at the default
-//! interval, which is 17,280 listings a day: once a day for each on
-//! average, none to three in fact, and a seventh time while these tests
-//! ran beside it.
+//! listing, or a sample. Before that was so, six recorders on the dev
+//! workstation were ended by it six times in 146 recorder-hours at the
+//! default interval, which is 17,280 listings a day. That is once a day
+//! for a recorder on average; in fact none to three each, three of the
+//! six within an hour, and a seventh time while these tests ran beside
+//! them.
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
