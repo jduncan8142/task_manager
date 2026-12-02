@@ -1,9 +1,9 @@
 # 0003: How history is kept
 
-Date: 2026-11-28, last changed 2026-11-30. Status: accepted, except the
+Date: 2026-11-28, last changed 2026-12-02. Status: accepted, except the
 on-disk format. Spike [T1](../spikes/T1-store-format.md) has had its
-24-hour run and recommends segments. That is not decided yet, and until
-it is both formats are here.
+24-hour run and recommends segments. The maintainer has kept both formats
+for now (2026-12-01), and the decision is open.
 
 ## Context
 
@@ -57,7 +57,8 @@ on-disk format to a spike.
    sampler at its default limits and recorded them: 60.8 MiB (stored as
    46.5 MiB), 68.2 MiB, and 69.1 to 69.2 MiB (stored as 54.5 MiB), each
    read back. The most any reached without its text was 54.55 MiB, 9%
-   under the limit, a margin nothing in the code guarantees. A test in `tm-store` does it with a
+   under the limit, a margin nothing in the code guarantees. A test in
+   `tm-store` stores one without its text with a
    snapshot made by hand. A reader takes one record into memory at a time,
    and does not take what no writer here produces. It passes over a record
    of more than 64 MiB of snapshots, 4 MiB of a summary or 16 MiB of events
@@ -79,7 +80,8 @@ on-disk format to a spike.
    of that hour or day were begun, no more: readers look through all the
    files of an hour or day, so records written after the clock stepped
    back are found like any others. `sqlite`: one
-   database in WAL mode, built only with the `sqlite` cargo feature because
+   database in WAL mode, its log synced at every commit
+   (`synchronous=FULL`), built only with the `sqlite` cargo feature because
    it adds about 2 MB to the binary (2.2 MB without it, 4.3 MB with;
    stripped release builds, Rust 1.100). A
    history directory keeps the backend it was created with, and a build
@@ -170,15 +172,28 @@ on-disk format to a spike.
 
 - The recorder holds the compressed minute in progress, its summary, and
   one snapshot at a time: 8 to 9 MiB at the 5 s default in short runs (a
-  median of 9.5 to 12.5 MiB over the day of T1's run) against 4 MiB for
+  median of 9.5 to 12.5 MiB over the day of T1's run, with segments)
+  against 4 MiB for
   sampling alone, and it does not grow with a shorter interval. It does
   grow with the size of a snapshot, which ADR
   [0004](0004-collection-limits.md) bounds: on a machine made to look as
   large as is read at all, the recorder peaked between 127 and 211 MiB
   here and at up to 324 MiB elsewhere (the figures, and what they do and
   do not cover, are in that ADR). The shipped unit allows 512 MiB.
-- Up to a minute of history is lost if the recorder is killed without a
-  chance to flush (SIGKILL, the OOM killer), or loses power.
+- Up to a minute and two sampling intervals of history, 70 seconds at
+  the default interval, is lost if the recorder is killed without a
+  chance to flush (SIGKILL, the OOM killer), or loses power: what it held
+  in memory. Usually it is a minute and one interval where the interval
+  divides a minute, 65 seconds at the default, and a sample that is late
+  adds its delay. Both backends were killed and had their power cut in a
+  guest, and in those tests no stop lost more (T1 write-up, under unclean
+  stops, with what they do not show); a recorder stopped again before its
+  first minute ends has stored nothing of that run either. With SQLite
+  that took syncing at every commit: as first set up it lost minutes it
+  had written. A stop between a minute's snapshots and its rollup leaves
+  that minute without a rollup, and one after the rollup leaves its
+  events out of what `tmcore events` reads, though they stay in the
+  minute's snapshots for as long as those are kept.
 - If a write fails (a full disk), what was not written of that minute is
   dropped and the recorder exits with the error; under the shipped unit
   systemd restarts it.
@@ -221,12 +236,24 @@ on-disk format to a spike.
   cgroups with long names can fill the cap with events, and then full
   snapshots and rollups make way for them. A reviewer did it at the
   default cap in about 150 samples. Nothing says that the cap removed
-  data; `tmcore history` shows only the oldest record moving.
+  data; `tmcore history` shows only the oldest record moving. With
+  SQLite the cap also makes a sync for every minute of records it
+  removes: about 950 to 1,570 in one write in three reviewers' tests,
+  over two seconds in one of them, which at an interval of 1 or 2 s
+  delays the next sample, and it comes again at each write until the
+  small records are gone.
 - SQLite does not return freed pages to the filesystem, so the database
   file stays at its high-water mark, plus a write-ahead log that is cut
-  back to 8 MiB after each checkpoint; the cap counts pages in use. In the
+  back to 8 MiB when it starts again after a checkpoint, or to the write
+  then being made if that is larger, and cannot start again while a
+  reader is in the middle of a query; the cap counts pages in use. What
+  retention or the cap removed stays readable in those free pages until
+  it is written over (the bundled SQLite is built without
+  `secure_delete`, and the log holds copies of its own), so command lines
+  can outlast the retention asked for. In the
   24-hour run of T1 a store capped at 64 MiB took 68 MiB on disk: a file
   of 64.1 MiB and a log of about 4 MiB.
-- CPU cost of recording is in the T1 write-up: 0.85 to 0.87% of one core
-  over a day, with either backend. The 0.5% target from
+- What a recorder costs in CPU, sampling included, is in the T1 write-up:
+  0.85 to 0.87% of one core over a day, with either backend (SQLite then
+  synced less often than it does now). The 0.5% target from
   [T2](../spikes/T2-footprint.md) is still not met.

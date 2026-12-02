@@ -28,7 +28,7 @@ RestartSec=10
 Nice=10
 IOSchedulingClass=idle
 # A ceiling far above normal use (about 10 MiB of its own and under 13
-# over a day; 33 MiB with the files it read counted in), so a fault
+# over a day as shipped; 33 MiB with file cache counted in), so a fault
 # cannot eat the machine, and above what a machine crowded on purpose has
 # been seen to cost (about 325 MiB in the worst run so far; see ADR 0004).
 # On a crowded machine the figure systemd shows can sit at this ceiling:
