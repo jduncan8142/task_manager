@@ -55,8 +55,15 @@ impl Sqlite {
             connection
                 .pragma_update(None, "journal_size_limit", 8 << 20)
                 .map_err(other)?;
+            // Synced at every commit. With NORMAL, which this was, a
+            // write-ahead log is synced only at a checkpoint, about every
+            // 4 MiB, and a store lost minutes it had already written when
+            // the power went: all of them where the kernel was slow to
+            // write back (spike T1, under unclean stops). At a record a
+            // minute this is two or three syncs a minute, which is what
+            // the segment files cost.
             connection
-                .pragma_update(None, "synchronous", "NORMAL")
+                .pragma_update(None, "synchronous", "FULL")
                 .map_err(other)?;
             connection
                 .execute_batch(
@@ -293,5 +300,32 @@ impl Backend for Sqlite {
                 },
             )
             .map_err(other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_writer_syncs_its_log_at_every_commit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Sqlite::open(dir.path(), true).unwrap();
+        let setting = |name: &str| -> String {
+            store
+                .connection
+                .query_row(&format!("PRAGMA {name}"), [], |row| {
+                    row.get::<_, rusqlite::types::Value>(0)
+                })
+                .map(|value| match value {
+                    rusqlite::types::Value::Integer(number) => number.to_string(),
+                    rusqlite::types::Value::Text(text) => text,
+                    other => format!("{other:?}"),
+                })
+                .unwrap()
+        };
+        assert_eq!(setting("journal_mode"), "wal");
+        // 2 is FULL. 1, NORMAL, leaves commits to the kernel's timing.
+        assert_eq!(setting("synchronous"), "2");
     }
 }

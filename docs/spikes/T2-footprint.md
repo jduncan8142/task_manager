@@ -12,6 +12,9 @@ not yet (0.6 to 0.8% at the 5 second default).**
 Those are short runs. Over a day ([T1](T1-store-format.md), 2026-11-30)
 the recorder as shipped used 0.87% of one core and a median of 9.5 MiB,
 12.6 MiB at its highest: memory still yes, CPU further from the target.
+That CPU figure was taken with five other recorders sampling beside it.
+Its cgroup, which also counts the cache of the files it wrote, peaked at
+33 MiB, where the short run below saw 7.4.
 
 ## Setup
 
