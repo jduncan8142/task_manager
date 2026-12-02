@@ -180,15 +180,18 @@ on-disk format to a spike.
   large as is read at all, the recorder peaked between 127 and 211 MiB
   here and at up to 324 MiB elsewhere (the figures, and what they do and
   do not cover, are in that ADR). The shipped unit allows 512 MiB.
-- Up to a minute and one sampling interval of history is lost if the
+- Up to a minute and two sampling intervals of history is lost if the
   recorder is killed without a chance to flush (SIGKILL, the OOM killer),
-  or loses power: what it held in memory. Both backends were killed and
+  or loses power: what it held in memory, which is 65 seconds at the
+  default interval and a minute and one interval wherever the interval
+  divides a minute. Both backends were killed and
   had their power cut in a guest, and in those tests it was no more (T1
   write-up, under unclean stops, with what they do not show). With SQLite
   that took syncing at every commit: as first set up it lost minutes it
   had written. A stop between a minute's snapshots and its rollup leaves
-  that minute without a rollup, and one after the rollup without its
-  events.
+  that minute without a rollup, and one after the rollup leaves its
+  events out of what `tmcore events` reads, though they stay in the
+  minute's snapshots for as long as those are kept.
 - If a write fails (a full disk), what was not written of that minute is
   dropped and the recorder exits with the error; under the shipped unit
   systemd restarts it.
@@ -231,10 +234,19 @@ on-disk format to a spike.
   cgroups with long names can fill the cap with events, and then full
   snapshots and rollups make way for them. A reviewer did it at the
   default cap in about 150 samples. Nothing says that the cap removed
-  data; `tmcore history` shows only the oldest record moving.
+  data; `tmcore history` shows only the oldest record moving. With
+  SQLite the cap also makes a sync for every minute of records it
+  removes: about a thousand in one write in reviewers' tests, some two
+  seconds in which nothing is sampled, ending when the small records are
+  gone.
 - SQLite does not return freed pages to the filesystem, so the database
   file stays at its high-water mark, plus a write-ahead log that is cut
-  back to 8 MiB after each checkpoint; the cap counts pages in use. In the
+  back to 8 MiB when it starts again after a checkpoint, or to the write
+  then being made if that is larger, and cannot start again while a
+  reader is in the middle of a query; the cap counts pages in use. What
+  retention or the cap removed stays readable in those free pages until
+  it is written over (the bundled SQLite is built without
+  `secure_delete`), so command lines can outlast the retention asked for. In the
   24-hour run of T1 a store capped at 64 MiB took 68 MiB on disk: a file
   of 64.1 MiB and a log of about 4 MiB.
 - What a recorder costs in CPU, sampling included, is in the T1 write-up:

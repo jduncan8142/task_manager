@@ -175,8 +175,8 @@ larger than it was here. When it starts again after a checkpoint it is
 cut back to 8 MiB, or to the write then being made if that is larger,
 and a single record can be tens of MiB on a crowded machine; and for as
 long as a reader is in the middle of a query the log cannot start again
-at all. None of that was measured. SQLite also keeps the rows that retention removed
-in its free pages until they are written over, so `--keep-full-hours`
+at all. None of that was measured. SQLite also keeps the rows that
+retention or the cap removed in its free pages until they are written over, so `--keep-full-hours`
 bounds what a query returns and not what the file holds.
 
 A 24-hour recording within its disk cap is an exit criterion of phase 2.
@@ -214,14 +214,14 @@ the fix. One of C's exits came during a CI run of #5's own tests, which
 start thousands of processes. The other six were not during a run of
 those tests: about one for each recorder each day on average (six in 146
 recorder-hours), and unevenly: none to three for a recorder, and three of
-the six within an hour. What else the machine was doing at those moments was not
-recorded; one came 65 seconds after an I/O pressure event. After every one the
-store was readable and recording carried on. Such an exit loses only the
-sample that failed, the ten seconds until the restart and the one
-interval a recorder needs after a start before its first snapshot: `main`
-writes
-the minute in progress on its way out, which is why an event recorded
-twenty seconds before one of the exits is in that recorder's store.
+the six within an hour. What else the machine was doing at those moments
+was not recorded; one came 65 seconds after an I/O pressure event. After
+every one the store was readable and recording carried on. Such an exit
+loses only the sample that failed, the ten seconds until the restart and
+the one interval a recorder needs after a start before its first
+snapshot: `main` writes the minute in progress on its way out, which is
+why an event recorded twenty seconds before one of the exits is in that
+recorder's store.
 
 Planned: at the end E and F were restarted with `systemctl restart`. Both
 stopped and started within the same second. Eighty seconds later each
@@ -264,8 +264,11 @@ their logs are not in the repository.
 
 Both hold the minute being collected in memory and write it when the
 next minute's first snapshot arrives, so a recorder that is stopped
-without warning loses up to a minute and one sampling interval whatever
-the format.
+without warning loses what it holds whatever the format: up to a minute
+and one sampling interval where the interval divides a minute, as the
+default of 5 s does (65 seconds), and up to a minute and two intervals
+where it does not. A reviewer measured the age of the newest stored
+snapshot: at most 64.9 s at 5 s, 70 s at 7 s, 120 s at 40 s.
 
 - **segments** write a record with one call and sync it (`fdatasync`)
   before going on. They never sync a directory, so the name of a new
@@ -274,18 +277,20 @@ the format.
   has to do.
 - **sqlite** was set to `synchronous=NORMAL`. In WAL mode that syncs
   nothing at a commit: only at a checkpoint, which comes about every
-  4 MiB of log, some 40 minutes of the workstation's history, and when a
-  log is begun. Until then a record is as safe as the kernel's own
-  write-back makes it. It is now set to `FULL`, which syncs the log at
+  4 MiB of log (some 40 minutes of the workstation's history, by two
+  reviewers' simulations), and when a log is begun. Until then a record
+  is as safe as the kernel's own write-back makes it. It is now set to `FULL`, which syncs the log at
   every commit. SQLite does sync the directory when it makes its log.
 
 With `FULL`, a minute costs SQLite a sync for each record it adds, two or
-three, which is what segments cost, and one more for each row that
-retention or the cap removes from the store in that minute, where
-segments remove a file without a sync. A reviewer counted them: two a
-minute for either format on a new store, three for SQLite once retention
-removed a row a minute, and over a thousand in one write when the cap
-had that many small records to remove.
+three, which is what segments cost (an `fsync` where segments use
+`fdatasync`), and one more each time retention removes anything from a
+tier and for every minute of records the cap removes, where segments
+remove a file without a sync. Reviewers counted them: two a minute for
+either format on a new store; for SQLite three once retention removed
+snapshots each minute and four once it removed rollups too; and about a
+thousand or more in one write when the cap had that many small records
+to remove, two seconds in which nothing was sampled.
 
 ### A killed recorder
 
@@ -301,7 +306,9 @@ a kill had left, cut by up to 150 KB. For segments it was by turns a file
 of snapshots, cut by up to 150 KB, and a file of rollups, cut by up to
 2.5 KB; no kill had let a rollup be written, so a recorder was first run
 for two clean minutes, and the ends that were cut had been written by
-that run and not left by a kill.
+that run and not left by a kill. Four cuts of a file of snapshots as a
+kill had left it, made before that and not counted below, went the same
+way.
 
 | | segments | sqlite, `NORMAL` | sqlite, `FULL` |
 |---|---|---|---|
@@ -316,15 +323,21 @@ recorded around that time, when the newest snapshot is over five minutes
 old or there is none: after the first kill of the segments run, after two
 kills of the `NORMAL` run, and after six power cuts of the `NORMAL` run
 below. That is the right answer from a store that has lost that much.
+After a power cut each of the last eight minutes was asked for as well,
+and some of those queries exited 1 too. What they printed was not kept;
+which ones did fits a store that held nothing for that minute, in every
+case.
 
-- Three aimed kills left a segment record incomplete: it was not there
-  afterwards and nothing complained. A reader stops at half a frame and
-  the next writer cuts it off, as designed.
+- Two aimed kills left half a segment record on disk, and a third came
+  as the next writer was cutting that off, before it wrote its own. None
+  of the three records was there afterwards and nothing complained: a
+  reader stops at half a frame and the next writer cuts it off, as
+  designed.
 - SQLite lost the record more often, most likely because it writes one
   in many small steps where segments use one call, and the kills were
-  aimed at the first sign of a write. In ordinary running the time spent writing is a
-  few milliseconds a minute for either, so these counts say that both
-  recover, not how often a record is lost.
+  aimed at the first sign of a write. In ordinary running the time spent
+  writing is a few milliseconds a minute for either, so these counts say
+  that both recover, not how often a record is lost.
 - The 25 kills "somewhere in a minute" fell, all but the first of each
   run, in the first 31 seconds of a minute, because each followed a kill
   at a minute's end. They show what is lost from memory and little else.
@@ -345,9 +358,8 @@ was about 3 KB. QEMU was killed at a random moment 65 to 150 seconds
 after the recorders started, 16 times, with the kernel's default
 write-back (dirty pages written after 30 seconds). Then 6 more times,
 120 to 200 seconds in, with write-back put off to ten minutes in the
-guest, to see
-what does not depend on the kernel's timing. After each cut the guest
-was started again, the filesystem recovered its journal, and each store
+guest, to see what does not depend on the kernel's timing. After each
+cut the guest was started again, the filesystem recovered its journal, and each store
 was read as above, with a query for each of the last eight minutes.
 
 The same schedule was run twice: with SQLite as it was (`NORMAL`), and
@@ -382,16 +394,23 @@ What this does not show:
   file was still 4 KB and everything was in the log, so nothing landed
   during or after a checkpoint, where a store spends most of its life.
 - A filesystem other than ext4, which matters for segments: the name of
-  a new file is not synced (above), and the nearest a cut came to a new
-  file was 26 seconds.
+  a new file is not synced (above). The cuts did not test that even on
+  ext4: none came within twenty seconds of a file being made, long after
+  ext4 had committed it on its own. A reviewer tested it there with
+  segments alone, and the name was on disk with the first sync.
+- Each recorder on a filesystem of its own. The two shared one and its
+  journal, so a sync by either committed the other's metadata as well.
 - Events. None of these runs wrote one. A minute's events are written
-  after its rollup, so a stop between the two loses them.
+  after its rollup, so a stop between the two leaves them out of what
+  `tmcore events` reads; they are still in that minute's snapshots for
+  the day those are kept.
 - The shipped unit. The kill test ran from a script and the guest's
   recorders as root from an initramfs, so `FULL` has not run under the
   unit's options. A reviewer found that a sync that fails ends the
   recorder with an error, as for segments, and that one that hangs holds
   up sampling and a clean stop, since a recorder samples and writes on
-  one thread.
+  one thread; systemd would kill a recorder that took over its stop
+  timeout, and the minute in memory would go.
 - What `FULL` costs over a day. SQLite's figures over the day above were
   measured with `NORMAL`.
 
@@ -415,23 +434,27 @@ way), and a minimum Rust version of 1.89 where 1.88 would do.
 and the `--backend` option go.** That is not decided and not done here.
 
 The tests of unclean stops, made after this was written, do not change
-it. They found a fault in how SQLite was set up and, in these tests,
-nothing between the formats once that was put right.
+it. They found a fault in how SQLite was set up and, once that was put
+right, nothing between the formats in what a power cut lost. Under kills
+aimed at a write SQLite lost the record more often (11 of 25 against 3),
+which says little about ordinary running.
 
 ## Decision
 
-2026-12-01: the maintainer keeps both formats for now, for two reasons.
-An unclean stop must not lose data, and that had not been tested. And
-data per app will be needed.
+2026-12-01: the maintainer keeps both formats for now, "until we can
+test for the power loss case. We have to make sure we aren't losing data
+in this unclean shutdown state and per app data will be needed."
 
-The decision between the formats is open, and whether the tests above
-are enough for the first reason is the maintainer's to say: they are a
-guest's power cuts, with the limits listed.
+The decision between the formats is open. Two things about the first
+point are the maintainer's to say. Whether the tests above are enough:
+they are a guest's power cuts, with the limits listed. And whether what
+both formats lose by design is acceptable: the minute in memory, 65
+seconds at the default interval.
 
-On the second, the author's reading, which has not been put to the
-maintainer: as built, both formats hold the same records, so what a
-record holds per app is for the schema and the rollup to settle
-(`TODO.md`, phase 3) and does not tell the formats apart. If what is
-meant is asking for one app's history over time, a database with an
-index and append-only files could differ, and that has not been looked
-at.
+On data per app, this write-up's reading, which has not been put to the
+maintainer, and which takes it as a second reason where it may have been
+a remark: as built, both formats hold the same records, so what a record
+holds per app is for the schema and the rollup to settle (`TODO.md`,
+phase 3) and does not tell the formats apart. If what is meant is asking
+for one app's history over time, a database with an index and
+append-only files could differ, and that has not been looked at.

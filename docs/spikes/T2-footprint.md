@@ -101,6 +101,9 @@ and kept.
 | recording, segment files | 0.70%, 11.6 MiB | 0.62%, 8.9 MiB | 0.64%, 8.4 MiB |
 | recording, SQLite | 0.81%, 14.5 MiB | 0.66%, 11.6 MiB | 0.64%, 10.9 MiB |
 
+SQLite was then set to sync less often than it is now
+([T1](T1-store-format.md), under unclean stops).
+
 The sampling-only runs range from 0.61% to 0.79%,
 and in the second set recording came out cheaper than not recording. **The
 honest figure for the 5 s default is 0.6 to 0.8% of one core, recording or

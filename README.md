@@ -68,7 +68,8 @@ like an option. The full list is in the documentation of
 
 ### History
 
-`tmcore run` keeps full snapshots for 24 hours (up to an hour more) and
+`tmcore run` keeps full snapshots for 24 hours (up to an hour and six
+minutes more) and
 one-minute summaries and events for 7 days (up to a day more), in
 `~/.local/state/tm/history` (or under `$XDG_STATE_HOME`), readable by you
 only, within a 512 MiB cap (it can be over by what is being written: per
@@ -78,8 +79,10 @@ is adjustable; see `tmcore --help`. A query for a past time answers with a
 full snapshot where one is kept and otherwise with that minute's summary
 (extremes and averages for the host, and the processes and cgroups that
 used the most CPU and memory), and says which it gave. Up to a minute and
-one sampling interval of the most recent history is lost if the recorder
-is killed outright (`kill -9`, power loss); Ctrl-C, `systemctl stop` and closing the terminal
+two sampling intervals of the most recent history (65 seconds at the
+default interval) is lost if the recorder is killed outright (`kill -9`,
+power loss): what it held in memory. Power loss has been tried in a
+guest on ext4 only. Ctrl-C, `systemctl stop` and closing the terminal
 write it out first.
 
 To record whenever you are logged in, there is a systemd user unit, which
