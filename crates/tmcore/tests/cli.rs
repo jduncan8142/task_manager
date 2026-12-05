@@ -248,11 +248,17 @@ fn a_recorder_says_when_its_size_limit_removes_history() {
     // On disk beside the build, not in the system's temporary directory:
     // it is 70 MiB of a real snapshot of this machine. A run of this test
     // that is killed leaves it behind, and its recorder running if that
-    // had started; the next run removes what an earlier one left.
+    // had started; a later run removes what an earlier one left. Not what
+    // is younger than ten minutes, though: that may be another run of
+    // this test, at work beside the same build.
     let beside_build = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let ours = "removal-report-";
     for left in std::fs::read_dir(beside_build).unwrap().flatten() {
-        if left.file_name().to_string_lossy().starts_with(ours) {
+        let stale = left
+            .metadata()
+            .and_then(|made| made.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > Duration::from_secs(600)));
+        if stale && left.file_name().to_string_lossy().starts_with(ours) {
             let _ = std::fs::remove_dir_all(left.path());
         }
     }

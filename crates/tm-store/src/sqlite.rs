@@ -113,8 +113,6 @@ fn tier_id(tier: Tier) -> i64 {
     }
 }
 
-/// SQLite integers are signed; times and sizes here never get near the top
-/// bit, and anything that would is clamped rather than wrapped.
 impl Sqlite {
     /// Undoes a transaction that a failure left open, before anything is
     /// written: what was written inside it would not be committed, nor
@@ -127,6 +125,8 @@ impl Sqlite {
     }
 }
 
+/// SQLite integers are signed; times and sizes here never get near the top
+/// bit, and anything that would is clamped rather than wrapped.
 fn signed(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }

@@ -111,8 +111,8 @@ pub trait Backend {
     /// backend may make durable in one step instead of one each. A write
     /// can remove thousands of small records, and a sync for each is
     /// seconds in which nothing is sampled. Nothing is to be appended in
-    /// between: with SQLite it would be part of the step, unseen by
-    /// readers until its end and undone with it.
+    /// between: with SQLite an append there undoes the removals made so
+    /// far, and the step's end then fails.
     fn begin_removals(&mut self) -> io::Result<()> {
         Ok(())
     }

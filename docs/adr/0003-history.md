@@ -5,8 +5,9 @@ on-disk format and the events' share of the cap. Spike
 [T1](../spikes/T1-store-format.md) has had its 24-hour run and
 recommends segments. Both formats are kept for now (on 2026-12-01 the
 maintainer was thinking of keeping them), and the decision is open. The
-share in item 7, and that the oldest events go past it, are the author's
-choice of 2026-12-05, which the maintainer has not confirmed (`TODO.md`).
+share in item 7, and that the oldest events go past it, are the choice
+of the change that added them (#8, 2026-12-05), which the maintainer has
+not confirmed (`TODO.md`).
 
 ## Context
 
@@ -57,10 +58,11 @@ on-disk format to a spike.
    built before snapshots were stored without their text. Their text is
    about 16 MiB, so by arithmetic they are now stored without it.
    Reviewers of the change that stores them so built others through the
-   sampler at its default limits and recorded them: 60.8 MiB (stored as
-   46.5 MiB), 68.2 MiB, and 69.1 to 69.2 MiB (stored as 54.5 MiB), each
-   read back. The most any reached without its text was 54.55 MiB, 9%
-   under the limit, a margin nothing in the code guarantees. A test in
+   sampler at its default limits and recorded them: 60.8 MiB (46.5 MiB
+   without its text, before compression), 68.2 MiB, and 69.1 to 69.2 MiB
+   (54.5 MiB without their text, before compression), each read back.
+   The most any reached without its text was 54.55 MiB, 9% under the
+   limit, a margin nothing in the code guarantees. A test in
    `tm-store` stores one without its text with a
    snapshot made by hand. A reader takes one record into memory at a time,
    and does not take what no writer here produces. It passes over a record
@@ -132,10 +134,10 @@ on-disk format to a spike.
    (one record can be tens of megabytes on a machine made to look huge:
    the largest a reviewer made was 44.1 MiB as stored, which with the
    8 MiB files being written for rollups and for events is 60 MiB)
-   could use the whole cap and push out every rollup and event. That
-   reason is older than the snapshots in item 2 that are stored as 46.5
-   and 54.5 MiB: with those, what must stay is more than 64 MiB, and the
-   smallest cap has not been raised.
+   could use the whole cap and push out every rollup and event. What
+   the largest snapshots of item 2 take as stored has not been measured
+   through the sampler; snapshots a reviewer made by hand at its default
+   limits took 8 to 30 MiB.
 8. **History is private to its owner.** The directory is mode 0700 and
    files 0600, because it holds command lines (redacted at collection, see
    [ADR 0002](0002-collection.md), which lowers the risk and does not
@@ -285,10 +287,11 @@ on-disk format to a spike.
     kills, and with a kill in each at every sample to about 90
     snapshots, some eight minutes, while the events' records hold about
     26 samples. With tens of thousands of processes as well, which is
-    the case ADR [0004](0004-collection-limits.md) takes, the snapshots
-    of item 2 that are stored as 46.5 and 54.5 MiB leave the default
-    cap about eight of them, forty seconds, and the smallest cap the
-    one being written. The test above shows less than any of this: its
+    the case ADR [0004](0004-collection-limits.md) takes, it is less
+    again: what the largest snapshots take as stored has not been
+    measured through the sampler, and ones a reviewer made by hand at
+    its default limits took 8 to 30 MiB, which is a minute or two at
+    the default cap. The test above shows less than any of this: its
     snapshots carry events and no cgroups for them, and it had no
     earlier day of snapshots to lose.
   - Rollups can be pushed out by rollups. A record that ends early for
@@ -308,6 +311,12 @@ on-disk format to a spike.
   - Taking a flood in costs the recorder time as well: a sample with a
     kill in each of 13,000 cgroups took the store 0.15 s in a release
     build in one reviewer's test, before anything is written.
+  - Another user who fills a filesystem they share with the history
+    stops the recorder at its next write: a write that fails ends it
+    (above).
+  - With SQLite the eighth is counted in the bytes of the records, not
+    the pages they take, so snapshots and rollups make way for somewhat
+    more: 1.38 times as much for 800-byte records in a reviewer's test.
 - `tmcore run` says on standard error how much history was removed for
   its size and not its age, at most once an hour and when it stops. A
   recorder that is killed says nothing of its last hour, the amounts

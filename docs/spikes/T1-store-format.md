@@ -309,7 +309,8 @@ was not recorded; and a week holds about 10,080 rollups, which is how
 many there can be to remove.
 
 Since 2026-12-05 all that a write removes is one transaction, so
-removals are one commit a minute at most (ADR 0003, under its
+removals are one commit a write at most, and a write is once a minute
+unless the minute is split into several records (ADR 0003, under its
 consequences, with what was measured after).
 
 ### A killed recorder
@@ -477,7 +478,7 @@ keeps a minute open (ADR 0003).
 
 On data per app, this write-up's reading, and it takes it as a second
 reason where it may have been a remark (what was meant was asked of the
-maintainer on 2026-12-02 and has not been answered): as built, both
+maintainer on 2026-12-02 and is open): as built, both
 formats hold the same records, so what a record
 holds per app is for the schema and the rollup to settle (`TODO.md`,
 phase 3) and does not tell the formats apart. If what is meant is asking
