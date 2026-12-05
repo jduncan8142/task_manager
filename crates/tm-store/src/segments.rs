@@ -388,7 +388,7 @@ impl Backend for Segments {
         Ok(())
     }
 
-    fn drop_oldest(&mut self, tier: Tier) -> io::Result<bool> {
+    fn drop_oldest(&mut self, tier: Tier) -> io::Result<Option<u64>> {
         let slot = Self::slot(tier);
         let span = Self::span_ms(tier);
         let segments = self.segments(tier)?;
@@ -405,10 +405,11 @@ impl Backend for Segments {
             .and_then(|now| removable.clone().find(|(name, _)| name / span * span > now));
         match stray.or_else(|| removable.next()) {
             Some((name, path)) => {
+                let freed = or_gone(fs::metadata(path).map(|file| file.len()))?;
                 self.remove(tier, *name, path)?;
-                Ok(true)
+                Ok(Some(freed))
             }
-            None => Ok(false),
+            None => Ok(None),
         }
     }
 

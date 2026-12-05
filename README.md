@@ -75,14 +75,16 @@ you only, within a 512 MiB cap (it can be over by what is being written:
 per kind of record a file of up to 8 MiB and one record, usually a few
 megabytes in all). Events may use an eighth of the cap; past that the
 oldest events go. The retention and the cap are adjustable; see
-`tmcore --help`, and the recorder says on standard error when the cap
-removed anything before its time. A query for a past time answers with a
+`tmcore --help`. The recorder says on standard error how much the cap
+removed before its time, at most once an hour and when it stops (not if
+it is killed). A query for a past time answers with a
 full snapshot where one is kept and otherwise with that minute's summary
 (extremes and averages for the host, and the processes and cgroups that
 used the most CPU and memory), and says which it gave. Up to a minute and
 two sampling intervals of the most recent history (70 seconds at the
-default interval and usually 65, more if a sample or a write is late) is
-lost if the recorder is killed outright (`kill -9`, power loss): what it
+default interval and usually 65; more if a sample or a write is late or
+the clock is set back) is lost if the recorder is killed outright
+(`kill -9`, power loss): what it
 held in memory. Power loss has been tried in a guest on ext4 only.
 Ctrl-C, `systemctl stop` and closing the terminal write it out first.
 

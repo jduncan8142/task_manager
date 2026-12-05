@@ -62,8 +62,8 @@ impl Sqlite {
             // all of them where write-back had been put off (spike T1,
             // under unclean stops). A minute costs a sync for each record
             // it adds, two or three, as it does with segment files, and
-            // here one more each time retention removes anything from a
-            // tier and for every minute of records the size cap removes.
+            // here one more when retention or the size cap removes
+            // anything: all that a write removes is one transaction.
             connection
                 .pragma_update(None, "synchronous", "FULL")
                 .map_err(other)?;
@@ -212,7 +212,7 @@ impl Backend for Sqlite {
             .map_err(other)
     }
 
-    fn drop_oldest(&mut self, tier: Tier) -> io::Result<bool> {
+    fn drop_oldest(&mut self, tier: Tier) -> io::Result<Option<u64>> {
         let tier = tier_id(tier);
         // The record last written stays, whatever its time says about its
         // age (a clock that was ahead leaves rows from the future). Before
@@ -233,7 +233,7 @@ impl Backend for Sqlite {
                 .map_err(other)?,
         };
         let Some(kept) = kept else {
-            return Ok(false);
+            return Ok(None);
         };
         // First to go is anything dated after the record last written:
         // what a clock that was ahead left behind. Then the oldest.
@@ -260,17 +260,46 @@ impl Backend for Sqlite {
                 .map_err(other)?,
         };
         let Some(oldest) = oldest else {
-            return Ok(false);
+            return Ok(None);
         };
+        let span = params![tier, oldest, oldest.saturating_add(DROP_SPAN_MS), kept];
+        let freed: i64 = self
+            .connection
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM records
+                 WHERE tier = ?1 AND start_ms >= ?2 AND start_ms < ?3 AND rowid <> ?4",
+                span,
+                |row| row.get(0),
+            )
+            .map_err(other)?;
         let removed = self
             .connection
             .execute(
                 "DELETE FROM records
                  WHERE tier = ?1 AND start_ms >= ?2 AND start_ms < ?3 AND rowid <> ?4",
-                params![tier, oldest, oldest.saturating_add(DROP_SPAN_MS), kept],
+                span,
             )
             .map_err(other)?;
-        Ok(removed > 0)
+        Ok((removed > 0).then_some(unsigned(freed)))
+    }
+
+    fn begin_removals(&mut self) -> io::Result<()> {
+        self.connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(other)
+    }
+
+    fn end_removals(&mut self, keep: bool) -> io::Result<()> {
+        let ended = if keep {
+            self.connection.execute_batch("COMMIT")
+        } else {
+            self.connection.execute_batch("ROLLBACK")
+        };
+        if ended.is_err() && !self.connection.is_autocommit() {
+            // Nothing may stay open: the next write would be part of it.
+            let _ = self.connection.execute_batch("ROLLBACK");
+        }
+        ended.map_err(other)
     }
 
     /// Pages in use times the page size. The file itself does not shrink

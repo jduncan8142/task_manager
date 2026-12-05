@@ -245,7 +245,10 @@ fn run_records_history_that_survives_a_stop_and_can_be_queried() {
 
 #[test]
 fn a_recorder_says_when_its_size_limit_removes_history() {
-    let state = TempDir::new().unwrap();
+    // On disk beside the build, not in the system's temporary directory:
+    // it is 70 MiB of a real snapshot of this machine, and a run that is
+    // killed leaves it behind.
+    let state = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     // History from earlier today that takes more than the limit the
     // recorder is about to be given: five hours of about 14 MiB each, in
     // text that does not compress away.
@@ -288,8 +291,8 @@ fn a_recorder_says_when_its_size_limit_removes_history() {
     assert!(output.status.success(), "{}", stderr(&output));
     let said = stderr(&output);
     assert!(said.contains("history removed for its size"), "{said}");
-    assert!(said.contains("summaries 0 times, events 0 times"), "{said}");
-    assert!(!said.contains("full snapshots 0 times"), "{said}");
+    assert!(said.contains("none of summaries, none of events"), "{said}");
+    assert!(said.contains("MiB of full snapshots"), "{said}");
     // And it was: the oldest hours are gone, the newest is not.
     let report = with_state(&["history"], state.path());
     let report: serde_json::Value = serde_json::from_str(&stdout(&report)).unwrap();

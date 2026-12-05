@@ -249,13 +249,17 @@ fn dropping_the_oldest_stops_at_the_newest_data() {
         let (_dir, mut backend) = six_hours(kind);
         let size_before = backend.size_bytes().unwrap();
 
-        assert!(backend.drop_oldest(Tier::Full).unwrap());
+        let full_before = backend.tier_bytes(Tier::Full).unwrap();
+        // What a removal says it freed is what the tier lost.
+        let freed = backend.drop_oldest(Tier::Full).unwrap().unwrap();
+        assert!(freed > 0);
+        assert_eq!(backend.tier_bytes(Tier::Full).unwrap(), full_before - freed);
         assert_eq!(hours_left(backend.as_ref()), [1, 2, 3, 4, 5]);
-        while backend.drop_oldest(Tier::Full).unwrap() {}
+        while backend.drop_oldest(Tier::Full).unwrap().is_some() {}
 
         assert_eq!(hours_left(backend.as_ref()), [5]);
         assert!(backend.size_bytes().unwrap() < size_before);
-        assert!(!backend.drop_oldest(Tier::Events).unwrap());
+        assert_eq!(backend.drop_oldest(Tier::Events).unwrap(), None);
     });
 }
 
@@ -751,8 +755,12 @@ fn the_size_cap_gives_up_snapshots_before_summaries() {
         assert!((1..6).contains(&stats.full.records), "{stats:?}");
         // What went for its size is counted, by kind.
         let removed = store.removed_for_size();
-        assert!(removed.full >= 1, "{removed:?}");
-        assert_eq!((removed.rollup, removed.events), (0, 0), "{removed:?}");
+        assert!(removed.full_bytes > 200 << 10, "{removed:?}");
+        assert_eq!(
+            (removed.rollup_bytes, removed.events_bytes),
+            (0, 0),
+            "{removed:?}"
+        );
         // The newest snapshots are the ones that stay...
         let newest = reader.at(T0 + 5 * HOUR + 2 * SECOND).unwrap().unwrap();
         assert_eq!(newest.resolution, Resolution::Full);
@@ -858,15 +866,15 @@ fn a_flood_of_events_makes_way_for_newer_events_and_no_summary_for_it() {
         let removed = store.removed_for_size();
         // Every minute still has its summary, the three old days too.
         assert_eq!(stats.rollup.records, 53, "{stats:?}");
-        assert_eq!(removed.rollup, 0, "{removed:?}");
+        assert_eq!(removed.rollup_bytes, 0, "{removed:?}");
         assert_eq!(
             reader.at(T0 + 30 * SECOND).unwrap().unwrap().resolution,
             Resolution::Rollup
         );
-        // The events hold their share, over it by no more than what is
-        // being written: a segment of up to 8 MiB and a record.
-        assert!(removed.events >= 1, "{removed:?}");
-        assert!(stats.events.payload_bytes <= (8 + 8 + 2) << 20, "{stats:?}");
+        // The events hold their share, an eighth of the cap, which is
+        // 8 MiB: what went made room for the rest.
+        assert!(stats.events.payload_bytes <= 8 << 20, "{stats:?}");
+        assert!(removed.events_bytes > 50 << 20, "{removed:?}");
         // The newest events are the ones kept. The oldest have gone, the
         // ordinary one among them.
         let newest = reader.events(minute(49), minute(49)).unwrap();
@@ -876,7 +884,7 @@ fn a_flood_of_events_makes_way_for_newer_events_and_no_summary_for_it() {
         // large too, and the oldest of those go as full detail does under
         // any cap. The newest stay.
         assert!((30..50).contains(&stats.full.records), "{stats:?}");
-        assert!(removed.full >= 1, "{removed:?}");
+        assert!(removed.full_bytes > 10 << 20, "{removed:?}");
         assert_eq!(
             reader.at(minute(49)).unwrap().unwrap().resolution,
             Resolution::Full
@@ -887,25 +895,42 @@ fn a_flood_of_events_makes_way_for_newer_events_and_no_summary_for_it() {
 }
 
 #[test]
-fn the_events_being_written_stay_whatever_their_share() {
+fn events_over_their_share_go_though_the_cap_has_room() {
     each_backend(|kind| {
         let dir = TempDir::new().unwrap();
         let mut config = config(&dir, kind);
-        config.max_bytes = 1;
+        // An eighth of this is 128 KiB, and each day below has about
+        // 150 KiB of events: sixty-five kills in cgroups with long names.
+        config.max_bytes = 1 << 20;
+        let share = config.max_bytes / EVENTS_SHARE_OF_CAP;
         let mut store = Store::open(config).unwrap();
-        // An event on each of three days.
         for day in 0..3 {
             let at_ms = T0 + day * 24 * HOUR + SECOND;
             let mut snapshot = snapshot(at_ms);
-            snapshot.events = vec![oom_kill(at_ms)];
+            snapshot.events = kills_with_long_paths(at_ms, 65);
             store.record(snapshot).unwrap();
         }
         store.flush().unwrap();
 
-        let log = reader(&dir).events(T0, T0 + 72 * HOUR).unwrap();
-        let times: Vec<u64> = log.events.iter().map(|event| event.at_ms).collect();
-        assert_eq!(times, [T0 + 48 * HOUR + SECOND]);
-        assert_eq!(store.removed_for_size().events, 2);
+        let reader = reader(&dir);
+        let stats = reader.stats().unwrap();
+        let removed = store.removed_for_size();
+        // The cap was never reached, and removed nothing...
+        assert!(stats.disk_bytes < 1 << 20, "{stats:?}");
+        assert_eq!(
+            (removed.full_bytes, removed.rollup_bytes),
+            (0, 0),
+            "{removed:?}"
+        );
+        assert_eq!(stats.rollup.records, 3, "{stats:?}");
+        // ...but the two older days' events went for the share. The
+        // record being written stays though it is over the share alone.
+        assert_eq!(stats.events.records, 1, "{stats:?}");
+        assert!(stats.events.payload_bytes > share, "{stats:?}");
+        assert!(removed.events_bytes > 2 * share, "{removed:?}");
+        let log = reader.events(T0, T0 + 72 * HOUR).unwrap();
+        assert_eq!(log.events.len(), 65);
+        assert!(log.events.iter().all(|event| event.at_ms > T0 + 48 * HOUR));
     });
 }
 

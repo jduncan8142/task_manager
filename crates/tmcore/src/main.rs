@@ -231,18 +231,30 @@ fn report_removed(store: Option<&Store>, said: &mut (Removed, Option<Instant>), 
 }
 
 /// What to say about history removed for its size so far, if anything:
-/// nothing when the counts are as last said, or when that was less than
+/// nothing when the amounts are as last said, or when that was less than
 /// an hour ago.
 fn removed_line(removed: Removed, said: Removed, since_said: Option<Duration>) -> Option<String> {
     let quiet = since_said.is_some_and(|since| since < REMOVED_REPORT_EVERY);
     (removed != said && !quiet).then(|| {
         format!(
             "tmcore: history removed for its size (--max-mb, of which events may use an \
-             eighth) before it was old enough to go, so far: full snapshots {} times, \
-             summaries {} times, events {} times",
-            removed.full, removed.rollup, removed.events
+             eighth) before it was old enough to go, so far: {} of full snapshots, {} of \
+             summaries, {} of events",
+            amount(removed.full_bytes),
+            amount(removed.rollup_bytes),
+            amount(removed.events_bytes)
         )
     })
+}
+
+/// A size for a person to read: none, whole kibibytes rounded up, or
+/// mebibytes to one place.
+fn amount(bytes: u64) -> String {
+    match bytes {
+        0 => "none".into(),
+        bytes if bytes < 1 << 20 => format!("{} KiB", bytes.div_ceil(1 << 10)),
+        bytes => format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20)),
+    }
 }
 
 fn sample_once(probe: &mut Probe, store: Option<&mut Store>, jsonl: bool) -> io::Result<()> {
@@ -467,29 +479,29 @@ mod tests {
 
     #[test]
     fn history_removed_for_its_size_is_reported_when_the_counts_change_and_at_most_once_an_hour() {
-        let removed = |full, rollup, events| Removed {
-            full,
-            rollup,
-            events,
+        let removed = |full_bytes, rollup_bytes, events_bytes| Removed {
+            full_bytes,
+            rollup_bytes,
+            events_bytes,
         };
         let minute = Duration::from_secs(60);
         // Nothing removed, nothing said, however long ago anything was.
         assert_eq!(removed_line(removed(0, 0, 0), removed(0, 0, 0), None), None);
-        // The first is said at once, with all three counts.
-        let line = removed_line(removed(1, 2, 3), removed(0, 0, 0), None).unwrap();
-        assert!(line.contains("full snapshots 1 times"), "{line}");
-        assert!(line.contains("summaries 2 times"), "{line}");
-        assert!(line.contains("events 3 times"), "{line}");
+        // The first is said at once, with all three amounts.
+        let line = removed_line(removed(3 << 19, 0, 1025), removed(0, 0, 0), None).unwrap();
+        assert!(line.contains("1.5 MiB of full snapshots"), "{line}");
+        assert!(line.contains("none of summaries"), "{line}");
+        assert!(line.contains("2 KiB of events"), "{line}");
         // More within the hour waits for the hour to pass.
-        let (now, before) = (removed(4, 2, 3), removed(1, 2, 3));
+        let (now, before) = (removed(4 << 20, 0, 1025), removed(3 << 19, 0, 1025));
         assert_eq!(removed_line(now, before, Some(59 * minute)), None);
         let line = removed_line(now, before, Some(60 * minute)).unwrap();
-        assert!(line.contains("full snapshots 4 times"), "{line}");
-        // Any count rising is news; the same counts never are.
-        assert!(removed_line(removed(4, 2, 4), now, Some(61 * minute)).is_some());
+        assert!(line.contains("4.0 MiB of full snapshots"), "{line}");
+        // Any amount rising is news; the same amounts never are.
+        assert!(removed_line(removed(4 << 20, 1, 1025), now, Some(61 * minute)).is_some());
         assert_eq!(removed_line(now, now, Some(1000 * minute)), None);
         // At the end the hour is not waited for.
-        assert!(removed_line(removed(5, 2, 3), now, None).is_some());
+        assert!(removed_line(removed(5 << 20, 0, 1025), now, None).is_some());
     }
 
     #[test]

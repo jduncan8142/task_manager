@@ -2,8 +2,9 @@
 
 Date: 2026-11-28, last changed 2026-12-05. Status: accepted, except the
 on-disk format. Spike [T1](../spikes/T1-store-format.md) has had its
-24-hour run and recommends segments. Both formats are kept for now (the
-maintainer, 2026-12-01), and the decision is open.
+24-hour run and recommends segments. Both formats are kept for now (on
+2026-12-01 the maintainer was thinking of keeping them), and the
+decision is open.
 
 ## Context
 
@@ -22,8 +23,8 @@ on-disk format to a spike.
    tier is written whether or not another could be. Full records are kept
    for 24 hours, rollups and events for 7 days; both limits are options.
    "Kept for" is a minimum: the default backend removes a whole segment
-   file once everything in it is old enough, so snapshots can stay up to an
-   hour longer, and rollups and events up to a day longer.
+   file once everything in it is old enough, so snapshots can stay about
+   an hour longer at most, and rollups and events about a day longer.
 2. **A record is JSON lines compressed with zstd, with a checksum.** JSON
    because the schema types are the contract and need a self-describing
    encoding; one frame per minute because consecutive snapshots are nearly
@@ -114,9 +115,10 @@ on-disk format to a spike.
 7. **Retention follows the recorded timestamps, the size cap follows disk
    use.** After each write, records older than their tier's limit go (a
    segment file once the hour or day it is named for, and the six minutes
-   a record can reach beyond it, are past the limit). Then, while events
-   take more than their share of the cap, an eighth, the oldest events
-   go. Then, while the store is over its cap, the oldest data goes: full
+   a record can reach beyond it, are past the limit). Then, while the
+   records of events take more than their share of the cap, an eighth,
+   the oldest events go. Then, while the store is over its cap, the
+   oldest data goes: full
    snapshots first, then rollups, events last. What is being written
    always stays: a
    segment file (up to 8 MiB and one record) per tier, or with SQLite the
@@ -189,7 +191,8 @@ on-disk format to a spike.
   divides a minute, 65 seconds at the default. A late sample or a slow
   write adds its delay, and so does a clock that is set back within the
   minute being collected, or stands still: that minute stays open, for
-  1,024 samples at most. Both backends were killed and had their power
+  1,024 samples at most, which is 85 minutes at the default interval.
+  Both backends were killed and had their power
   cut in a guest, and in those tests no stop lost more (T1 write-up,
   under unclean stops, with what they do not show); a recorder killed
   again before its first minute is written has stored nothing of that
@@ -236,35 +239,70 @@ on-disk format to a spike.
   the same with the limit at 48 MiB; nobody had made them before. A record
   that the recorder itself wrote, at the 60 MiB limit, cost 352 MiB and 377
   MiB with `--pretty`.
-- Events may use an eighth of the cap, and past it the oldest events
-  go. They are what a local user can make most of: before they had a
-  share, someone who could cause OOM kills in cgroups with long names
-  could fill the cap with events, and full snapshots and then rollups
-  made way for them (a reviewer did it at the default cap in about 150
-  samples). Now the events' records hold their share and what is being
-  written, and a flood pushes out older events first, the machine's own
-  among them. It still shortens the day of full detail, because a
-  snapshot carries its events and grows with them. In a test at the
-  smallest cap, 64 MiB, with 1.4 MiB of events a minute for fifty
-  minutes, no rollup was removed, and the snapshots of forty of those
-  minutes stayed with segments and of forty-one with SQLite. With the
-  share taken out, five stayed with segments and the rollups of three
-  earlier days went. `tmcore run` says on standard error when history was
-  removed for its size and not its age, at most once an hour and when
-  it stops; the history itself does not say, and `tmcore history` shows
-  only the oldest record moving.
-- With SQLite the cap makes a sync for every minute of records it
-  removes: about 950 to 1,570 in one write in three reviewers' tests,
-  over two seconds in one of them (on one machine, whose storage was
-  not recorded), which at an interval of 1 or 2 s delays the next
-  sample. It takes the cap removing small records in number, which are
-  rollups, about 10,080 of them in a week, and it came again at each
-  write for as long as large records kept coming. One reviewer's
-  figure is from a 4 MiB record of events over a store that held only
-  rollups. The events' share does not end it: a store with no full
-  snapshots left to remove still gives up rollups this way, to events
-  being written or to anything else. The flood in the test above did
-  not reach that.
+- The records of events may use an eighth of the cap, and past it the
+  oldest events go, whatever room the cap has left. Before they had a
+  share they were the last to go, and someone who could cause OOM kills
+  in cgroups with long names could fill the cap with them: full
+  snapshots and then rollups made way (a reviewer did it at the default
+  cap in about 150 samples). Now those records hold their share, or
+  what is being written if that is more. At the smallest cap, 64 MiB,
+  the share is the size of one segment file, so under a flood only the
+  file being written is left. In a test there, with 1.4 MiB of events a
+  minute for fifty minutes, no rollup was removed, and the snapshots of
+  forty of those minutes stayed with segments and of forty-one with
+  SQLite. With the share taken out, five stayed with segments and the
+  rollups of three earlier days went. A history made before this that
+  holds more events than the share loses the oldest of them at the
+  first write.
+- The share closes one way for another user of the machine to push
+  history out, and leaves others. Reviewers of the change measured
+  these through the store, with what the sampler's limits allow; only
+  the first is new with the share, and the figures for the default cap
+  are arithmetic from the sizes measured.
+  - The machine's own week of events is cheaper to push out than it
+    was: an eighth of the cap in events does it, where it took the
+    whole cap. One sample's events at the limit on paths made a record
+    of 2.4 MiB, so about 26 samples at the default cap and 4 at the
+    smallest. Events older than a day are kept nowhere else.
+  - Full snapshots grow with the cgroups and processes another user
+    makes, with events or without. 13,000 cgroups with 255-character
+    names made a snapshot of 2.4 MiB as stored with no event in it and
+    of 4.8 MiB with a kill in each, and a record saves nothing between
+    one sample and the next. At the default cap that brings the day of
+    full detail down to about a quarter of an hour at 5 s. The test
+    above shows less than this: its snapshots carry events and no
+    cgroups for them, and it had no earlier day of snapshots to lose.
+  - Rollups can be pushed out by rollups. A record that ends early for
+    its events has a rollup of its own, so a flood makes up to one a
+    sample where there was one a minute, and a rollup carries the names
+    and command lines of whatever leads: one with twenty leading
+    processes with long command lines and cgroup names was 145 KiB as
+    stored. At the smallest cap one reviewer had earlier rollups
+    removed after 38 minutes of that, with the events' records under
+    their share throughout, and another after 68 minutes with rollups
+    of 25 KiB over 29.7 MiB of the machine's own. At the default cap it
+    is about five hours with a record a sample.
+  - At the smallest cap the flood of the test above removes rollups
+    once the machine's own take more than about 50 MiB (47.5 MiB lost
+    none, 53.4 MiB lost 397): what must stay of each kind no longer
+    fits beside them.
+- `tmcore run` says on standard error how much history was removed for
+  its size and not its age, at most once an hour and when it stops. A
+  recorder that is killed says nothing of its last hour, the amounts
+  start again when the recorder does, and they do not tell the
+  machine's own data from a flood's. The history itself does not say;
+  `tmcore history` shows only the oldest record moving.
+- With SQLite, all that a write removes (by retention, the events'
+  share and the cap) is one transaction, with one sync. Before, every
+  minute of records removed was a commit of its own: reviewers counted
+  about 950 to 1,570 syncs in one write at the cap, over two seconds in
+  one test (on one machine, whose storage was not recorded), and with
+  the events' share as first written one saw 1,768 removals take 8 s.
+  As it is now, calls that removed 215, 580 and 1,160 minutes of small
+  records took 0.35, 0.38 and 0.48 s in a debug build (the last made two
+  writes), where the same call with nothing to write took 0.31 s, and
+  writes that removed 42 and 75 made 6 and 5 syncs each. What a minute
+  adds is still a transaction for each record.
 - SQLite does not return freed pages to the filesystem, so the database
   file stays at its high-water mark, plus a write-ahead log that is cut
   back to 8 MiB when it starts again after a checkpoint, or to the write
