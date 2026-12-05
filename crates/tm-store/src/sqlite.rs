@@ -62,8 +62,9 @@ impl Sqlite {
             // all of them where write-back had been put off (spike T1,
             // under unclean stops). A minute costs a sync for each record
             // it adds, two or three, as it does with segment files, and
-            // here one more when retention or the size cap removes
-            // anything: all that a write removes is one transaction.
+            // here one more when retention, the events' share or the size
+            // cap removes anything: all that a write removes is one
+            // transaction.
             connection
                 .pragma_update(None, "synchronous", "FULL")
                 .map_err(other)?;
@@ -114,6 +115,18 @@ fn tier_id(tier: Tier) -> i64 {
 
 /// SQLite integers are signed; times and sizes here never get near the top
 /// bit, and anything that would is clamped rather than wrapped.
+impl Sqlite {
+    /// Undoes a transaction that a failure left open, before anything is
+    /// written: what was written inside it would not be committed, nor
+    /// seen by readers.
+    fn settle(&self) -> io::Result<()> {
+        if self.connection.is_autocommit() {
+            return Ok(());
+        }
+        self.connection.execute_batch("ROLLBACK").map_err(other)
+    }
+}
+
 fn signed(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
@@ -142,6 +155,7 @@ impl Backend for Sqlite {
                 "record is larger than the store accepts",
             ));
         }
+        self.settle()?;
         self.connection
             .execute(
                 "INSERT INTO records (tier, start_ms, end_ms, payload) VALUES (?1, ?2, ?3, ?4)",
@@ -284,6 +298,7 @@ impl Backend for Sqlite {
     }
 
     fn begin_removals(&mut self) -> io::Result<()> {
+        self.settle()?;
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(other)
@@ -369,5 +384,80 @@ mod tests {
         assert_eq!(setting("journal_mode"), "wal");
         // 2 is FULL. 1, NORMAL, leaves commits to the kernel's timing.
         assert_eq!(setting("synchronous"), "2");
+    }
+
+    /// A store with a rollup of 100 bytes in each of five minutes, and a
+    /// reader of it on a connection of its own.
+    fn five_minutes(dir: &tempfile::TempDir) -> (Sqlite, Sqlite) {
+        let mut store = Sqlite::open(dir.path(), true).unwrap();
+        for minute in 0..5 {
+            let start_ms = minute * 60_000;
+            store
+                .append(Tier::Rollup, start_ms, start_ms + 59_000, &[7; 100])
+                .unwrap();
+        }
+        let reader = Sqlite::open(dir.path(), false).unwrap();
+        (store, reader)
+    }
+
+    fn rollups(backend: &Sqlite) -> u64 {
+        backend.stats(Tier::Rollup).unwrap().records
+    }
+
+    #[test]
+    fn removals_are_one_step_that_others_see_only_when_it_ends() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut store, reader) = five_minutes(&dir);
+
+        store.begin_removals().unwrap();
+        assert_eq!(store.drop_oldest(Tier::Rollup).unwrap(), Some(100));
+        assert_eq!(store.drop_oldest(Tier::Rollup).unwrap(), Some(100));
+        // The writer counts what it has removed so far; a reader does not
+        // see it yet.
+        assert_eq!(store.tier_bytes(Tier::Rollup).unwrap(), 300);
+        assert_eq!((rollups(&store), rollups(&reader)), (3, 5));
+        store.end_removals(true).unwrap();
+
+        assert!(store.connection.is_autocommit());
+        assert_eq!((rollups(&store), rollups(&reader)), (3, 3));
+    }
+
+    #[test]
+    fn removals_that_are_not_kept_are_undone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut store, reader) = five_minutes(&dir);
+        let size = store.size_bytes().unwrap();
+
+        store.begin_removals().unwrap();
+        while store.drop_oldest(Tier::Rollup).unwrap().is_some() {}
+        assert_eq!(rollups(&store), 1);
+        store.end_removals(false).unwrap();
+
+        assert!(store.connection.is_autocommit());
+        assert_eq!((rollups(&store), rollups(&reader)), (5, 5));
+        assert_eq!(store.tier_bytes(Tier::Rollup).unwrap(), 500);
+        assert_eq!(store.size_bytes().unwrap(), size);
+    }
+
+    #[test]
+    fn a_step_left_open_by_a_failure_does_not_take_in_what_is_written_next() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut store, reader) = five_minutes(&dir);
+        // As if a step had failed to end, part of the way through.
+        store.begin_removals().unwrap();
+        store.drop_oldest(Tier::Rollup).unwrap();
+
+        store
+            .append(Tier::Rollup, 300_000, 359_000, &[7; 100])
+            .unwrap();
+
+        // The half-made step was undone, and the record is committed.
+        assert!(store.connection.is_autocommit());
+        assert_eq!((rollups(&store), rollups(&reader)), (6, 6));
+        // And the next step is one of its own.
+        store.connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        store.begin_removals().unwrap();
+        store.end_removals(true).unwrap();
+        assert!(store.connection.is_autocommit());
     }
 }

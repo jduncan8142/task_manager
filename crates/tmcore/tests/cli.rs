@@ -246,9 +246,21 @@ fn run_records_history_that_survives_a_stop_and_can_be_queried() {
 #[test]
 fn a_recorder_says_when_its_size_limit_removes_history() {
     // On disk beside the build, not in the system's temporary directory:
-    // it is 70 MiB of a real snapshot of this machine, and a run that is
-    // killed leaves it behind.
-    let state = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // it is 70 MiB of a real snapshot of this machine. A run of this test
+    // that is killed leaves it behind, and its recorder running if that
+    // had started; the next run removes what an earlier one left.
+    let beside_build = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let ours = "removal-report-";
+    for left in std::fs::read_dir(beside_build).unwrap().flatten() {
+        if left.file_name().to_string_lossy().starts_with(ours) {
+            let _ = std::fs::remove_dir_all(left.path());
+        }
+    }
+    let state = tempfile::Builder::new()
+        .prefix(ours)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(beside_build)
+        .unwrap();
     // History from earlier today that takes more than the limit the
     // recorder is about to be given: five hours of about 14 MiB each, in
     // text that does not compress away.

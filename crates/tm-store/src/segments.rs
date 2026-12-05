@@ -379,8 +379,8 @@ impl Backend for Segments {
         for (name, path) in self.segments(tier)? {
             // Whole segments only: one goes when even a record starting at
             // the very end of its hour or day would have ended before the
-            // cutoff. So data is kept up to an hour or a day longer than
-            // asked, never less.
+            // cutoff. So data is kept about an hour or a day longer than
+            // asked at most, never less.
             if Self::group_end(tier, name).saturating_add(LONGEST_RECORD_MS) <= before_ms {
                 self.remove(tier, name, &path)?;
             }

@@ -293,21 +293,24 @@ ordinary moments, and 70 s at some writes for two started 2 ms before a
 
 With `FULL`, a minute costs SQLite a sync for each record it adds, two or
 three, which is what segments cost (an `fsync` where segments use
-`fdatasync`), and one more each time retention removes anything from a
-tier and for every minute of records the cap removes, where segments
-remove a file without a sync. Reviewers counted them: two a minute for
-either format on a new store; for SQLite three once retention removed
-snapshots each minute and four once it removed rollups too; and about
-950 to 1,570 in one write, in three tests, when the cap had that many
-small records to remove. One of those writes took over two seconds,
-which at an interval of 1 or 2 s delays the next sample, and the cap
-does the same again at each write, for as long as large records keep
-coming, until the small records are gone. One of the three figures is
-from a 4 MiB record of events over rollups of 3 KB; the timing is one
-machine's, whose storage was not recorded; a week holds about 10,080
-rollups. Since then all that a write removes has been made one
-transaction, with one sync (ADR 0003, under its consequences, with what
-was measured after).
+`fdatasync`). As measured for this section, on 2026-12-02, it cost one
+more each time retention removed anything from a tier and for every
+minute of records the cap removed, where segments remove a file without
+a sync. Reviewers counted them then: two a minute for either format on
+a new store; for SQLite three once retention removed snapshots each
+minute and four once it removed rollups too; and about 950 to 1,570 in
+one write, in three tests, when the cap had that many small records to
+remove. One of those writes took over two seconds, which at an interval
+of 1 or 2 s delayed the next sample, and the cap did the same again at
+each write, for as long as large records kept coming, until the small
+records were gone. One of the three figures is from a 4 MiB record of
+events over rollups of 3 KB; the timing is one machine's, whose storage
+was not recorded; and a week holds about 10,080 rollups, which is how
+many there can be to remove.
+
+Since 2026-12-05 all that a write removes is one transaction, so
+removals are one commit a minute at most (ADR 0003, under its
+consequences, with what was measured after).
 
 ### A killed recorder
 
@@ -440,7 +443,7 @@ each ahead somewhere. In disk use it is behind: 3% more by its own count,
 6% more on disk, and over its cap by its write-ahead log.
 
 What it does better is hold retention to the minute and its count to the
-cap, where segments keep up to an hour more and give back an hour at a
+cap, where segments keep about an hour more and give back an hour at a
 time. Neither matters at this scale, and both are how segments are
 documented to behave.
 

@@ -110,7 +110,9 @@ pub trait Backend {
     /// Says that removals follow, up to [`Backend::end_removals`], which a
     /// backend may make durable in one step instead of one each. A write
     /// can remove thousands of small records, and a sync for each is
-    /// seconds in which nothing is sampled.
+    /// seconds in which nothing is sampled. Nothing is to be appended in
+    /// between: with SQLite it would be part of the step, unseen by
+    /// readers until its end and undone with it.
     fn begin_removals(&mut self) -> io::Result<()> {
         Ok(())
     }

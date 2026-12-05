@@ -216,7 +216,7 @@ const REMOVED_REPORT_EVERY: Duration = Duration::from_secs(3600);
 
 /// Says on standard error that history was removed because of its size
 /// and not its age: at most once an hour while recording, and once more
-/// at the end (`last`) if the counts have risen since. Nothing in the
+/// at the end (`last`) if the amounts have risen since. Nothing in the
 /// history itself says so; its oldest record just moves.
 fn report_removed(store: Option<&Store>, said: &mut (Removed, Option<Instant>), last: bool) {
     let Some(removed) = store.map(Store::removed_for_size) else {
@@ -247,13 +247,14 @@ fn removed_line(removed: Removed, said: Removed, since_said: Option<Duration>) -
     })
 }
 
-/// A size for a person to read: none, whole kibibytes rounded up, or
-/// mebibytes to one place.
+/// A size for a person to read: none, whole kibibytes rounded up (so
+/// that anything removed shows as something), or mebibytes to one place.
 fn amount(bytes: u64) -> String {
+    let kib = bytes.div_ceil(1 << 10);
     match bytes {
         0 => "none".into(),
-        bytes if bytes < 1 << 20 => format!("{} KiB", bytes.div_ceil(1 << 10)),
-        bytes => format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20)),
+        _ if kib < 1 << 10 => format!("{kib} KiB"),
+        _ => format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20)),
     }
 }
 
@@ -478,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn history_removed_for_its_size_is_reported_when_the_counts_change_and_at_most_once_an_hour() {
+    fn history_removed_for_its_size_is_reported_when_the_amounts_rise_and_at_most_once_an_hour() {
         let removed = |full_bytes, rollup_bytes, events_bytes| Removed {
             full_bytes,
             rollup_bytes,
@@ -502,6 +503,11 @@ mod tests {
         assert_eq!(removed_line(now, now, Some(1000 * minute)), None);
         // At the end the hour is not waited for.
         assert!(removed_line(removed(5 << 20, 0, 1025), now, None).is_some());
+        // A kibibyte short of a mebibyte is still kibibytes; a byte short
+        // is a mebibyte.
+        assert_eq!(amount((1 << 20) - 1024), "1023 KiB");
+        assert_eq!(amount((1 << 20) - 1), "1.0 MiB");
+        assert_eq!(amount(1), "1 KiB");
     }
 
     #[test]

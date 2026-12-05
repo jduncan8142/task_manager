@@ -75,9 +75,12 @@ you only, within a 512 MiB cap (it can be over by what is being written:
 per kind of record a file of up to 8 MiB and one record, usually a few
 megabytes in all). Events may use an eighth of the cap; past that the
 oldest events go. The retention and the cap are adjustable; see
-`tmcore --help`. The recorder says on standard error how much the cap
-removed before its time, at most once an hour and when it stops (not if
-it is killed). A query for a past time answers with a
+`tmcore --help`. The recorder says on standard error how much was
+removed for its size before its time, at most once an hour and when it
+stops (not if it is killed). Another user of the machine can make the
+history lose data by making it large; how, and how fast, is in
+[ADR 0003](docs/adr/0003-history.md). A query for a past time answers
+with a
 full snapshot where one is kept and otherwise with that minute's summary
 (extremes and averages for the host, and the processes and cgroups that
 used the most CPU and memory), and says which it gave. Up to a minute and

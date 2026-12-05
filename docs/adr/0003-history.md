@@ -1,10 +1,12 @@
 # 0003: How history is kept
 
 Date: 2026-11-28, last changed 2026-12-05. Status: accepted, except the
-on-disk format. Spike [T1](../spikes/T1-store-format.md) has had its
-24-hour run and recommends segments. Both formats are kept for now (on
-2026-12-01 the maintainer was thinking of keeping them), and the
-decision is open.
+on-disk format and the events' share of the cap. Spike
+[T1](../spikes/T1-store-format.md) has had its 24-hour run and
+recommends segments. Both formats are kept for now (on 2026-12-01 the
+maintainer was thinking of keeping them), and the decision is open. The
+share in item 7, and that the oldest events go past it, are the author's
+choice of 2026-12-05, which the maintainer has not confirmed (`TODO.md`).
 
 ## Context
 
@@ -130,7 +132,10 @@ on-disk format to a spike.
    (one record can be tens of megabytes on a machine made to look huge:
    the largest a reviewer made was 44.1 MiB as stored, which with the
    8 MiB files being written for rollups and for events is 60 MiB)
-   could use the whole cap and push out every rollup and event.
+   could use the whole cap and push out every rollup and event. That
+   reason is older than the snapshots in item 2 that are stored as 46.5
+   and 54.5 MiB: with those, what must stay is more than 64 MiB, and the
+   smallest cap has not been raised.
 8. **History is private to its owner.** The directory is mode 0700 and
    files 0600, because it holds command lines (redacted at collection, see
    [ADR 0002](0002-collection.md), which lowers the risk and does not
@@ -254,24 +259,38 @@ on-disk format to a spike.
   rollups of three earlier days went. A history made before this that
   holds more events than the share loses the oldest of them at the
   first write.
-- The share closes one way for another user of the machine to push
-  history out, and leaves others. Reviewers of the change measured
-  these through the store, with what the sampler's limits allow; only
-  the first is new with the share, and the figures for the default cap
-  are arithmetic from the sizes measured.
+- The share narrows one way for another user of the machine to push
+  history out: snapshots and rollups make way for no more than an
+  eighth of the cap in events' records, or for what is being written if
+  that is more. They do still make way for that much. In the test
+  above, by a reviewer's arithmetic, five of the ten minutes of
+  snapshots that went would have fitted but for the events' file. And
+  it leaves other ways. Reviewers of the change measured these through
+  the store, with what the sampler's limits allow; only the first is
+  new with the share, and the figures for the default cap, and the
+  counts of samples, are arithmetic from the sizes measured.
   - The machine's own week of events is cheaper to push out than it
     was: an eighth of the cap in events does it, where it took the
     whole cap. One sample's events at the limit on paths made a record
     of 2.4 MiB, so about 26 samples at the default cap and 4 at the
-    smallest. Events older than a day are kept nowhere else.
+    smallest. Events older than the full snapshots are kept nowhere
+    else: older than a day by default, and than minutes under the
+    floods below.
   - Full snapshots grow with the cgroups and processes another user
     makes, with events or without. 13,000 cgroups with 255-character
     names made a snapshot of 2.4 MiB as stored with no event in it and
     of 4.8 MiB with a kill in each, and a record saves nothing between
     one sample and the next. At the default cap that brings the day of
-    full detail down to about a quarter of an hour at 5 s. The test
-    above shows less than this: its snapshots carry events and no
-    cgroups for them, and it had no earlier day of snapshots to lose.
+    full detail down to about a quarter of an hour at 5 s without
+    kills, and with a kill in each at every sample to about 90
+    snapshots, some eight minutes, while the events' records hold about
+    26 samples. With tens of thousands of processes as well, which is
+    the case ADR [0004](0004-collection-limits.md) takes, the snapshots
+    of item 2 that are stored as 46.5 and 54.5 MiB leave the default
+    cap about eight of them, forty seconds, and the smallest cap the
+    one being written. The test above shows less than any of this: its
+    snapshots carry events and no cgroups for them, and it had no
+    earlier day of snapshots to lose.
   - Rollups can be pushed out by rollups. A record that ends early for
     its events has a rollup of its own, so a flood makes up to one a
     sample where there was one a minute, and a rollup carries the names
@@ -286,23 +305,32 @@ on-disk format to a spike.
     once the machine's own take more than about 50 MiB (47.5 MiB lost
     none, 53.4 MiB lost 397): what must stay of each kind no longer
     fits beside them.
+  - Taking a flood in costs the recorder time as well: a sample with a
+    kill in each of 13,000 cgroups took the store 0.15 s in a release
+    build in one reviewer's test, before anything is written.
 - `tmcore run` says on standard error how much history was removed for
   its size and not its age, at most once an hour and when it stops. A
   recorder that is killed says nothing of its last hour, the amounts
   start again when the recorder does, and they do not tell the
-  machine's own data from a flood's. The history itself does not say;
-  `tmcore history` shows only the oldest record moving.
+  machine's own data from a flood's. With segments, what a write
+  removed before it failed is not counted. The history itself does not
+  say; `tmcore history` shows only the oldest record moving.
 - With SQLite, all that a write removes (by retention, the events'
-  share and the cap) is one transaction, with one sync. Before, every
-  minute of records removed was a commit of its own: reviewers counted
-  about 950 to 1,570 syncs in one write at the cap, over two seconds in
-  one test (on one machine, whose storage was not recorded), and with
-  the events' share as first written one saw 1,768 removals take 8 s.
-  As it is now, calls that removed 215, 580 and 1,160 minutes of small
-  records took 0.35, 0.38 and 0.48 s in a debug build (the last made two
-  writes), where the same call with nothing to write took 0.31 s, and
-  writes that removed 42 and 75 made 6 and 5 syncs each. What a minute
-  adds is still a transaction for each record.
+  share and the cap) is one transaction, so one commit to sync, and the
+  size of the events' records is asked for once a write. Before, every minute
+  of records removed was a commit of its own: reviewers counted about
+  950 to 1,570 syncs in one write at the cap, over two seconds in one
+  test (on one machine, whose storage was not recorded). With the
+  events' share as first written, which also summed the events' records
+  again at every removal, a reviewer's flood over 9,000 small records
+  of events took 3.5 to 10.3 s a write, for up to 1,768 removals and
+  1,792 syncs. As it is now the same writes took 0.06 to 0.13 s and
+  made 5 to 7 syncs (release builds on one machine, where a sync costs
+  about 0.25 ms; most of the time saved there was the sum, and the
+  transaction counts for more where syncs are slow). At the cap, a
+  call that removed about 2,400 small records made 6 syncs, and 2,423
+  with the transaction taken out. What a minute adds is still a
+  transaction for each record.
 - SQLite does not return freed pages to the filesystem, so the database
   file stays at its high-water mark, plus a write-ahead log that is cut
   back to 8 MiB when it starts again after a checkpoint, or to the write
