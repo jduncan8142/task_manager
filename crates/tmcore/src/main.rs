@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Serialize;
 use tm_collect::{HostFacts, LocalFs, Options, Sampler};
 use tm_schema::{Mode, Snapshot};
-use tm_store::{Cut, Reader, Store, StoreStats};
+use tm_store::{Cut, Reader, Removed, Store, StoreStats};
 
 use cli::{AtArgs, Command, EventsArgs, HistoryArgs, QueryArgs, RunArgs, StoreArgs};
 
@@ -147,11 +147,14 @@ fn run(args: &RunArgs) -> io::Result<()> {
     let mut due = Instant::now();
     // Snapshots too large to keep whole, as last reported, and when.
     let mut said = (Cut::default(), None::<Instant>);
+    // History removed for its size, as last reported, and when.
+    let mut said_removed = (Removed::default(), None::<Instant>);
     let outcome = loop {
         if let Err(error) = sample_once(&mut probe, store.as_mut(), args.jsonl) {
             break Err(error);
         }
         report_cut(store.as_ref(), &mut said, false);
+        report_removed(store.as_ref(), &mut said_removed, false);
         due += args.interval;
         let wait = due
             .checked_duration_since(Instant::now())
@@ -169,6 +172,7 @@ fn run(args: &RunArgs) -> io::Result<()> {
     let flushed = store.as_mut().map_or(Ok(()), Store::flush);
     // What was cut since the last report is said before leaving.
     report_cut(store.as_ref(), &mut said, true);
+    report_removed(store.as_ref(), &mut said_removed, true);
     outcome.and(flushed)
 }
 
@@ -201,6 +205,42 @@ fn cut_line(cut: Cut, said: Cut, since_said: Option<Duration>) -> Option<String>
             "tmcore: snapshots too large to keep whole so far: {} kept without command \
              lines and processes' cgroup names, {} kept as summary and events only",
             cut.without_text, cut.not_kept
+        )
+    })
+}
+
+/// How often at most `tmcore run` says that history was removed for its
+/// size. Not every minute: with a limit smaller than what the retention
+/// asked for would take, the oldest snapshots go all day, as they should.
+const REMOVED_REPORT_EVERY: Duration = Duration::from_secs(3600);
+
+/// Says on standard error that history was removed because of its size
+/// and not its age: at most once an hour while recording, and once more
+/// at the end (`last`) if the counts have risen since. Nothing in the
+/// history itself says so; its oldest record just moves.
+fn report_removed(store: Option<&Store>, said: &mut (Removed, Option<Instant>), last: bool) {
+    let Some(removed) = store.map(Store::removed_for_size) else {
+        return;
+    };
+    let since_said = said.1.filter(|_| !last).map(|at| at.elapsed());
+    if let Some(line) = removed_line(removed, said.0, since_said) {
+        // Recording goes on whether or not anyone reads standard error.
+        let _ = writeln!(io::stderr(), "{line}");
+        *said = (removed, Some(Instant::now()));
+    }
+}
+
+/// What to say about history removed for its size so far, if anything:
+/// nothing when the counts are as last said, or when that was less than
+/// an hour ago.
+fn removed_line(removed: Removed, said: Removed, since_said: Option<Duration>) -> Option<String> {
+    let quiet = since_said.is_some_and(|since| since < REMOVED_REPORT_EVERY);
+    (removed != said && !quiet).then(|| {
+        format!(
+            "tmcore: history removed for its size (--max-mb, of which events may use an \
+             eighth) before it was old enough to go, so far: full snapshots {} times, \
+             summaries {} times, events {} times",
+            removed.full, removed.rollup, removed.events
         )
     })
 }
@@ -423,6 +463,33 @@ mod tests {
         assert_eq!(cut_line(cut(5, 3), cut(5, 3), Some(3600 * second)), None);
         // At the end the minute is not waited for.
         assert!(cut_line(cut(6, 3), cut(5, 3), None).is_some());
+    }
+
+    #[test]
+    fn history_removed_for_its_size_is_reported_when_the_counts_change_and_at_most_once_an_hour() {
+        let removed = |full, rollup, events| Removed {
+            full,
+            rollup,
+            events,
+        };
+        let minute = Duration::from_secs(60);
+        // Nothing removed, nothing said, however long ago anything was.
+        assert_eq!(removed_line(removed(0, 0, 0), removed(0, 0, 0), None), None);
+        // The first is said at once, with all three counts.
+        let line = removed_line(removed(1, 2, 3), removed(0, 0, 0), None).unwrap();
+        assert!(line.contains("full snapshots 1 times"), "{line}");
+        assert!(line.contains("summaries 2 times"), "{line}");
+        assert!(line.contains("events 3 times"), "{line}");
+        // More within the hour waits for the hour to pass.
+        let (now, before) = (removed(4, 2, 3), removed(1, 2, 3));
+        assert_eq!(removed_line(now, before, Some(59 * minute)), None);
+        let line = removed_line(now, before, Some(60 * minute)).unwrap();
+        assert!(line.contains("full snapshots 4 times"), "{line}");
+        // Any count rising is news; the same counts never are.
+        assert!(removed_line(removed(4, 2, 4), now, Some(61 * minute)).is_some());
+        assert_eq!(removed_line(now, now, Some(1000 * minute)), None);
+        // At the end the hour is not waited for.
+        assert!(removed_line(removed(5, 2, 3), now, None).is_some());
     }
 
     #[test]

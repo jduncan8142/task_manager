@@ -10,7 +10,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
 use tempfile::TempDir;
-use tm_schema::{HistoryPoint, Resolution, Snapshot};
+use tm_schema::{CollectorStatus, HistoryPoint, Resolution, Snapshot};
+use tm_store::{Config, Store};
 
 fn command() -> Command {
     Command::new(env!("CARGO_BIN_EXE_tmcore"))
@@ -240,6 +241,63 @@ fn run_records_history_that_survives_a_stop_and_can_be_queried() {
     assert_eq!(too_early.status.code(), Some(1));
     assert!(too_early.stdout.is_empty());
     assert!(stderr(&too_early).contains("nothing was recorded around that time"));
+}
+
+#[test]
+fn a_recorder_says_when_its_size_limit_removes_history() {
+    let state = TempDir::new().unwrap();
+    // History from earlier today that takes more than the limit the
+    // recorder is about to be given: five hours of about 14 MiB each, in
+    // text that does not compress away.
+    let mut snapshot: Snapshot = serde_json::from_str(&stdout(&tmcore(&["query"]))).unwrap();
+    let now_ms = snapshot.taken_at_ms;
+    let mut state_of = 0x9E37_79B9_7F4A_7C15_u64;
+    let bulk: String = (0..24 << 20)
+        .map(|_| {
+            state_of ^= state_of << 13;
+            state_of ^= state_of >> 7;
+            state_of ^= state_of << 17;
+            char::from(b'a' + (state_of % 26) as u8)
+        })
+        .collect();
+    snapshot.capabilities.collectors.push(CollectorStatus {
+        name: "bulk".into(),
+        available: true,
+        reason: Some(bulk),
+    });
+    {
+        let mut store = Store::open(Config::new(state.path().join("history"))).unwrap();
+        for hours_ago in (2..=6).rev() {
+            snapshot.taken_at_ms = now_ms - hours_ago * 3_600_000;
+            store.record(snapshot.clone()).unwrap();
+        }
+        store.flush().unwrap();
+        assert_eq!(store.removed_for_size(), tm_store::Removed::default());
+    }
+
+    let recording = command()
+        .args(["run", "--interval", "1", "--max-mb", "64", "--state-dir"])
+        .arg(state.path())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1600));
+    terminate(&recording);
+    let output = recording.wait_with_output().unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let said = stderr(&output);
+    assert!(said.contains("history removed for its size"), "{said}");
+    assert!(said.contains("summaries 0 times, events 0 times"), "{said}");
+    assert!(!said.contains("full snapshots 0 times"), "{said}");
+    // And it was: the oldest hours are gone, the newest is not.
+    let report = with_state(&["history"], state.path());
+    let report: serde_json::Value = serde_json::from_str(&stdout(&report)).unwrap();
+    assert!(
+        report["disk_bytes"].as_u64().unwrap() <= 64 << 20,
+        "{report}"
+    );
+    assert!(report["full"]["records"].as_u64().unwrap() < 6, "{report}");
 }
 
 #[cfg(feature = "sqlite")]

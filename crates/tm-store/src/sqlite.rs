@@ -286,6 +286,17 @@ impl Backend for Sqlite {
         Ok(unsigned(used_pages * pragma("page_size")?))
     }
 
+    fn tier_bytes(&self, tier: Tier) -> io::Result<u64> {
+        self.connection
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM records WHERE tier = ?1",
+                params![tier_id(tier)],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(unsigned)
+            .map_err(other)
+    }
+
     fn stats(&self, tier: Tier) -> io::Result<TierStats> {
         self.connection
             .query_row(

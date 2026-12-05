@@ -415,9 +415,15 @@ impl Backend for Segments {
     fn size_bytes(&self) -> io::Result<u64> {
         let mut total = 0;
         for tier in Tier::ALL {
-            for (_, path) in self.segments(tier)? {
-                total += or_gone(fs::metadata(path).map(|file| file.len()))?;
-            }
+            total += self.tier_bytes(tier)?;
+        }
+        Ok(total)
+    }
+
+    fn tier_bytes(&self, tier: Tier) -> io::Result<u64> {
+        let mut total = 0;
+        for (_, path) in self.segments(tier)? {
+            total += or_gone(fs::metadata(path).map(|file| file.len()))?;
         }
         Ok(total)
     }

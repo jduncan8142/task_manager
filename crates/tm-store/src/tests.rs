@@ -749,6 +749,10 @@ fn the_size_cap_gives_up_snapshots_before_summaries() {
         let stats = reader.stats().unwrap();
         assert!(stats.disk_bytes <= 600 << 10, "{stats:?}");
         assert!((1..6).contains(&stats.full.records), "{stats:?}");
+        // What went for its size is counted, by kind.
+        let removed = store.removed_for_size();
+        assert!(removed.full >= 1, "{removed:?}");
+        assert_eq!((removed.rollup, removed.events), (0, 0), "{removed:?}");
         // The newest snapshots are the ones that stay...
         let newest = reader.at(T0 + 5 * HOUR + 2 * SECOND).unwrap().unwrap();
         assert_eq!(newest.resolution, Resolution::Full);
@@ -800,6 +804,108 @@ fn the_cap_holds_within_an_hour_too() {
         assert!(stats.disk_bytes <= (24 + 16) << 20, "{stats:?}");
         assert!(stats.full.records < 12, "{stats:?}");
         assert_eq!(stats.rollup.records, 12, "{stats:?}");
+    });
+}
+
+/// Kills in `count` cgroups whose paths are about as long as paths get
+/// and do not compress: about 4 KiB each as written.
+fn kills_with_long_paths(at_ms: u64, count: u64) -> Vec<Event> {
+    (1..=count)
+        .map(|n| Event {
+            at_ms,
+            kind: EventKind::OomKill {
+                cgroup: format!("/{}", noise(n, 4000)),
+            },
+        })
+        .collect()
+}
+
+#[test]
+fn a_flood_of_events_makes_way_for_newer_events_and_no_summary_for_it() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut config = config(&dir, kind);
+        // The smallest cap `tmcore run` accepts; an eighth of it is 8 MiB.
+        config.max_bytes = 64 << 20;
+        let mut store = Store::open(config).unwrap();
+        // A minute on each of three days, the first with an event of its
+        // own.
+        for day in 0..3 {
+            let mut first = snapshot(T0 + day * 24 * HOUR);
+            if day == 0 {
+                first.events = vec![oom_kill(T0)];
+            }
+            store.record(first).unwrap();
+            record_minute(&mut store, T0 + day * 24 * HOUR);
+        }
+        // Then, on the fourth day, 600 kills a minute for fifty minutes in
+        // cgroups with long names: about 69 MiB of events as stored, more
+        // than the whole cap.
+        let flood = kills_with_long_paths(0, 600);
+        let minute = |n: u64| T0 + 72 * HOUR + n * 60 * SECOND + SECOND;
+        for n in 0..50 {
+            let mut snapshot = snapshot(minute(n));
+            snapshot.events = flood.clone();
+            for event in &mut snapshot.events {
+                event.at_ms = minute(n);
+            }
+            store.record(snapshot).unwrap();
+        }
+        store.flush().unwrap();
+
+        let reader = reader(&dir);
+        let stats = reader.stats().unwrap();
+        let removed = store.removed_for_size();
+        // Every minute still has its summary, the three old days too.
+        assert_eq!(stats.rollup.records, 53, "{stats:?}");
+        assert_eq!(removed.rollup, 0, "{removed:?}");
+        assert_eq!(
+            reader.at(T0 + 30 * SECOND).unwrap().unwrap().resolution,
+            Resolution::Rollup
+        );
+        // The events hold their share, over it by no more than what is
+        // being written: a segment of up to 8 MiB and a record.
+        assert!(removed.events >= 1, "{removed:?}");
+        assert!(stats.events.payload_bytes <= (8 + 8 + 2) << 20, "{stats:?}");
+        // The newest events are the ones kept. The oldest have gone, the
+        // ordinary one among them.
+        let newest = reader.events(minute(49), minute(49)).unwrap();
+        assert_eq!(newest.events.len(), 600);
+        assert!(reader.events(T0, T0 + HOUR).unwrap().events.is_empty());
+        // A snapshot carries its events, so the flood's snapshots are
+        // large too, and the oldest of those go as full detail does under
+        // any cap. The newest stay.
+        assert!((30..50).contains(&stats.full.records), "{stats:?}");
+        assert!(removed.full >= 1, "{removed:?}");
+        assert_eq!(
+            reader.at(minute(49)).unwrap().unwrap().resolution,
+            Resolution::Full
+        );
+        // Over the cap by no more than what is being written.
+        assert!(stats.disk_bytes <= (64 + 8 + 2) << 20, "{stats:?}");
+    });
+}
+
+#[test]
+fn the_events_being_written_stay_whatever_their_share() {
+    each_backend(|kind| {
+        let dir = TempDir::new().unwrap();
+        let mut config = config(&dir, kind);
+        config.max_bytes = 1;
+        let mut store = Store::open(config).unwrap();
+        // An event on each of three days.
+        for day in 0..3 {
+            let at_ms = T0 + day * 24 * HOUR + SECOND;
+            let mut snapshot = snapshot(at_ms);
+            snapshot.events = vec![oom_kill(at_ms)];
+            store.record(snapshot).unwrap();
+        }
+        store.flush().unwrap();
+
+        let log = reader(&dir).events(T0, T0 + 72 * HOUR).unwrap();
+        let times: Vec<u64> = log.events.iter().map(|event| event.at_ms).collect();
+        assert_eq!(times, [T0 + 48 * HOUR + SECOND]);
+        assert_eq!(store.removed_for_size().events, 2);
     });
 }
 
@@ -1747,11 +1853,17 @@ fn a_roomy_size_cap_drops_nothing() {
         let dir = TempDir::new().unwrap();
         let mut store = store(&dir, kind);
         for hour in 0..3 {
+            let mut first = snapshot(T0 + hour * HOUR);
+            first.events = vec![oom_kill(T0 + hour * HOUR); 5];
+            store.record(first).unwrap();
             record_minute(&mut store, T0 + hour * HOUR);
         }
         store.flush().unwrap();
 
-        assert_eq!(reader(&dir).stats().unwrap().full.records, 3);
+        let stats = reader(&dir).stats().unwrap();
+        assert_eq!(stats.full.records, 3);
+        assert_eq!(stats.events.records, 3);
+        assert_eq!(store.removed_for_size(), Removed::default());
     });
 }
 

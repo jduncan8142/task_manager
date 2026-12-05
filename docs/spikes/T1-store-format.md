@@ -2,7 +2,7 @@
 
 Date: 2026-11-28, results added 2026-11-30, unclean stops 2026-12-02.
 Phase 2. **Measured over a day. Recommendation: keep segments and remove
-SQLite. Decision: the maintainer has kept both for now (2026-12-01); it
+SQLite. Decision: both are kept for now (the maintainer, 2026-12-01); it
 is open.**
 
 ## The candidates
@@ -270,9 +270,9 @@ without warning loses what it holds whatever the format: up to a minute
 and two sampling intervals, which is 70 seconds at the default of 5 s.
 Usually it is a minute and one interval where the interval divides a
 minute, 65 seconds at the default. The second interval goes when a
-recorder's samples fall within a few milliseconds of a minute's end, so
-that a minute now and then holds one snapshot more; and a sample that is
-late adds its delay. Reviewers measured the age of the newest stored
+recorder's samples fall a few milliseconds before a minute's end, so
+that a minute now and then holds one snapshot more; and a late sample or
+a slow write adds its delay. Reviewers measured the age of the newest stored
 snapshot on the built binary: 65 s at 5 s for recorders started at
 ordinary moments, and 70 s at some writes for two started 2 ms before a
 5 s mark; 70 s at 7 s; 120 s at 40 s; 180 s at 90 s.
@@ -300,7 +300,11 @@ snapshots each minute and four once it removed rollups too; and about
 950 to 1,570 in one write, in three tests, when the cap had that many
 small records to remove. One of those writes took over two seconds,
 which at an interval of 1 or 2 s delays the next sample, and the cap
-does the same again at each write until the small records are gone.
+does the same again at each write, for as long as large records keep
+coming, until the small records are gone. One of the three figures is
+from a 4 MiB record of events over a store that held only rollups.
+Events have since been given a share of the cap (ADR 0003), which does
+not end this: it needs a store with no full snapshots left to remove.
 
 ### A killed recorder
 
@@ -461,7 +465,8 @@ The decision between the formats is open. Two things about unclean stops
 are the maintainer's to say. Whether the tests above are enough: they
 are a guest's power cuts, with the limits listed. And whether what both
 formats lose by design is acceptable: what is in memory, up to 70
-seconds at the default interval and usually 65.
+seconds at the default interval and usually 65, and more by as long as a
+sample or a write is late.
 
 On data per app, this write-up's reading, which has not been put to the
 maintainer, and which takes it as a second reason where it may have been

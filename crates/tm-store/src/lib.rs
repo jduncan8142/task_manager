@@ -36,6 +36,11 @@ pub use rollup::{Summary, summarize};
 pub const DEFAULT_FULL_RETENTION: Duration = Duration::from_secs(24 * 3600);
 pub const DEFAULT_ROLLUP_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 pub const DEFAULT_MAX_BYTES: u64 = 512 << 20;
+/// Events may use this part of the size cap: an eighth. They are what
+/// someone else on the machine can make most of (a kill in every cgroup
+/// of theirs, each with its path), and without a share of their own they
+/// would be the last to go, after every snapshot and summary.
+pub const EVENTS_SHARE_OF_CAP: u64 = 8;
 
 const MINUTE_MS: u64 = 60_000;
 /// The file that marks a directory as holding SQLite history.
@@ -117,7 +122,9 @@ pub struct Config {
     /// Disk space the store may use. When it is exceeded the oldest data
     /// goes, full snapshots first. What is being written stays (per tier
     /// a segment file of up to 8 MiB and one record, or with SQLite the
-    /// last record), and that is how far the store can be over.
+    /// last record), and that is how far the store can be over. Events
+    /// may use an eighth of it ([`EVENTS_SHARE_OF_CAP`]): past that the
+    /// oldest events go, whatever room is left.
     pub max_bytes: u64,
 }
 
@@ -140,6 +147,7 @@ pub struct Store {
     /// The record in progress.
     minute: Option<Minute>,
     cut: Cut,
+    removed: Removed,
     /// Held for as long as the store lives; the lock goes when it closes.
     _lock: File,
 }
@@ -194,6 +202,7 @@ impl Store {
             config,
             minute: None,
             cut: Cut::default(),
+            removed: Removed::default(),
             _lock: lock,
         })
     }
@@ -253,6 +262,12 @@ impl Store {
         self.cut
     }
 
+    /// How many times this store has removed data for its size, not its
+    /// age, since it was opened.
+    pub fn removed_for_size(&self) -> Removed {
+        self.removed
+    }
+
     /// Writes out the record in progress (snapshots, their rollup and their
     /// events), then applies retention and the size cap.
     ///
@@ -298,7 +313,8 @@ impl Store {
         results.into_iter().collect()
     }
 
-    /// Applies retention as of `now_ms`, then the size cap.
+    /// Applies retention as of `now_ms`, then the events' share of the
+    /// size cap, then the cap.
     fn enforce_limits(&mut self, now_ms: u64) -> io::Result<()> {
         let cutoff = |retention: Duration| {
             now_ms.saturating_sub(u64::try_from(retention.as_millis()).unwrap_or(u64::MAX))
@@ -310,11 +326,25 @@ impl Store {
         self.backend
             .prune(Tier::Events, cutoff(self.config.rollup_retention))?;
 
+        // Events make way for newer events, not snapshots and summaries
+        // for events.
+        let share = self.config.max_bytes / EVENTS_SHARE_OF_CAP;
+        while self.backend.tier_bytes(Tier::Events)? > share {
+            if !self.backend.drop_oldest(Tier::Events)? {
+                break;
+            }
+            self.removed.events += 1;
+        }
         // Over the cap, give up detail before summaries.
         for tier in Tier::ALL {
             while self.backend.size_bytes()? > self.config.max_bytes {
                 if !self.backend.drop_oldest(tier)? {
                     break;
+                }
+                match tier {
+                    Tier::Full => self.removed.full += 1,
+                    Tier::Rollup => self.removed.rollup += 1,
+                    Tier::Events => self.removed.events += 1,
                 }
             }
         }
@@ -366,6 +396,16 @@ impl Minute {
         self.kept = (self.kept.0.min(taken_at_ms), self.kept.1.max(taken_at_ms));
         Ok(())
     }
+}
+
+/// How many times a store removed the oldest data of each kind because of
+/// its size (the cap, or for events their share of it) and not its age.
+/// Each time is a segment file, or with SQLite a minute of records.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Removed {
+    pub full: u64,
+    pub rollup: u64,
+    pub events: u64,
 }
 
 /// Snapshots that were too large to keep whole, by what became of them.

@@ -1,9 +1,9 @@
 # 0003: How history is kept
 
-Date: 2026-11-28, last changed 2026-12-02. Status: accepted, except the
+Date: 2026-11-28, last changed 2026-12-05. Status: accepted, except the
 on-disk format. Spike [T1](../spikes/T1-store-format.md) has had its
-24-hour run and recommends segments. The maintainer has kept both formats
-for now (2026-12-01), and the decision is open.
+24-hour run and recommends segments. Both formats are kept for now (the
+maintainer, 2026-12-01), and the decision is open.
 
 ## Context
 
@@ -114,9 +114,11 @@ on-disk format to a spike.
 7. **Retention follows the recorded timestamps, the size cap follows disk
    use.** After each write, records older than their tier's limit go (a
    segment file once the hour or day it is named for, and the six minutes
-   a record can reach beyond it, are past the limit), then,
-   while the store is over its cap, the oldest data goes: full snapshots
-   first, then rollups, events last. What is being written always stays: a
+   a record can reach beyond it, are past the limit). Then, while events
+   take more than their share of the cap, an eighth, the oldest events
+   go. Then, while the store is over its cap, the oldest data goes: full
+   snapshots first, then rollups, events last. What is being written
+   always stays: a
    segment file (up to 8 MiB and one record) per tier, or with SQLite the
    last record of each tier. That is how far the store can be over its cap,
    and it is what is protected, not whatever carries the latest timestamp:
@@ -184,11 +186,14 @@ on-disk format to a spike.
   the default interval, is lost if the recorder is killed without a
   chance to flush (SIGKILL, the OOM killer), or loses power: what it held
   in memory. Usually it is a minute and one interval where the interval
-  divides a minute, 65 seconds at the default, and a sample that is late
-  adds its delay. Both backends were killed and had their power cut in a
-  guest, and in those tests no stop lost more (T1 write-up, under unclean
-  stops, with what they do not show); a recorder stopped again before its
-  first minute ends has stored nothing of that run either. With SQLite
+  divides a minute, 65 seconds at the default. A late sample or a slow
+  write adds its delay, and so does a clock that is set back within the
+  minute being collected, or stands still: that minute stays open, for
+  1,024 samples at most. Both backends were killed and had their power
+  cut in a guest, and in those tests no stop lost more (T1 write-up,
+  under unclean stops, with what they do not show); a recorder killed
+  again before its first minute is written has stored nothing of that
+  run either. With SQLite
   that took syncing at every commit: as first set up it lost minutes it
   had written. A stop between a minute's snapshots and its rollup leaves
   that minute without a rollup, and one after the rollup leaves its
@@ -231,17 +236,35 @@ on-disk format to a spike.
   the same with the limit at 48 MiB; nobody had made them before. A record
   that the recorder itself wrote, at the 60 MiB limit, cost 352 MiB and 377
   MiB with `--pretty`.
-- Under the size cap, events are the last to go, and they are what a
-  local user can make most of: someone who can cause OOM kills in
-  cgroups with long names can fill the cap with events, and then full
-  snapshots and rollups make way for them. A reviewer did it at the
-  default cap in about 150 samples. Nothing says that the cap removed
-  data; `tmcore history` shows only the oldest record moving. With
-  SQLite the cap also makes a sync for every minute of records it
+- Events may use an eighth of the cap, and past it the oldest events
+  go. They are what a local user can make most of: before they had a
+  share, someone who could cause OOM kills in cgroups with long names
+  could fill the cap with events, and full snapshots and then rollups
+  made way for them (a reviewer did it at the default cap in about 150
+  samples). Now the events' records hold their share and what is being
+  written, and a flood pushes out older events first, the machine's own
+  among them. It still shortens the day of full detail, because a
+  snapshot carries its events and grows with them. In a test at the
+  smallest cap, 64 MiB, with 1.4 MiB of events a minute for fifty
+  minutes, no rollup was removed, and the snapshots of forty of those
+  minutes stayed with segments and of forty-one with SQLite. With the
+  share taken out, five stayed with segments and the rollups of three
+  earlier days went. `tmcore run` says on standard error when history was
+  removed for its size and not its age, at most once an hour and when
+  it stops; the history itself does not say, and `tmcore history` shows
+  only the oldest record moving.
+- With SQLite the cap makes a sync for every minute of records it
   removes: about 950 to 1,570 in one write in three reviewers' tests,
-  over two seconds in one of them, which at an interval of 1 or 2 s
-  delays the next sample, and it comes again at each write until the
-  small records are gone.
+  over two seconds in one of them (on one machine, whose storage was
+  not recorded), which at an interval of 1 or 2 s delays the next
+  sample. It takes the cap removing small records in number, which are
+  rollups, about 10,080 of them in a week, and it came again at each
+  write for as long as large records kept coming. One reviewer's
+  figure is from a 4 MiB record of events over a store that held only
+  rollups. The events' share does not end it: a store with no full
+  snapshots left to remove still gives up rollups this way, to events
+  being written or to anything else. The flood in the test above did
+  not reach that.
 - SQLite does not return freed pages to the filesystem, so the database
   file stays at its high-water mark, plus a write-ahead log that is cut
   back to 8 MiB when it starts again after a checkpoint, or to the write

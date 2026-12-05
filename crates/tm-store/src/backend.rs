@@ -109,5 +109,10 @@ pub trait Backend {
     /// Bytes this backend occupies on disk.
     fn size_bytes(&self) -> io::Result<u64>;
 
+    /// Bytes one tier occupies on disk, or as near as the backend can
+    /// tell: its segment files, or with SQLite its payloads, without the
+    /// pages' own overhead.
+    fn tier_bytes(&self, tier: Tier) -> io::Result<u64>;
+
     fn stats(&self, tier: Tier) -> io::Result<TierStats>;
 }
