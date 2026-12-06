@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use lexopt::prelude::*;
-use tm_store::BackendKind;
 
 pub const USAGE: &str = "\
 Usage: tmcore <command> [options]
@@ -38,7 +37,6 @@ Options for run:
   --no-redact               Do not mask secret-looking command-line
                             arguments, on output or in the history
   --state-dir <DIR>         Where the history is kept
-  --backend <NAME>          History format: segments (default) or sqlite
   --keep-full-hours <N>     How long full snapshots are kept at least
                             (default 24; about an hour more at most)
   --keep-rollup-days <N>    How long one-minute summaries and events are
@@ -107,7 +105,6 @@ pub struct RunArgs {
 #[derive(Debug, PartialEq, Eq)]
 pub struct StoreArgs {
     pub state_dir: Option<PathBuf>,
-    pub backend: BackendKind,
     pub keep_full: Duration,
     pub keep_rollup: Duration,
     pub max_bytes: u64,
@@ -117,7 +114,6 @@ impl Default for StoreArgs {
     fn default() -> Self {
         Self {
             state_dir: None,
-            backend: BackendKind::Segments,
             keep_full: tm_store::DEFAULT_FULL_RETENTION,
             keep_rollup: tm_store::DEFAULT_ROLLUP_RETENTION,
             max_bytes: tm_store::DEFAULT_MAX_BYTES,
@@ -206,9 +202,7 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     let mut store_option = None;
     while let Some(arg) = parser.next()? {
         // Remember one history option, to name it if --no-store rules it out.
-        if let Long(
-            name @ ("state-dir" | "backend" | "keep-full-hours" | "keep-rollup-days" | "max-mb"),
-        ) = arg
+        if let Long(name @ ("state-dir" | "keep-full-hours" | "keep-rollup-days" | "max-mb")) = arg
         {
             store_option = Some(format!("--{name}"));
         }
@@ -220,7 +214,6 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
             Long("no-store") => no_store = true,
             Long("no-redact") => redact = false,
             Long("state-dir") => store.state_dir = Some(PathBuf::from(parser.value()?)),
-            Long("backend") => store.backend = backend(&parser.value()?.string()?)?,
             Long("keep-full-hours") => {
                 let hours = number(&mut parser, "--keep-full-hours", 1, 8760)?;
                 store.keep_full = Duration::from_secs(hours * 3600);
@@ -300,17 +293,6 @@ fn history(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
         }
     }
     Ok(Command::History(args))
-}
-
-fn backend(name: &str) -> Result<BackendKind, lexopt::Error> {
-    match name {
-        "segments" => Ok(BackendKind::Segments),
-        #[cfg(feature = "sqlite")]
-        "sqlite" => Ok(BackendKind::Sqlite),
-        #[cfg(not(feature = "sqlite"))]
-        "sqlite" => Err("this build of tmcore has no sqlite backend".into()),
-        _ => Err(format!("unknown backend {name:?}; use segments or sqlite").into()),
-    }
 }
 
 /// The value of the option just parsed, as a whole number within bounds.
@@ -434,7 +416,6 @@ mod tests {
             args.store,
             Some(StoreArgs {
                 state_dir: Some("/var/tmp/x".into()),
-                backend: BackendKind::Segments,
                 keep_full: Duration::from_secs(6 * 3600),
                 keep_rollup: Duration::from_secs(30 * 86_400),
                 max_bytes: 64 << 20,
@@ -462,33 +443,9 @@ mod tests {
     }
 
     #[test]
-    fn backends() {
-        assert_eq!(
-            run_args(&["run", "--backend", "segments"])
-                .store
-                .unwrap()
-                .backend,
-            BackendKind::Segments
-        );
-        assert!(
-            parse_args(&["run", "--backend", "papyrus"])
-                .unwrap_err()
-                .contains("unknown backend")
-        );
-        #[cfg(feature = "sqlite")]
-        assert_eq!(
-            run_args(&["run", "--backend", "sqlite"])
-                .store
-                .unwrap()
-                .backend,
-            BackendKind::Sqlite
-        );
-        #[cfg(not(feature = "sqlite"))]
-        assert!(
-            parse_args(&["run", "--backend", "sqlite"])
-                .unwrap_err()
-                .contains("no sqlite backend")
-        );
+    fn the_history_has_one_format_and_no_option_to_choose_it() {
+        let error = parse_args(&["run", "--backend", "segments"]).unwrap_err();
+        assert!(error.contains("--backend"), "{error}");
     }
 
     #[test]

@@ -19,7 +19,7 @@ progress, and [docs/adr](docs/adr) for recorded decisions.
 
 ## Build
 
-Developed and tested with Rust 1.100. The declared minimum is 1.89, which
+Developed and tested with Rust 1.100. The declared minimum is 1.88, which
 nothing checks yet.
 
 ```sh
@@ -101,12 +101,12 @@ systemctl --user daemon-reload
 systemctl --user enable --now tmcore
 ```
 
-Two history formats exist for now, append-only segment files (the default)
-and SQLite (`cargo build --release --features sqlite`, then
-`tmcore run --backend sqlite`). They have been compared over a full day,
-and the comparison recommends removing SQLite, so a new history is best
-not started with it. Both are kept for now and the choice is open; see
-[docs/spikes/T1-store-format.md](docs/spikes/T1-store-format.md).
+History is kept in append-only segment files. SQLite was tried beside
+them and removed: it helped neither speed nor what survives a power cut
+([docs/spikes/T1-store-format.md](docs/spikes/T1-store-format.md)). A
+history directory that an earlier build made in the SQLite format is
+refused, with an error that says so; nothing reads or expires it any
+more, so delete it by hand.
 
 ## Development
 

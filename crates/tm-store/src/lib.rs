@@ -17,8 +17,6 @@ mod backend;
 mod codec;
 mod rollup;
 mod segments;
-#[cfg(feature = "sqlite")]
-mod sqlite;
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -44,7 +42,8 @@ pub const DEFAULT_MAX_BYTES: u64 = 512 << 20;
 pub const EVENTS_SHARE_OF_CAP: u64 = 8;
 
 const MINUTE_MS: u64 = 60_000;
-/// The file that marks a directory as holding SQLite history.
+/// The file of a history in the SQLite format, which builds before the
+/// choice of segment files (spike T1) could write.
 const SQLITE_FILE: &str = "history.sqlite";
 /// Open flag: fail rather than follow a symbolic link at the final path.
 pub(crate) const NOFOLLOW: i32 = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
@@ -91,29 +90,9 @@ const _: () = assert!(
     MAX_CHUNK_BYTES + (MAX_CHUNK_BYTES >> 8) + (64 << 10) <= backend::MAX_RECORD_BYTES as u64
 );
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackendKind {
-    /// Append-only segment files. The default.
-    Segments,
-    /// One SQLite database.
-    #[cfg(feature = "sqlite")]
-    Sqlite,
-}
-
-impl BackendKind {
-    pub fn name(self) -> &'static str {
-        match self {
-            BackendKind::Segments => "segments",
-            #[cfg(feature = "sqlite")]
-            BackendKind::Sqlite => "sqlite",
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Config {
     pub dir: PathBuf,
-    pub backend: BackendKind,
     /// How long full snapshots are kept at least. Segment files go whole,
     /// so about an hour longer at most.
     pub full_retention: Duration,
@@ -122,8 +101,8 @@ pub struct Config {
     pub rollup_retention: Duration,
     /// Disk space the store may use. When it is exceeded the oldest data
     /// goes, full snapshots first. What is being written stays (per tier
-    /// a segment file of up to 8 MiB and one record, or with SQLite the
-    /// last record), and that is how far the store can be over. The
+    /// a segment file of up to 8 MiB and one record), and that is how far
+    /// the store can be over. The
     /// records of events may use an eighth of it
     /// ([`EVENTS_SHARE_OF_CAP`]): past that the oldest events go, whatever
     /// room is left.
@@ -134,7 +113,6 @@ impl Config {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
-            backend: BackendKind::Segments,
             full_retention: DEFAULT_FULL_RETENTION,
             rollup_retention: DEFAULT_ROLLUP_RETENTION,
             max_bytes: DEFAULT_MAX_BYTES,
@@ -158,8 +136,8 @@ impl Store {
     /// Opens the directory for writing, creating it if needed.
     ///
     /// Fails with [`io::ErrorKind::WouldBlock`] if another store has it
-    /// open, and with [`io::ErrorKind::InvalidInput`] if it already holds
-    /// history written by a different backend.
+    /// open, and with [`io::ErrorKind::Unsupported`] if it holds history
+    /// in a format this build cannot read.
     pub fn open(config: Config) -> io::Result<Self> {
         private_dir(&config.dir)?;
 
@@ -187,20 +165,9 @@ impl Store {
             },
         )?;
 
-        if let Some(existing) = detect(&config.dir)?
-            && existing != config.backend
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "{} already holds history in the {} format",
-                    config.dir.display(),
-                    existing.name()
-                ),
-            ));
-        }
+        detect(&config.dir)?;
         Ok(Self {
-            backend: open_backend(&config.dir, config.backend, true)?,
+            backend: open_backend(&config.dir, true)?,
             config,
             minute: None,
             cut: Cut::default(),
@@ -316,22 +283,8 @@ impl Store {
     }
 
     /// Applies retention as of `now_ms`, then the events' share of the
-    /// size cap, then the cap, as one step for a backend that has such
-    /// steps.
+    /// size cap, then the cap.
     fn enforce_limits(&mut self, now_ms: u64) -> io::Result<()> {
-        self.backend.begin_removals()?;
-        let outcome = self.remove_what_is_due(now_ms);
-        let ended = self.backend.end_removals(outcome.is_ok());
-        let removed = outcome?;
-        ended?;
-        self.removed.full_bytes += removed.full_bytes;
-        self.removed.rollup_bytes += removed.rollup_bytes;
-        self.removed.events_bytes += removed.events_bytes;
-        Ok(())
-    }
-
-    /// What [`Store::enforce_limits`] removes. Returns what went for size.
-    fn remove_what_is_due(&mut self, now_ms: u64) -> io::Result<Removed> {
         let cutoff = |retention: Duration| {
             now_ms.saturating_sub(u64::try_from(retention.as_millis()).unwrap_or(u64::MAX))
         };
@@ -342,17 +295,16 @@ impl Store {
         self.backend
             .prune(Tier::Events, cutoff(self.config.rollup_retention))?;
 
-        let mut removed = Removed::default();
         // The records of events make way for newer ones, not snapshots
-        // and summaries for them. Their size is asked for once: with
-        // SQLite it is a sum over every record of them.
+        // and summaries for them. Their size is asked for once, and each
+        // removal says what it freed.
         let share = self.config.max_bytes / EVENTS_SHARE_OF_CAP;
         let mut events = self.backend.tier_bytes(Tier::Events)?;
         while events > share {
             let Some(freed) = self.backend.drop_oldest(Tier::Events)? else {
                 break;
             };
-            removed.events_bytes += freed;
+            self.removed.events_bytes += freed;
             events = events.saturating_sub(freed);
         }
         // Over the cap, give up detail before summaries.
@@ -362,13 +314,13 @@ impl Store {
                     break;
                 };
                 match tier {
-                    Tier::Full => removed.full_bytes += freed,
-                    Tier::Rollup => removed.rollup_bytes += freed,
-                    Tier::Events => removed.events_bytes += freed,
+                    Tier::Full => self.removed.full_bytes += freed,
+                    Tier::Rollup => self.removed.rollup_bytes += freed,
+                    Tier::Events => self.removed.events_bytes += freed,
                 }
             }
         }
-        Ok(removed)
+        Ok(())
     }
 }
 
@@ -420,9 +372,7 @@ impl Minute {
 
 /// How much a store removed of each kind of record because of its size
 /// (the cap, or for events their share of it) and not its age: the bytes
-/// of the segment files, or with SQLite of the records. Counted when a
-/// write's removals are done; a write that fails part of the way does not
-/// count what it had removed.
+/// of the segment files that went.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Removed {
     pub full_bytes: u64,
@@ -528,13 +478,11 @@ pub struct EventLog {
 /// Read-only access to a history directory.
 pub struct Reader {
     backend: Box<dyn Backend>,
-    kind: BackendKind,
 }
 
 /// What a history directory currently holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StoreStats {
-    pub backend: &'static str,
     /// Bytes the store occupies on disk, as its size cap counts them.
     pub disk_bytes: u64,
     pub full: TierStats,
@@ -547,15 +495,14 @@ impl Reader {
     /// history, and with [`io::ErrorKind::Unsupported`] if it holds history
     /// in a format this build cannot read.
     pub fn open(dir: &Path) -> io::Result<Self> {
-        let kind = detect(dir)?.ok_or_else(|| {
-            io::Error::new(
+        if !detect(dir)? {
+            return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("no history in {}", dir.display()),
-            )
-        })?;
+            ));
+        }
         Ok(Self {
-            backend: open_backend(dir, kind, false)?,
-            kind,
+            backend: open_backend(dir, false)?,
         })
     }
 
@@ -690,7 +637,6 @@ impl Reader {
 
     pub fn stats(&self) -> io::Result<StoreStats> {
         Ok(StoreStats {
-            backend: self.kind.name(),
             disk_bytes: self.backend.size_bytes()?,
             full: self.backend.stats(Tier::Full)?,
             rollup: self.backend.stats(Tier::Rollup)?,
@@ -801,30 +747,26 @@ pub(crate) fn ours_alone(found: &fs::Metadata, path: &Path) -> io::Result<()> {
     ))
 }
 
-/// Which backend, if any, has data in `dir`. An error if it is one this
-/// build was made without.
-fn detect(dir: &Path) -> io::Result<Option<BackendKind>> {
+/// Whether `dir` holds history. An error if it holds history in the SQLite
+/// format: nothing reads that any more, and nothing must be started beside
+/// it as if it were not there. No recorder can open it to expire it, so
+/// the error says that it is the user's to delete.
+fn detect(dir: &Path) -> io::Result<bool> {
     if dir.join(SQLITE_FILE).is_file() {
-        #[cfg(feature = "sqlite")]
-        return Ok(Some(BackendKind::Sqlite));
-        #[cfg(not(feature = "sqlite"))]
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
-                "{} holds history in the sqlite format, which this build of tmcore cannot read",
+                "{} holds history in the SQLite format, which tmcore no longer reads or \
+                 expires; it holds command lines, and is yours to delete",
                 dir.display()
             ),
         ));
     }
-    Ok(segments::Segments::exists_in(dir).then_some(BackendKind::Segments))
+    Ok(segments::Segments::exists_in(dir))
 }
 
-fn open_backend(dir: &Path, kind: BackendKind, write: bool) -> io::Result<Box<dyn Backend>> {
-    Ok(match kind {
-        BackendKind::Segments => Box::new(segments::Segments::open(dir, write)?),
-        #[cfg(feature = "sqlite")]
-        BackendKind::Sqlite => Box::new(sqlite::Sqlite::open(dir, write)?),
-    })
+fn open_backend(dir: &Path, write: bool) -> io::Result<Box<dyn Backend>> {
+    Ok(Box::new(segments::Segments::open(dir, write)?))
 }
 
 #[cfg(test)]

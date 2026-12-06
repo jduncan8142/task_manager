@@ -1,10 +1,10 @@
 # T1: which on-disk format for history?
 
 Date: 2026-11-28, results added 2026-11-30, unclean stops 2026-12-02,
-wording and what has changed since 2026-12-05.
+decision 2026-12-05.
 Phase 2. **Measured over a day. Recommendation: keep segments and remove
-SQLite. Decision: both are kept for now (on 2026-12-01 the maintainer
-was thinking of keeping them); it is open.**
+SQLite. Decided 2026-12-05: segments. SQLite has been removed, and what
+follows describes both as they were.**
 
 ## The candidates
 
@@ -308,10 +308,17 @@ events over rollups of 3 KB; the timing is one machine's, whose storage
 was not recorded; and a week holds about 10,080 rollups, which is how
 many there can be to remove.
 
-Since 2026-12-05 all that a write removes is one transaction, so
-removals are one commit a write at most, and a write is once a minute
-unless the minute is split into several records (ADR 0003, under its
-consequences, with what was measured after).
+On 2026-12-05, before SQLite was removed, all that a write removed was
+made one transaction, and the size of the events' records was asked for
+once a write, where the events' share of the cap as first written
+summed them again at every removal. A reviewer's flood over 9,000 small
+records of events had taken 3.5 to 10.3 s a write, for up to 1,768
+removals and 1,792 syncs; after, the same writes took 0.06 to 0.13 s
+and made 5 to 7 syncs (release builds on one machine, where a sync
+costs about 0.25 ms; most of the time saved there was the sum). At the
+cap, another reviewer's call that removed about 2,400 small records
+made 6 syncs, and 2,423 with the transaction taken out (a debug build,
+an 8 MiB cap).
 
 ### A killed recorder
 
@@ -453,7 +460,8 @@ bundled C libraries with its advisories to follow (zstd stays either
 way), and a minimum Rust version of 1.89 where 1.88 would do.
 
 **Recommended: segments stay, and SQLite, the `sqlite` feature, `rusqlite`
-and the `--backend` option go.** That is not decided and not done here.
+and the `--backend` option go.** That was decided on 2026-12-05 and has
+been done (below).
 
 The tests of unclean stops, made after this was written, do not change
 it. They found a fault in how SQLite was set up and, once that was put
@@ -468,19 +476,23 @@ for now, until the power-loss case could be tested; that the project has
 to make sure no data is lost in an unclean stop; and that data per app
 will be needed.
 
-The decision between the formats is open. Two things about unclean stops
-are the maintainer's to say. Whether the tests above are enough: they
-are a guest's power cuts, with the limits listed. And whether what both
-formats lose by design is acceptable: what is in memory, up to 70
-seconds at the default interval and usually 65, and more by as long as a
-sample or a write is late, or by as long as a clock that was set back
-keeps a minute open (ADR 0003).
+2026-12-05: the maintainer decided for segments: SQLite goes if it
+helps neither performance nor durability, and by the measurements above
+it helps neither. It has been removed (the backend, the `sqlite`
+feature, `rusqlite`, the `--backend` option), and the minimum Rust
+version is 1.88 again. Its code is in the repository's history up to
+#8. A directory that holds a SQLite history is still recognized, and
+refused.
 
-On data per app, this write-up's reading, and it takes it as a second
-reason where it may have been a remark (what was meant was asked of the
-maintainer on 2026-12-02 and is open): as built, both
-formats hold the same records, so what a record
-holds per app is for the schema and the rollup to settle (`TODO.md`,
-phase 3) and does not tell the formats apart. If what is meant is asking
-for one app's history over time, a database with an index and
-append-only files could differ, and that has not been looked at.
+On unclean stops, the maintainer accepted what is lost by design at the
+default, about a minute, and asked that how often history is written be
+adjustable, with a floor set by measurement (`TODO.md`).
+
+On data per app, the maintainer meant both: what a summary holds for
+each app, and one app's history over time. The second was looked at
+that day. A week of summaries on the dev workstation (9,287 records,
+26.7 MiB as stored) was read and decoded in 0.35 s, and a day of them
+in 0.06 s (a release build, segments), so one app's history can be had
+by going through the summaries. SQLite as built would have done the
+same, since both formats kept the same compressed records by time.
+What a summary keeps for each app is in `TODO.md`, under phase 3.
