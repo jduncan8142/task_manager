@@ -1233,9 +1233,15 @@ fn a_stretch_that_cannot_be_written_is_dropped_and_the_minute_keeps_its_rollup()
     // On the way out the rest is written; the tier that is not there
     // may make that an error too.
     let _ = store.flush();
-
     assert!(full.is_file());
+    // The stretch is gone, not kept for another try: with the tier back,
+    // nothing more is written of it.
+    fs::remove_file(&full).unwrap();
+    fs::create_dir(&full).unwrap();
+    store.flush().unwrap();
+
     let backend = open_backend(&dir.path().join("history"), false).unwrap();
+    assert_eq!(backend.range_all(Tier::Full, 0, u64::MAX).unwrap().len(), 0);
     // The events of the stretch were written though its snapshots were
     // not, and the minute has its rollup: of the two snapshots before
     // the failure. The one that met it is in no record and no rollup.
@@ -1979,8 +1985,9 @@ fn a_sqlite_history_is_refused_and_not_ignored() {
             // The index of the log holds no records, and is not said to.
             let index = left[0].ends_with("-shm");
             assert_eq!(said.contains("may hold command lines"), !index, "{said}");
-            // It is this user's own file.
+            // It is this user's own file, in this user's own directory.
             assert!(!said.contains("another user"), "{said}");
+            assert!(said.contains("is yours to delete"), "{said}");
         }
         // Nothing was started beside it.
         assert!(!history.join("full").exists(), "{left:?}");
@@ -2017,6 +2024,7 @@ fn a_link_by_the_name_of_a_sqlite_history_is_not_followed() {
                 assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{name} {kind}");
                 let said = error.to_string();
                 assert!(said.contains(said_to_be), "{said}");
+                assert!(said.contains("it is yours to remove"), "{said}");
                 assert!(!said.contains("command lines"), "{said}");
                 assert!(!said.contains("target"), "{said}");
             }

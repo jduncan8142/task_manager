@@ -73,6 +73,12 @@ fn what_writing_more_often_costs() {
     let to_ms = source.stats(Tier::Full).unwrap().newest_ms.unwrap();
     let from_ms = to_ms.saturating_sub(hours * 3_600_000);
 
+    // Nothing is added to what an earlier run left, and that is found
+    // out before any work is done.
+    for seconds in INTERVALS {
+        let dir = scratch.join(format!("every-{seconds}"));
+        assert!(!dir.exists(), "{} is in the way", dir.display());
+    }
     println!(
         "every  snapshots  records  syncs  full MiB  x      events MiB  rollup MiB  \
          cpu s    clock s  longest ms  answer ms"
@@ -80,8 +86,6 @@ fn what_writing_more_often_costs() {
     let mut base = None;
     for seconds in INTERVALS {
         let dir = scratch.join(format!("every-{seconds}"));
-        // Not added to what an earlier run left.
-        assert!(!dir.exists(), "{} is in the way", dir.display());
         let _scratch = Scratch(dir.clone());
         let mut store = Store::open(Config {
             // Nothing is to go for its age or its size while it is measured.

@@ -326,23 +326,35 @@ fn a_killed_recorder_keeps_what_it_had_written() {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         now.unwrap().as_secs()
     };
+    // Kills the recorder when it goes out of scope, so that a failure on
+    // the way does not leave one running.
+    struct Recording(std::process::Child);
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
     // A minute that ends while this runs spoils it: the end of a minute
     // writes at any setting, and what is to be seen is a write that only
     // the setting explains. So it starts where the minute has room, and
     // tries once more if a slow machine ran it over the end all the same.
+    // The write comes at most eleven seconds after the start; the wait
+    // is twice that, for a recorder that is slow to start.
     for attempt in 1..=2 {
-        while clock() % 60 > 45 {
+        while clock() % 60 > 35 {
             std::thread::sleep(Duration::from_millis(250));
         }
         let state = TempDir::new().unwrap();
         let began_in = clock() / 60;
-        let mut recording = command()
+        let recording = command()
             .args(["run", "--interval", "1", "--write-every", "10"])
             .arg("--state-dir")
             .arg(state.path())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let recording = Recording(recording);
         // How many records of snapshots and of summaries the history holds.
         let records = || {
             let report = with_state(&["history"], state.path());
@@ -357,20 +369,19 @@ fn a_killed_recorder_keeps_what_it_had_written() {
         // A stretch of ten seconds on the clock ends within ten seconds,
         // and is written with the first sample after it.
         let began = std::time::Instant::now();
-        while records().0 == 0 && began.elapsed() < Duration::from_secs(13) {
+        while records().0 == 0 && began.elapsed() < Duration::from_secs(23) {
             std::thread::sleep(Duration::from_millis(200));
         }
         let (written, summaries) = records();
         let same_minute = clock() / 60 == began_in;
         // No signal it can answer: nothing more is written out.
-        recording.kill().unwrap();
-        recording.wait().unwrap();
+        drop(recording);
         if !same_minute {
             assert!(attempt < 2, "the minute ended during both tries");
             continue;
         }
 
-        assert!(written >= 1, "nothing was written within thirteen seconds");
+        assert!(written >= 1, "nothing was written within 23 seconds");
         // Written because the stretch ended: the minute has not.
         assert_eq!(summaries, 0);
         assert!(records().0 >= written);

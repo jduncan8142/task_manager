@@ -31,7 +31,16 @@ on-disk format to a spike.
    the wall clock ends, counted from the Unix epoch, and at the end of
    the minute whatever is left. The rollup stays one a minute, written
    when the minute ends, which is why 60 is the longest setting as well
-   as the default; that, like the floor, is the author's choice. What that costs is under the consequences.
+   as the default; that, like the floor, is the author's choice. A
+   setting that does not divide 60 has one record more in every minute,
+   the short one that the end of the minute cuts off, so it writes at
+   least as many records as the next lower setting that does (10, 12,
+   15, 20 and 30 divide it) while losing more: 45 writes as often as
+   30, and 25 a little more often than 20. The setting is not checked against `--interval`: where the
+   sampling interval is as long or longer, every snapshot is a record
+   of its own, as it is at the default from `--interval 60` up. That
+   too is the author's choice. What a short setting costs is under the
+   consequences.
    Full records are kept
    for 24 hours, rollups and events for 7 days; both limits are options.
    "Kept for" is a minimum: the store removes a whole segment
@@ -271,10 +280,16 @@ on-disk format to a spike.
   machine with larger snapshots takes more at every setting, and how
   much more a short setting takes depends on how many snapshots share
   a record, which changes with `--interval`; neither was measured. The
-  most it can be is `60 / write-every` times, 6 at 10, for text that
-  is the same from one sample to the next and is paid for once a
-  record: a reviewer of this change added 100 KiB to 1.9 MiB of such
-  text to every snapshot and got 2.0 times at 30 and 6.0 at 10. That
+  most it can be is as many times as there are records in a minute,
+  for text that is the same from one sample to the next and is paid
+  for once a record. That is `60 / write-every` for a setting that
+  divides 60, 6 at 10, and up to one more for any other (item 1); the
+  settings measured above all divide it. Reviewers of the change that
+  added the setting measured both through the store: 100 KiB to 1.9 MiB
+  of such text added to every snapshot took 2.0 times as much at 30
+  and 6.0 at 10; and with snapshots every 5 seconds, 45 and 40 wrote
+  2.0 records a minute, as 30 does, 59 wrote 1.9, 25 wrote 3.2 and 11
+  wrote 6.0. That
   is also what a short setting gives another user of the machine (see
   the ways listed under the events' share, below).
   Two more limits of the figures: the processor time is that of the
@@ -383,7 +398,9 @@ on-disk format to a spike.
     of 25 KiB over 29.7 MiB of the machine's own. At the default cap it
     is about five hours with a record a sample.
   - Below 60 seconds of `--write-every`, what such a user adds to
-    every sample costs up to `60 / write-every` times as much, so the
+    every sample costs up to as many times as much as there are
+    records in a minute (`60 / write-every` for a setting that divides
+    60, up to one more for any other), so the
     same effort pushes out the day of full detail, and fills the
     events' share, that much sooner. A reviewer of the change that
     added the setting measured it through the store, ten minutes at
