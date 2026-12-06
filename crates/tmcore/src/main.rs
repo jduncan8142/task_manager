@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Serialize;
 use tm_collect::{HostFacts, LocalFs, Options, Sampler};
 use tm_schema::{Mode, Snapshot};
-use tm_store::{Cut, Reader, Removed, Store, StoreStats};
+use tm_store::{Cut, Reader, Rebuilt, Removed, Store, StoreStats};
 
 use cli::{AtArgs, Command, EventsArgs, HistoryArgs, QueryArgs, RunArgs, StoreArgs};
 
@@ -142,6 +142,13 @@ fn history(args: &HistoryArgs) -> io::Result<()> {
 /// fails. Whatever ends it, snapshots still buffered are written out.
 fn run(args: &RunArgs) -> io::Result<()> {
     let mut store = args.store.as_ref().map(open_store).transpose()?;
+    for line in store
+        .iter()
+        .flat_map(|store| rebuilt_lines(store.rebuilt()))
+    {
+        // Recording goes on whether or not anyone reads standard error.
+        let _ = writeln!(io::stderr(), "{line}");
+    }
     let stop = stop_signal()?;
     let mut probe = Probe::new(args.redact);
     let mut due = Instant::now();
@@ -207,6 +214,29 @@ fn cut_line(cut: Cut, said: Cut, since_said: Option<Duration>) -> Option<String>
             cut.without_text, cut.not_kept
         )
     })
+}
+
+/// What to say about what the store made again when it was opened: that
+/// an earlier run stopped without writing out, which nothing else says,
+/// and what could be made of what it left. Nothing after a stop that
+/// wrote everything.
+fn rebuilt_lines(rebuilt: &Rebuilt) -> Vec<String> {
+    let mut lines = Vec::new();
+    if rebuilt.rollups > 0 || rebuilt.events > 0 {
+        lines.push(format!(
+            "tmcore: an earlier run stopped without writing out; made again from the \
+             snapshots it had written: {} of the one-minute summaries, {} of the records \
+             of events",
+            rebuilt.rollups, rebuilt.events
+        ));
+    }
+    if let Some(why) = &rebuilt.failed {
+        lines.push(format!(
+            "tmcore: not all of the newest history could be read to make missing \
+             summaries and events again ({why}); recording goes on"
+        ));
+    }
+    lines
 }
 
 /// How often at most `tmcore run` says that history was removed for its
@@ -453,6 +483,43 @@ fn printable(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_made_again_at_the_start_is_said_and_nothing_after_a_clean_stop() {
+        assert!(rebuilt_lines(&Rebuilt::default()).is_empty());
+
+        let lines = rebuilt_lines(&Rebuilt {
+            rollups: 2,
+            events: 1,
+            failed: None,
+        });
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("stopped without writing out"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].contains("2 of the one-minute summaries"),
+            "{lines:?}"
+        );
+        assert!(lines[0].contains("1 of the records of events"), "{lines:?}");
+
+        // What could not be read is said as well, with what was made.
+        let lines = rebuilt_lines(&Rebuilt {
+            rollups: 1,
+            events: 0,
+            failed: Some("a record is damaged".into()),
+        });
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("a record is damaged"), "{lines:?}");
+        assert!(lines[1].contains("recording goes on"), "{lines:?}");
+        let lines = rebuilt_lines(&Rebuilt {
+            rollups: 0,
+            events: 0,
+            failed: Some("a record is damaged".into()),
+        });
+        assert_eq!(lines.len(), 1);
+    }
 
     #[test]
     fn snapshots_cut_are_reported_when_the_counts_change_and_at_most_once_a_minute() {

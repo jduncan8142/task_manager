@@ -24,7 +24,10 @@ on-disk format to a spike.
    snapshots of the current wall-clock minute as they arrive, and
    summarizes them as it goes. When the minute ends it writes them as one
    record of the *full* tier, the summary as one record of the *rollup*
-   tier, and any events in them as one record of the *events* tier. Each
+   tier, and any events in them as one record of the *events* tier:
+   the snapshots first, then their events, and the rollup last, so that
+   a rollup that reaches as far as the newest snapshots says that
+   nothing before it was left out. Each
    tier is written whether or not another could be. `--write-every`
    (10, 12, 15, 20, 30 or 60 seconds, default 60) has the snapshots and
    the events written more often: a record of each when a stretch of
@@ -125,7 +128,9 @@ on-disk format to a spike.
    last finished minute, or stretch of `--write-every`; a file the
    recorder removes meanwhile is, to them, simply gone. A stop signal
    (SIGINT, SIGTERM, SIGHUP, SIGQUIT) writes out the unfinished minute
-   first.
+   first. A recorder that opens the history first makes again what a
+   stop without that left out of what had been written (the maintainer,
+   2026-12-06; under the consequences, with its limits).
 5. **A rollup is a summary, not a smaller snapshot.** It holds the
    minimum, mean and maximum of host CPU, load, available memory, swap and
    pressure, and the processes and cgroups that mattered: the union of the
@@ -242,15 +247,66 @@ on-disk format to a spike.
   10. The tests of unclean stops above were made at 60 only; at a
   shorter setting there is one test, which kills a recorder and reads
   back what it had written. The rollup of the minute in progress is
-  lost at any setting. So below 60 an unclean stop leaves a minute
-  whose snapshots are partly there, for the day they are kept, and
-  whose rollup is missing, or covers only what came after a restart;
-  at 60 that took a stop between two writes. A stop
-  between a minute's snapshots and its rollup leaves
-  that minute without a rollup, and one after the rollup, or below 60
-  between a stretch's snapshots and its events, leaves those
-  events out of what `tmcore events` reads, though they stay in the
-  snapshots for as long as those are kept.
+  lost at any setting, and the next recorder to start makes one of the
+  snapshots that were written (next).
+- A recorder that starts makes again what a stop without a flush left
+  out of what had been written. The maintainer decided for it on
+  2026-12-06, and approved the plan; the details here are the plan's,
+  with two the author added and says so. A record of snapshots is
+  written before its events, and the rollup after both, so a kill or a
+  power cut can leave snapshots without one or both. When it opens the
+  history the recorder looks where the newest rollup and the newest
+  snapshots end. If the rollup reaches as far, nothing was left out and
+  nothing is read. If not, it reads the snapshots after the newest
+  rollup, no further back than ten minutes from the newest and then
+  from the start of a minute, and writes a rollup for each minute of
+  them; and if the newest record of snapshots holds events and no
+  record of events ends as late as it begins, it writes their record.
+  It says on standard error what it made.
+  - A rollup made this way is of the snapshots that were written, so
+    after a kill below 60 it is of part of a minute, and says so in
+    its count of samples. If the recorder is started again within that
+    minute, the rest of the minute gets a rollup of its own when it
+    ends, as a minute too large for one record has several. At 60 a
+    kill in the middle of a minute leaves nothing written of it, so
+    there is nothing to make a rollup of; there it mends only a stop
+    between the writes of a minute's end. What was in memory when the
+    recorder was stopped is gone at any setting.
+  - It is made from the snapshots as stored. One stored without its
+    command lines is summarized without them, and one that was too
+    large to store at all is in no rollup made this way, where the
+    recorder's own rollup is of every snapshot as it came.
+  - Only the end of the history is looked at. A minute left without a
+    rollup, or events left out of their record, before a later rollup
+    was written stay as they are: gaps from before this change, a
+    rollup or a record of events that could not be written while the
+    snapshots could, and what a kill left under a build that wrote the
+    rollup before the events. After a clock set back the newest record
+    by its start need not be the last written, and a start can then
+    mend less, or make rollups for up to ten minutes that have them.
+  - It does what it can. A record that cannot be read is passed over,
+    the rollups of the ones after it are still made, the failure is
+    said on standard error, and the recorder starts. That is the
+    author's addition to the plan; the other is the order of the
+    writes, which was snapshots, rollup, events and is what lets a
+    start after a stop that wrote everything read no record.
+  - What it costs, measured once on a copy of two hours of the dev
+    workstation's own history (120 records, a release build): opening
+    with ten minutes to make again took 124 ms, and with nothing to
+    make again 0.2 ms. The recorder's memory 2.5 seconds after it
+    started stood at 10.0 MiB in the first case and 4.5 MiB in the
+    second, against 4.2 MiB on an empty history. It holds one record
+    as stored and one snapshot of it at a time. With the newest record
+    made as large as a record can be (55 MiB of text, 33 MiB stored)
+    and left without its rollup, the start took the recorder to 48 MiB
+    and it still held that 2.5 seconds later (a release build in a
+    sandbox, once); after a stop that wrote everything the same history
+    cost what an empty one does. That is one more thing another user of
+    the machine can make the recorder do, below what ADR
+    [0004](0004-collection-limits.md) already records for sampling.
+  - Tested through the store for each place a stop can fall, and at the
+    command line by killing a recorder and starting another. Not tested
+    with a power cut.
 - Writing more often costs disk, and little else. Snapshots compress
   against the ones in the same record, so a record of fewer snapshots
   is larger for each. A day of the dev workstation's own history

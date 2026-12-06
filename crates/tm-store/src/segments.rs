@@ -334,6 +334,31 @@ impl Backend for Segments {
         Ok(None)
     }
 
+    fn newest(&self, tier: Tier) -> io::Result<Option<(u64, u64)>> {
+        let span = Self::span_ms(tier);
+        let segments = self.segments(tier)?;
+        // As in `latest_at`: group by group from the newest, and all of a
+        // group, since a segment's name within its hour or day does not
+        // say when its records start.
+        for group in segments.chunk_by(|a, b| a.0 / span == b.0 / span).rev() {
+            let mut latest: Option<Frame> = None;
+            for (_, path) in group {
+                for frame in Self::frames(path)? {
+                    let later = latest
+                        .as_ref()
+                        .is_none_or(|found| frame.start_ms >= found.start_ms);
+                    if later && frame.payload_len <= tier.max_payload_bytes() as u64 {
+                        latest = Some(frame);
+                    }
+                }
+            }
+            if let Some(frame) = latest {
+                return Ok(Some((frame.start_ms, frame.end_ms)));
+            }
+        }
+        Ok(None)
+    }
+
     fn range(
         &self,
         tier: Tier,

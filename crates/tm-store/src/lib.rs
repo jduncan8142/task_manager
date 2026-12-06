@@ -62,8 +62,17 @@ pub const WRITE_EVERY: [Duration; 6] = [
     Duration::from_secs(30),
     Duration::from_secs(60),
 ];
+const _: () = assert!(
+    WRITE_EVERY[0].as_secs() == MIN_WRITE_EVERY.as_secs()
+        && WRITE_EVERY[5].as_secs() == DEFAULT_WRITE_EVERY.as_secs()
+);
 
 const MINUTE_MS: u64 = 60_000;
+/// How far back from its newest snapshot a store that is opened looks
+/// for snapshots without a rollup, to make their rollups again
+/// ([`Rebuilt`]). A bound on what a start costs: it reads the snapshots
+/// of at most this long, however much is missing.
+const REBUILD_AT_MOST_MS: u64 = 10 * MINUTE_MS;
 /// What a history in the SQLite format was made of: the database, its
 /// write-ahead log and the index of that log. The log can outlive the
 /// database, and holds its newest pages.
@@ -163,6 +172,7 @@ pub struct Store {
     chunk: Option<Chunk>,
     cut: Cut,
     removed: Removed,
+    rebuilt: Rebuilt,
     /// Held for as long as the store lives; the lock goes when it closes.
     _lock: File,
 }
@@ -214,7 +224,7 @@ impl Store {
         )?;
 
         detect(&config.dir)?;
-        Ok(Self {
+        let mut store = Self {
             backend: open_backend(&config.dir, true)?,
             config,
             write_every_ms,
@@ -222,8 +232,109 @@ impl Store {
             chunk: None,
             cut: Cut::default(),
             removed: Removed::default(),
+            rebuilt: Rebuilt::default(),
             _lock: lock,
-        })
+        };
+        // What an unclean stop left without its rollup or its events is
+        // made again from the snapshots that were written. A history that
+        // cannot be mended is still one that can be added to, so a
+        // failure here is kept to be reported and is not this call's.
+        if let Err(error) = store.rebuild() {
+            store.rebuilt.failed = Some(error.to_string());
+        }
+        Ok(store)
+    }
+
+    /// What this store made again when it was opened.
+    pub fn rebuilt(&self) -> &Rebuilt {
+        &self.rebuilt
+    }
+
+    /// Makes again what a stop without a flush left out, from the
+    /// snapshots that were written before it: the rollups of the minutes
+    /// after the newest rollup, and the newest record's events if they
+    /// are in no record of events. A record of snapshots is written
+    /// before its events, and those before the rollup, so a kill or a
+    /// power cut can leave snapshots without either. Counts into
+    /// [`Store::rebuilt`] as it goes.
+    ///
+    /// After a stop that wrote everything the newest rollup reaches as
+    /// far as the newest snapshots, and this reads nothing but where the
+    /// two end.
+    fn rebuild(&mut self) -> io::Result<()> {
+        let Some(newest) = self.backend.newest(Tier::Full)? else {
+            return Ok(());
+        };
+        let summarized = self.backend.newest(Tier::Rollup)?;
+        if summarized.is_some_and(|(_, end_ms)| end_ms >= newest.1) {
+            return Ok(());
+        }
+        // Snapshots later than the newest rollup have none. No further
+        // back than the bound, and then from the start of a minute, so
+        // that no rollup is made of the end of one.
+        let after = summarized.map_or(0, |(_, end_ms)| end_ms.saturating_add(1));
+        let bound = newest.1.saturating_sub(REBUILD_AT_MOST_MS);
+        let from_ms = if after < bound {
+            bound.div_ceil(MINUTE_MS) * MINUTE_MS
+        } else {
+            after
+        };
+
+        let mut rollups = Vec::new();
+        let mut minute: Option<Minute> = None;
+        // The events of the record being read: in the end, the newest's.
+        let mut events = Vec::new();
+        let mut unread = None;
+        self.backend
+            .range(Tier::Full, from_ms, u64::MAX, &mut |record| {
+                events.clear();
+                // One snapshot at a time: what this holds at once is a
+                // record as stored and one snapshot of it. A record that
+                // cannot be read is passed over, from where it cannot:
+                // the ones after it can still have their rollups.
+                let read = snapshots_of(&record.payload, &mut |snapshot| {
+                    if snapshot.taken_at_ms >= from_ms {
+                        let number = snapshot.taken_at_ms / MINUTE_MS;
+                        if minute.as_ref().is_some_and(|open| open.number != number) {
+                            rollups.extend(minute.take().and_then(|done| done.summary.finish()));
+                        }
+                        minute
+                            .get_or_insert_with(|| Minute::new(number))
+                            .summarize(&snapshot);
+                    }
+                    if record.start_ms == newest.0 {
+                        events.extend(snapshot.events);
+                    }
+                });
+                if let Err(error) = read {
+                    unread.get_or_insert(error);
+                }
+                Ok(true)
+            })?;
+
+        // The events of the newest record of snapshots first, as a
+        // recorder writes them: a record of events is written after its
+        // snapshots, so only the newest can be without one. A record of
+        // events that ends no earlier than these snapshots begin is
+        // theirs.
+        let recorded = self.backend.newest(Tier::Events)?;
+        if !events.is_empty() && recorded.is_none_or(|(_, end_ms)| end_ms < newest.0) {
+            let payload = codec::encode(&events)?;
+            self.backend
+                .append(Tier::Events, newest.0, newest.1, &payload)?;
+            self.rebuilt.events += 1;
+        }
+        rollups.extend(minute.and_then(|done| done.summary.finish()));
+        for rollup in rollups {
+            let payload = codec::encode(std::slice::from_ref(&rollup))?;
+            self.backend
+                .append(Tier::Rollup, rollup.start_ms, rollup.end_ms, &payload)?;
+            self.rebuilt.rollups += 1;
+        }
+        match unread {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Adds a snapshot. Snapshots and their events are written out when
@@ -327,15 +438,18 @@ impl Store {
         };
         // Each tier is written whether or not another could be: the summary
         // of a minute is worth having without its snapshots. The first
-        // failure is what is reported. The rollup goes between the
-        // snapshots and the events, as it did when all three were always
-        // written together.
+        // failure is what is reported. The rollup goes last, after the
+        // snapshots and their events: a rollup that reaches as far as the
+        // newest snapshots then says that a stop left nothing out, and
+        // the next store to open need read no record to know it
+        // ([`Store::rebuild`]).
         let (snapshots, events) = match chunk {
             Some(chunk) => chunk.finish(),
             None => (None, None),
         };
         let mut results = Vec::new();
         results.extend(snapshots.map(|record| self.append(Tier::Full, record)));
+        results.extend(events.map(|record| self.append(Tier::Events, record)));
         if let Some(rollup) = minute.and_then(|minute| minute.summary.finish()) {
             // Filed under the start of its window, which is one interval
             // before the first snapshot, so that a question about any
@@ -343,7 +457,6 @@ impl Store {
             let payload = codec::encode(std::slice::from_ref(&rollup));
             results.push(self.append(Tier::Rollup, (rollup.start_ms, rollup.end_ms, payload)));
         }
-        results.extend(events.map(|record| self.append(Tier::Events, record)));
         results.push(self.enforce_limits(now_ms));
         results.into_iter().collect()
     }
@@ -493,6 +606,33 @@ impl Chunk {
             (self.events.items() > 0).then(|| (self.taken.0, self.taken.1, self.events.finish()));
         (snapshots, events)
     }
+}
+
+/// Hands `each` the snapshots of a record of snapshots, one at a time, so
+/// that beside the record as stored no more than one snapshot is held at
+/// once.
+fn snapshots_of(payload: &[u8], each: &mut dyn FnMut(Snapshot)) -> io::Result<()> {
+    codec::each_line(payload, codec::MAX_DECODED_BYTES, &mut |line| {
+        each(codec::parse(line)?);
+        Ok(())
+    })
+}
+
+/// What a store made again when it was opened, from the snapshots a stop
+/// without a flush (a kill, a power cut) left without them. Only what
+/// follows the newest rollup, and no more than the last ten minutes of
+/// snapshots: a rollup made this way is of the snapshots that were
+/// written, so it can be of part of a minute, and its `samples` says how
+/// many.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rebuilt {
+    /// Rollups made, one for each minute that had snapshots and none.
+    pub rollups: u64,
+    /// Records of events made: at most one, of the newest snapshots.
+    pub events: u64,
+    /// Why not everything could be made again, if so. The store is open
+    /// all the same.
+    pub failed: Option<String>,
 }
 
 /// How much a store removed of each kind of record because of its size

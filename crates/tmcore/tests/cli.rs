@@ -392,6 +392,22 @@ fn a_killed_recorder_keeps_what_it_had_written() {
         // What was lost is the stretch in progress, not the minute.
         let lost_ms = point.requested_ms - point.snapshot.unwrap().taken_at_ms;
         assert!(lost_ms < 15_000, "{lost_ms} ms");
+
+        // The next recorder makes the summary of what the killed one had
+        // written, and says that it did.
+        let mut next = recorder(state.path());
+        std::thread::sleep(Duration::from_millis(1500));
+        terminate(&next);
+        let mut said = String::new();
+        next.stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut said)
+            .unwrap();
+        assert!(next.wait().unwrap().success());
+        assert!(said.contains("stopped without writing out"), "{said}");
+        assert!(said.contains("1 of the one-minute summaries"), "{said}");
+        assert!(records().1 >= 1);
         return;
     }
 }

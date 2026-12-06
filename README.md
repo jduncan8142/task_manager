@@ -92,13 +92,22 @@ the clock is set back) is lost if the recorder is killed outright
 held in memory. Power loss has been tried in a guest on ext4 only.
 Ctrl-C, `systemctl stop` and closing the terminal write it out first.
 
+A recorder that starts after a stop that did not write out makes again
+what the stop left out of what had been written: a one-minute summary of
+the snapshots that have none, no further back than ten minutes, and the
+events of the newest snapshots if they were not written. It says so on
+standard error. A summary made this way is of the snapshots that were
+written, so it can be of part of a minute, and what was only in memory
+is not recovered.
+
 `--write-every <seconds>` (10, 12, 15, 20, 30 or 60; default 60) has snapshots and
 events written more often, so that less is lost: up to that long and two
 sampling intervals, 20 seconds at `--write-every 10`. That is by
 design. Below 60 one test kills a recorder just after a write and reads
 back what it had written; a kill at the worst moment is not tested,
 and no power cut was tried. The summary of the minute in progress is
-still lost. Only lengths that divide a minute are accepted: a record
+lost with it; the next start makes one of the snapshots that were
+written (above). Only lengths that divide a minute are accepted: a record
 is also cut at the end of every minute, so any other length would
 write about as often as the next shorter one that does, or more, while
 losing more. A shorter setting costs disk, since snapshots

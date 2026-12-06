@@ -5,7 +5,7 @@
 //! because consecutive snapshots are nearly identical text, which zstd
 //! compresses well when a whole minute shares one frame.
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -84,6 +84,36 @@ pub fn decode_within<T: DeserializeOwned>(payload: &[u8], limit: u64) -> io::Res
     Ok((items, text.len() as u64))
 }
 
+/// Hands `each` the items of a record one at a time, each still as text,
+/// so that beside the record as stored no more than one of them is held
+/// at once. Fails as [`decompress`] does, when it comes to what is wrong;
+/// the items before that have been handed over by then.
+pub fn each_line(
+    payload: &[u8],
+    limit: u64,
+    each: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut decoder = zstd::stream::Decoder::new(payload).map_err(invalid)?;
+    decoder.window_log_max(MAX_WINDOW_LOG).map_err(invalid)?;
+    let mut text = io::BufReader::new(decoder.take(limit.saturating_add(1)));
+    let (mut line, mut total) = (Vec::new(), 0u64);
+    loop {
+        line.clear();
+        let read = text.read_until(b'\n', &mut line).map_err(invalid)?;
+        if read == 0 {
+            return Ok(());
+        }
+        total += read as u64;
+        if total > limit {
+            return Err(invalid("record is larger than the decoding limit"));
+        }
+        let item = line.strip_suffix(b"\n").unwrap_or(&line);
+        if !item.is_empty() {
+            each(item)?;
+        }
+    }
+}
+
 /// The items of a decompressed record, each still as text.
 pub fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     text.split(|byte| *byte == b'\n')
@@ -120,6 +150,36 @@ pub fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn items_are_handed_over_one_at_a_time_and_within_the_limit() {
+        let items = vec![vec![1u32, 2, 3], vec![], vec![4]];
+        let payload = encode(&items).unwrap();
+        let text_len = decompress(&payload, MAX_DECODED_BYTES).unwrap().len() as u64;
+
+        let mut seen = Vec::new();
+        each_line(&payload, text_len, &mut |line| {
+            seen.push(parse::<Vec<u32>>(line)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, items);
+
+        // One byte less than the record's text: an error, after the items
+        // that fit were handed over.
+        let mut seen = 0;
+        let over = each_line(&payload, text_len - 1, &mut |_| {
+            seen += 1;
+            Ok(())
+        });
+        assert_eq!(over.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(seen, 2);
+        // What `each` fails with stops it and is passed on.
+        let stopped = each_line(&payload, text_len, &mut |_| Err(io::Error::other("no")));
+        assert_eq!(stopped.unwrap_err().to_string(), "no");
+        // Not a record at all.
+        assert!(each_line(b"nonsense", text_len, &mut |_| Ok(())).is_err());
+    }
 
     #[test]
     fn items_round_trip() {
