@@ -1,9 +1,10 @@
 # T1: which on-disk format for history?
 
-Date: 2026-11-28, results added 2026-11-30, unclean stops 2026-12-02.
+Date: 2026-11-28, results added 2026-11-30, unclean stops 2026-12-02,
+wording and what has changed since 2026-12-05.
 Phase 2. **Measured over a day. Recommendation: keep segments and remove
-SQLite. Decision: the maintainer has kept both for now (2026-12-01); it
-is open.**
+SQLite. Decision: both are kept for now (on 2026-12-01 the maintainer
+was thinking of keeping them); it is open.**
 
 ## The candidates
 
@@ -138,7 +139,7 @@ to the end:
 | D, sqlite | 1.00 h | 1.02 h | 1.02 h | 14.4 MiB |
 
 Both held. SQLite removes rows at the cutoff; segments remove a file once
-everything in it is old enough, so they hold up to an hour more, as the
+everything in it is old enough, so they hold about an hour more, as the
 option's help says. To be exact it is an hour and seven minutes (six for
 the longest a record can reach, and retention runs as a minute is
 written), and 1.98 hours is only the longest the ten-minute log caught:
@@ -270,9 +271,9 @@ without warning loses what it holds whatever the format: up to a minute
 and two sampling intervals, which is 70 seconds at the default of 5 s.
 Usually it is a minute and one interval where the interval divides a
 minute, 65 seconds at the default. The second interval goes when a
-recorder's samples fall within a few milliseconds of a minute's end, so
-that a minute now and then holds one snapshot more; and a sample that is
-late adds its delay. Reviewers measured the age of the newest stored
+recorder's samples fall a few milliseconds before a minute's end, so
+that a minute now and then holds one snapshot more; and a late sample or
+a slow write adds its delay. Reviewers measured the age of the newest stored
 snapshot on the built binary: 65 s at 5 s for recorders started at
 ordinary moments, and 70 s at some writes for two started 2 ms before a
 5 s mark; 70 s at 7 s; 120 s at 40 s; 180 s at 90 s.
@@ -292,15 +293,25 @@ ordinary moments, and 70 s at some writes for two started 2 ms before a
 
 With `FULL`, a minute costs SQLite a sync for each record it adds, two or
 three, which is what segments cost (an `fsync` where segments use
-`fdatasync`), and one more each time retention removes anything from a
-tier and for every minute of records the cap removes, where segments
-remove a file without a sync. Reviewers counted them: two a minute for
-either format on a new store; for SQLite three once retention removed
-snapshots each minute and four once it removed rollups too; and about
-950 to 1,570 in one write, in three tests, when the cap had that many
-small records to remove. One of those writes took over two seconds,
-which at an interval of 1 or 2 s delays the next sample, and the cap
-does the same again at each write until the small records are gone.
+`fdatasync`). As measured for this section, on 2026-12-02, it cost one
+more each time retention removed anything from a tier and for every
+minute of records the cap removed, where segments remove a file without
+a sync. Reviewers counted them then: two a minute for either format on
+a new store; for SQLite three once retention removed snapshots each
+minute and four once it removed rollups too; and about 950 to 1,570 in
+one write, in three tests, when the cap had that many small records to
+remove. One of those writes took over two seconds, which at an interval
+of 1 or 2 s delayed the next sample, and the cap did the same again at
+each write, for as long as large records kept coming, until the small
+records were gone. One of the three figures is from a 4 MiB record of
+events over rollups of 3 KB; the timing is one machine's, whose storage
+was not recorded; and a week holds about 10,080 rollups, which is how
+many there can be to remove.
+
+Since 2026-12-05 all that a write removes is one transaction, so
+removals are one commit a write at most, and a write is once a minute
+unless the minute is split into several records (ADR 0003, under its
+consequences, with what was measured after).
 
 ### A killed recorder
 
@@ -433,7 +444,7 @@ each ahead somewhere. In disk use it is behind: 3% more by its own count,
 6% more on disk, and over its cap by its write-ahead log.
 
 What it does better is hold retention to the minute and its count to the
-cap, where segments keep up to an hour more and give back an hour at a
+cap, where segments keep about an hour more and give back an hour at a
 time. Neither matters at this scale, and both are how segments are
 documented to behave.
 
@@ -461,11 +472,14 @@ The decision between the formats is open. Two things about unclean stops
 are the maintainer's to say. Whether the tests above are enough: they
 are a guest's power cuts, with the limits listed. And whether what both
 formats lose by design is acceptable: what is in memory, up to 70
-seconds at the default interval and usually 65.
+seconds at the default interval and usually 65, and more by as long as a
+sample or a write is late, or by as long as a clock that was set back
+keeps a minute open (ADR 0003).
 
-On data per app, this write-up's reading, which has not been put to the
-maintainer, and which takes it as a second reason where it may have been
-a remark: as built, both formats hold the same records, so what a record
+On data per app, this write-up's reading, and it takes it as a second
+reason where it may have been a remark (what was meant was asked of the
+maintainer on 2026-12-02 and is open): as built, both
+formats hold the same records, so what a record
 holds per app is for the schema and the rollup to settle (`TODO.md`,
 phase 3) and does not tell the formats apart. If what is meant is asking
 for one app's history over time, a database with an index and

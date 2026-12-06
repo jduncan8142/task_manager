@@ -36,6 +36,12 @@ pub use rollup::{Summary, summarize};
 pub const DEFAULT_FULL_RETENTION: Duration = Duration::from_secs(24 * 3600);
 pub const DEFAULT_ROLLUP_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 pub const DEFAULT_MAX_BYTES: u64 = 512 << 20;
+/// The records of events may use this part of the size cap: an eighth.
+/// Someone else on the machine can make events in bulk (a kill in every
+/// cgroup of theirs, each with its path), and without a share of their
+/// own their records would be the last to go, after every snapshot and
+/// summary.
+pub const EVENTS_SHARE_OF_CAP: u64 = 8;
 
 const MINUTE_MS: u64 = 60_000;
 /// The file that marks a directory as holding SQLite history.
@@ -109,15 +115,18 @@ pub struct Config {
     pub dir: PathBuf,
     pub backend: BackendKind,
     /// How long full snapshots are kept at least. Segment files go whole,
-    /// so up to an hour longer.
+    /// so about an hour longer at most.
     pub full_retention: Duration,
     /// How long rollups and events are kept at least; with segment files
-    /// up to a day longer.
+    /// about a day longer at most.
     pub rollup_retention: Duration,
     /// Disk space the store may use. When it is exceeded the oldest data
     /// goes, full snapshots first. What is being written stays (per tier
     /// a segment file of up to 8 MiB and one record, or with SQLite the
-    /// last record), and that is how far the store can be over.
+    /// last record), and that is how far the store can be over. The
+    /// records of events may use an eighth of it
+    /// ([`EVENTS_SHARE_OF_CAP`]): past that the oldest events go, whatever
+    /// room is left.
     pub max_bytes: u64,
 }
 
@@ -140,6 +149,7 @@ pub struct Store {
     /// The record in progress.
     minute: Option<Minute>,
     cut: Cut,
+    removed: Removed,
     /// Held for as long as the store lives; the lock goes when it closes.
     _lock: File,
 }
@@ -194,6 +204,7 @@ impl Store {
             config,
             minute: None,
             cut: Cut::default(),
+            removed: Removed::default(),
             _lock: lock,
         })
     }
@@ -253,6 +264,12 @@ impl Store {
         self.cut
     }
 
+    /// How much this store has removed for its size, not its age, since
+    /// it was opened.
+    pub fn removed_for_size(&self) -> Removed {
+        self.removed
+    }
+
     /// Writes out the record in progress (snapshots, their rollup and their
     /// events), then applies retention and the size cap.
     ///
@@ -298,8 +315,23 @@ impl Store {
         results.into_iter().collect()
     }
 
-    /// Applies retention as of `now_ms`, then the size cap.
+    /// Applies retention as of `now_ms`, then the events' share of the
+    /// size cap, then the cap, as one step for a backend that has such
+    /// steps.
     fn enforce_limits(&mut self, now_ms: u64) -> io::Result<()> {
+        self.backend.begin_removals()?;
+        let outcome = self.remove_what_is_due(now_ms);
+        let ended = self.backend.end_removals(outcome.is_ok());
+        let removed = outcome?;
+        ended?;
+        self.removed.full_bytes += removed.full_bytes;
+        self.removed.rollup_bytes += removed.rollup_bytes;
+        self.removed.events_bytes += removed.events_bytes;
+        Ok(())
+    }
+
+    /// What [`Store::enforce_limits`] removes. Returns what went for size.
+    fn remove_what_is_due(&mut self, now_ms: u64) -> io::Result<Removed> {
         let cutoff = |retention: Duration| {
             now_ms.saturating_sub(u64::try_from(retention.as_millis()).unwrap_or(u64::MAX))
         };
@@ -310,15 +342,33 @@ impl Store {
         self.backend
             .prune(Tier::Events, cutoff(self.config.rollup_retention))?;
 
+        let mut removed = Removed::default();
+        // The records of events make way for newer ones, not snapshots
+        // and summaries for them. Their size is asked for once: with
+        // SQLite it is a sum over every record of them.
+        let share = self.config.max_bytes / EVENTS_SHARE_OF_CAP;
+        let mut events = self.backend.tier_bytes(Tier::Events)?;
+        while events > share {
+            let Some(freed) = self.backend.drop_oldest(Tier::Events)? else {
+                break;
+            };
+            removed.events_bytes += freed;
+            events = events.saturating_sub(freed);
+        }
         // Over the cap, give up detail before summaries.
         for tier in Tier::ALL {
             while self.backend.size_bytes()? > self.config.max_bytes {
-                if !self.backend.drop_oldest(tier)? {
+                let Some(freed) = self.backend.drop_oldest(tier)? else {
                     break;
+                };
+                match tier {
+                    Tier::Full => removed.full_bytes += freed,
+                    Tier::Rollup => removed.rollup_bytes += freed,
+                    Tier::Events => removed.events_bytes += freed,
                 }
             }
         }
-        Ok(())
+        Ok(removed)
     }
 }
 
@@ -366,6 +416,18 @@ impl Minute {
         self.kept = (self.kept.0.min(taken_at_ms), self.kept.1.max(taken_at_ms));
         Ok(())
     }
+}
+
+/// How much a store removed of each kind of record because of its size
+/// (the cap, or for events their share of it) and not its age: the bytes
+/// of the segment files, or with SQLite of the records. Counted when a
+/// write's removals are done; a write that fails part of the way does not
+/// count what it had removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Removed {
+    pub full_bytes: u64,
+    pub rollup_bytes: u64,
+    pub events_bytes: u64,
 }
 
 /// Snapshots that were too large to keep whole, by what became of them.

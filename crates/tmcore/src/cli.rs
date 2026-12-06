@@ -40,11 +40,12 @@ Options for run:
   --state-dir <DIR>         Where the history is kept
   --backend <NAME>          History format: segments (default) or sqlite
   --keep-full-hours <N>     How long full snapshots are kept at least
-                            (default 24; up to an hour more)
+                            (default 24; about an hour more at most)
   --keep-rollup-days <N>    How long one-minute summaries and events are
-                            kept at least (default 7; up to a day more)
+                            kept at least (default 7; about a day more at
+                            most)
   --max-mb <N>              Disk space the history may use (64 or more,
-                            default 512)
+                            default 512), events an eighth of it
 
 Options for events:
   --since <WHEN>        Oldest event wanted (default: all that are kept)

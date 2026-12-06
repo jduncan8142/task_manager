@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Serialize;
 use tm_collect::{HostFacts, LocalFs, Options, Sampler};
 use tm_schema::{Mode, Snapshot};
-use tm_store::{Cut, Reader, Store, StoreStats};
+use tm_store::{Cut, Reader, Removed, Store, StoreStats};
 
 use cli::{AtArgs, Command, EventsArgs, HistoryArgs, QueryArgs, RunArgs, StoreArgs};
 
@@ -147,11 +147,14 @@ fn run(args: &RunArgs) -> io::Result<()> {
     let mut due = Instant::now();
     // Snapshots too large to keep whole, as last reported, and when.
     let mut said = (Cut::default(), None::<Instant>);
+    // History removed for its size, as last reported, and when.
+    let mut said_removed = (Removed::default(), None::<Instant>);
     let outcome = loop {
         if let Err(error) = sample_once(&mut probe, store.as_mut(), args.jsonl) {
             break Err(error);
         }
         report_cut(store.as_ref(), &mut said, false);
+        report_removed(store.as_ref(), &mut said_removed, false);
         due += args.interval;
         let wait = due
             .checked_duration_since(Instant::now())
@@ -169,6 +172,7 @@ fn run(args: &RunArgs) -> io::Result<()> {
     let flushed = store.as_mut().map_or(Ok(()), Store::flush);
     // What was cut since the last report is said before leaving.
     report_cut(store.as_ref(), &mut said, true);
+    report_removed(store.as_ref(), &mut said_removed, true);
     outcome.and(flushed)
 }
 
@@ -203,6 +207,55 @@ fn cut_line(cut: Cut, said: Cut, since_said: Option<Duration>) -> Option<String>
             cut.without_text, cut.not_kept
         )
     })
+}
+
+/// How often at most `tmcore run` says that history was removed for its
+/// size. Not every minute: with a limit smaller than what the retention
+/// asked for would take, the oldest snapshots go all day, as they should.
+const REMOVED_REPORT_EVERY: Duration = Duration::from_secs(3600);
+
+/// Says on standard error that history was removed because of its size
+/// and not its age: at most once an hour while recording, and once more
+/// at the end (`last`) if the amounts have risen since. Nothing in the
+/// history itself says so; its oldest record just moves.
+fn report_removed(store: Option<&Store>, said: &mut (Removed, Option<Instant>), last: bool) {
+    let Some(removed) = store.map(Store::removed_for_size) else {
+        return;
+    };
+    let since_said = said.1.filter(|_| !last).map(|at| at.elapsed());
+    if let Some(line) = removed_line(removed, said.0, since_said) {
+        // Recording goes on whether or not anyone reads standard error.
+        let _ = writeln!(io::stderr(), "{line}");
+        *said = (removed, Some(Instant::now()));
+    }
+}
+
+/// What to say about history removed for its size so far, if anything:
+/// nothing when the amounts are as last said, or when that was less than
+/// an hour ago.
+fn removed_line(removed: Removed, said: Removed, since_said: Option<Duration>) -> Option<String> {
+    let quiet = since_said.is_some_and(|since| since < REMOVED_REPORT_EVERY);
+    (removed != said && !quiet).then(|| {
+        format!(
+            "tmcore: history removed for its size (--max-mb, of which events may use an \
+             eighth) before it was old enough to go, so far: {} of full snapshots, {} of \
+             summaries, {} of events",
+            amount(removed.full_bytes),
+            amount(removed.rollup_bytes),
+            amount(removed.events_bytes)
+        )
+    })
+}
+
+/// A size for a person to read: none, whole kibibytes rounded up (so
+/// that anything removed shows as something), or mebibytes to one place.
+fn amount(bytes: u64) -> String {
+    let kib = bytes.div_ceil(1 << 10);
+    match bytes {
+        0 => "none".into(),
+        _ if kib < 1 << 10 => format!("{kib} KiB"),
+        _ => format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20)),
+    }
 }
 
 fn sample_once(probe: &mut Probe, store: Option<&mut Store>, jsonl: bool) -> io::Result<()> {
@@ -423,6 +476,38 @@ mod tests {
         assert_eq!(cut_line(cut(5, 3), cut(5, 3), Some(3600 * second)), None);
         // At the end the minute is not waited for.
         assert!(cut_line(cut(6, 3), cut(5, 3), None).is_some());
+    }
+
+    #[test]
+    fn history_removed_for_its_size_is_reported_when_the_amounts_rise_and_at_most_once_an_hour() {
+        let removed = |full_bytes, rollup_bytes, events_bytes| Removed {
+            full_bytes,
+            rollup_bytes,
+            events_bytes,
+        };
+        let minute = Duration::from_secs(60);
+        // Nothing removed, nothing said, however long ago anything was.
+        assert_eq!(removed_line(removed(0, 0, 0), removed(0, 0, 0), None), None);
+        // The first is said at once, with all three amounts.
+        let line = removed_line(removed(3 << 19, 0, 1025), removed(0, 0, 0), None).unwrap();
+        assert!(line.contains("1.5 MiB of full snapshots"), "{line}");
+        assert!(line.contains("none of summaries"), "{line}");
+        assert!(line.contains("2 KiB of events"), "{line}");
+        // More within the hour waits for the hour to pass.
+        let (now, before) = (removed(4 << 20, 0, 1025), removed(3 << 19, 0, 1025));
+        assert_eq!(removed_line(now, before, Some(59 * minute)), None);
+        let line = removed_line(now, before, Some(60 * minute)).unwrap();
+        assert!(line.contains("4.0 MiB of full snapshots"), "{line}");
+        // Any amount rising is news; the same amounts never are.
+        assert!(removed_line(removed(4 << 20, 1, 1025), now, Some(61 * minute)).is_some());
+        assert_eq!(removed_line(now, now, Some(1000 * minute)), None);
+        // At the end the hour is not waited for.
+        assert!(removed_line(removed(5 << 20, 0, 1025), now, None).is_some());
+        // A kibibyte short of a mebibyte is still kibibytes; a byte short
+        // is a mebibyte.
+        assert_eq!(amount((1 << 20) - 1024), "1023 KiB");
+        assert_eq!(amount((1 << 20) - 1), "1.0 MiB");
+        assert_eq!(amount(1), "1 KiB");
     }
 
     #[test]
