@@ -339,8 +339,8 @@ fn a_killed_recorder_keeps_what_it_had_written() {
     // writes at any setting, and what is to be seen is a write that only
     // the setting explains. So it starts where the minute has room, and
     // tries once more if a slow machine ran it over the end all the same.
-    // The write comes at most eleven seconds after the start; the wait
-    // is twice that, for a recorder that is slow to start.
+    // The write comes at most ten seconds after the recorder's first
+    // sample; the wait of 23 leaves about twelve for a slow start.
     for attempt in 1..=2 {
         while clock() % 60 > 35 {
             std::thread::sleep(Duration::from_millis(250));

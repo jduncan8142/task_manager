@@ -44,8 +44,9 @@ Options for run:
                             most)
   --max-mb <N>              Disk space the history may use (64 or more,
                             default 512), events an eighth of it
-  --write-every <SECS>      How often snapshots and events are written
-                            (10-60, default 60). A kill or a power cut
+  --write-every <SECS>      How often snapshots and events are written:
+                            10, 12, 15, 20, 30 or 60 (the default), which
+                            divide a minute. A kill or a power cut
                             loses what was not written yet. Shorter
                             takes more disk for snapshots: about three
                             times as much at 10 where it was measured
@@ -236,13 +237,10 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
                 store.max_bytes = number(&mut parser, "--max-mb", 64, 1_048_576)? << 20;
             }
             Long("write-every") => {
-                let (least, most) = (tm_store::MIN_WRITE_EVERY, tm_store::DEFAULT_WRITE_EVERY);
-                let seconds = number(
-                    &mut parser,
-                    "--write-every",
-                    least.as_secs(),
-                    most.as_secs(),
-                )?;
+                let seconds: u64 = parser.value()?.parse()?;
+                if !seconds_accepted(seconds) {
+                    return Err("--write-every must be 10, 12, 15, 20, 30 or 60".into());
+                }
                 store.write_every = Duration::from_secs(seconds);
             }
             Short('h') | Long("help") => return Ok(Command::Help),
@@ -316,6 +314,11 @@ fn history(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
 }
 
 /// The value of the option just parsed, as a whole number within bounds.
+/// Whether history can be written every so many seconds.
+fn seconds_accepted(seconds: u64) -> bool {
+    tm_store::WRITE_EVERY.contains(&Duration::from_secs(seconds))
+}
+
 fn number(
     parser: &mut lexopt::Parser,
     option: &str,
@@ -471,9 +474,26 @@ mod tests {
     #[test]
     fn the_bounds_of_write_every_are_the_stores() {
         // The usage text states them as numbers.
-        assert_eq!(tm_store::MIN_WRITE_EVERY, Duration::from_secs(10));
+        let seconds = tm_store::WRITE_EVERY.map(|every| every.as_secs());
+        assert_eq!(seconds, [10, 12, 15, 20, 30, 60]);
         assert_eq!(tm_store::DEFAULT_WRITE_EVERY, Duration::from_secs(60));
-        assert!(USAGE.contains("(10-60, default 60)"));
+        assert!(USAGE.contains("10, 12, 15, 20, 30 or 60 (the default)"));
+        for seconds in seconds {
+            let every = seconds.to_string();
+            let args = run_args(&["run", "--write-every", &every]);
+            assert_eq!(
+                args.store.unwrap().write_every,
+                Duration::from_secs(seconds)
+            );
+        }
+        // The rest of ten to sixty is refused, with the six it could be.
+        for seconds in (0..=61).filter(|second| ![10, 12, 15, 20, 30, 60].contains(second)) {
+            let error = parse_args(&["run", "--write-every", &seconds.to_string()]).unwrap_err();
+            assert!(
+                error.contains("10, 12, 15, 20, 30 or 60"),
+                "{seconds}: {error}"
+            );
+        }
         assert_eq!(
             StoreArgs::default().write_every,
             tm_store::DEFAULT_WRITE_EVERY
@@ -589,6 +609,7 @@ mod tests {
         assert!(parse_args(&["run", "--max-mb", "1048576"]).is_ok());
         assert!(parse_args(&["run", "--write-every", "10"]).is_ok());
         assert!(parse_args(&["run", "--write-every", "60"]).is_ok());
+        assert!(parse_args(&["run", "--write-every", "45"]).is_err());
     }
 
     #[test]

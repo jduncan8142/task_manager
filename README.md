@@ -92,15 +92,16 @@ the clock is set back) is lost if the recorder is killed outright
 held in memory. Power loss has been tried in a guest on ext4 only.
 Ctrl-C, `systemctl stop` and closing the terminal write it out first.
 
-`--write-every <seconds>` (10 to 60, default 60) has snapshots and
+`--write-every <seconds>` (10, 12, 15, 20, 30 or 60; default 60) has snapshots and
 events written more often, so that less is lost: up to that long and two
 sampling intervals, 20 seconds at `--write-every 10`. That is by
 design. Below 60 one test kills a recorder just after a write and reads
 back what it had written; a kill at the worst moment is not tested,
 and no power cut was tried. The summary of the minute in progress is
-still lost. Choose 10, 12, 15, 20 or 30: a setting that does not
-divide 60 writes one record more every minute: at least as many as
-the next lower one that does, while losing more. It costs disk, since snapshots
+still lost. Only lengths that divide a minute are accepted: a record
+is also cut at the end of every minute, so any other length would
+write about as often as the next shorter one that does, or more, while
+losing more. A shorter setting costs disk, since snapshots
 compress against the ones written with them: on the machine it was
 measured on, a day of snapshots took 91 MiB at 60, 117 at 30 and 270 at
 10 ([ADR 0003](docs/adr/0003-history.md) has the table). If the day no

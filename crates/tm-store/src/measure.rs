@@ -32,8 +32,9 @@ use std::time::Instant;
 
 use super::*;
 
-/// The write intervals measured, in seconds. The last is below
-/// [`MIN_WRITE_EVERY`], to show what lies past it.
+/// The write intervals measured, in seconds: those the store accepts
+/// (only 12 is left out), and one below [`MIN_WRITE_EVERY`], to show
+/// what lies past it.
 const INTERVALS: [u64; 6] = [60, 30, 20, 15, 10, 5];
 
 /// Nanoseconds this thread has spent on a processor, as the scheduler
@@ -86,6 +87,8 @@ fn what_writing_more_often_costs() {
     let mut base = None;
     for seconds in INTERVALS {
         let dir = scratch.join(format!("every-{seconds}"));
+        // Looked for again, in case one appeared since the run began.
+        assert!(!dir.exists(), "{} is in the way", dir.display());
         let _scratch = Scratch(dir.clone());
         let mut store = Store::open(Config {
             // Nothing is to go for its age or its size while it is measured.

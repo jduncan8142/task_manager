@@ -49,6 +49,19 @@ pub const DEFAULT_WRITE_EVERY: Duration = Duration::from_secs(60);
 /// compress well only against the ones before them in the same record.
 /// What each setting costs was measured (`measure.rs`, and ADR 0003).
 pub const MIN_WRITE_EVERY: Duration = Duration::from_secs(10);
+/// What [`Config::write_every`] may be: the lengths from
+/// [`MIN_WRITE_EVERY`] to [`DEFAULT_WRITE_EVERY`] that divide a minute.
+/// A record is cut at the end of every minute as well, so any other
+/// length would write up to one record more a minute, about as many as
+/// the next shorter of these or more, while losing more to a kill.
+pub const WRITE_EVERY: [Duration; 6] = [
+    Duration::from_secs(10),
+    Duration::from_secs(12),
+    Duration::from_secs(15),
+    Duration::from_secs(20),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
 
 const MINUTE_MS: u64 = 60_000;
 /// What a history in the SQLite format was made of: the database, its
@@ -119,8 +132,8 @@ pub struct Config {
     pub max_bytes: u64,
     /// How often snapshots and events are written: when the first
     /// snapshot of a later stretch of this length arrives, counted from
-    /// the Unix epoch. From [`MIN_WRITE_EVERY`] to
-    /// [`DEFAULT_WRITE_EVERY`], which is a minute. What is not yet
+    /// the Unix epoch. One of [`WRITE_EVERY`]; the default is the
+    /// longest, a minute. What is not yet
     /// written is what a kill or a power cut loses. The one-minute rollup
     /// is written when its minute ends, whatever this is.
     pub write_every: Duration,
@@ -161,20 +174,18 @@ impl Store {
     /// open, with [`io::ErrorKind::Unsupported`] if it holds history
     /// in the SQLite format, which is no longer read, and with
     /// [`io::ErrorKind::InvalidInput`], before anything is made, if
-    /// [`Config::write_every`] is out of range.
+    /// [`Config::write_every`] is not one of [`WRITE_EVERY`].
     pub fn open(config: Config) -> io::Result<Self> {
-        if !(MIN_WRITE_EVERY..=DEFAULT_WRITE_EVERY).contains(&config.write_every) {
+        if !WRITE_EVERY.contains(&config.write_every) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "history is written every {} to {} seconds, not every {:?}",
-                    MIN_WRITE_EVERY.as_secs(),
-                    DEFAULT_WRITE_EVERY.as_secs(),
+                    "history is written every 10, 12, 15, 20, 30 or 60 seconds, not every {:?}",
                     config.write_every
                 ),
             ));
         }
-        // In range, so it fits and is not zero.
+        // One of six, so it fits and is not zero.
         let write_every_ms = config.write_every.as_millis() as u64;
         private_dir(&config.dir)?;
 
