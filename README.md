@@ -92,6 +92,16 @@ the clock is set back) is lost if the recorder is killed outright
 held in memory. Power loss has been tried in a guest on ext4 only.
 Ctrl-C, `systemctl stop` and closing the terminal write it out first.
 
+`--write-every <seconds>` (10 to 60, default 60) has snapshots and
+events written more often, so that less is lost: up to that long and two
+sampling intervals, 20 seconds at `--write-every 10`. The summary of
+the minute in progress is still lost. It costs disk, since snapshots
+compress against the ones written with them: on the machine it was
+measured on, a day of snapshots took 91 MiB at 60, 117 at 30 and 270 at
+10 ([ADR 0003](docs/adr/0003-history.md) has the table). If the day no
+longer fits under the cap the oldest snapshots go first; raise
+`--max-mb` with it.
+
 To record whenever you are logged in, there is a systemd user unit, which
 nothing installs for you:
 
@@ -114,7 +124,7 @@ expires it any more, so delete it by hand: `history.sqlite`, and
 retention asked for, since SQLite leaves removed rows in its free pages
 until they are written over; that matters if it is kept or handed on
 and not deleted. To read one, build the commit before SQLite was
-removed with `--features sqlite`.
+removed (`fde13ff`, #8) with `--features sqlite`.
 
 ## Development
 

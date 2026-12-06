@@ -6,9 +6,9 @@ members = ["crates/tm-collect", "crates/tm-schema", "crates/tm-store", "crates/t
 version = "0.0.0"
 edition = "2024"
 # What the code itself needs (let chains). With resolver 3 an update
-# prefers releases that declare this version or an older one, so it can
-# pass over a fix that needs a newer Rust; the advisory check in CI is what
-# would say so.
+# prefers releases that do not declare a newer Rust than this, so it can
+# pass over a fix that needs one. Only `cargo deny` in scripts/ci.sh would
+# say so, and only for a fix that has an advisory.
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/jduncan8142/task_manager"

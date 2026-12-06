@@ -44,6 +44,11 @@ Options for run:
                             most)
   --max-mb <N>              Disk space the history may use (64 or more,
                             default 512), events an eighth of it
+  --write-every <SECS>      How often snapshots and events are written
+                            (10-60, default 60). A kill or a power cut
+                            loses what was not written yet. Shorter
+                            takes more disk for snapshots: about three
+                            times as much at 10 where it was measured
 
 Options for events:
   --since <WHEN>        Oldest event wanted (default: all that are kept)
@@ -108,6 +113,7 @@ pub struct StoreArgs {
     pub keep_full: Duration,
     pub keep_rollup: Duration,
     pub max_bytes: u64,
+    pub write_every: Duration,
 }
 
 impl Default for StoreArgs {
@@ -117,6 +123,7 @@ impl Default for StoreArgs {
             keep_full: tm_store::DEFAULT_FULL_RETENTION,
             keep_rollup: tm_store::DEFAULT_ROLLUP_RETENTION,
             max_bytes: tm_store::DEFAULT_MAX_BYTES,
+            write_every: tm_store::DEFAULT_WRITE_EVERY,
         }
     }
 }
@@ -202,7 +209,10 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     let mut store_option = None;
     while let Some(arg) = parser.next()? {
         // Remember one history option, to name it if --no-store rules it out.
-        if let Long(name @ ("state-dir" | "keep-full-hours" | "keep-rollup-days" | "max-mb")) = arg
+        if let Long(
+            name
+            @ ("state-dir" | "keep-full-hours" | "keep-rollup-days" | "max-mb" | "write-every"),
+        ) = arg
         {
             store_option = Some(format!("--{name}"));
         }
@@ -224,6 +234,16 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
             }
             Long("max-mb") => {
                 store.max_bytes = number(&mut parser, "--max-mb", 64, 1_048_576)? << 20;
+            }
+            Long("write-every") => {
+                let (least, most) = (tm_store::MIN_WRITE_EVERY, tm_store::DEFAULT_WRITE_EVERY);
+                let seconds = number(
+                    &mut parser,
+                    "--write-every",
+                    least.as_secs(),
+                    most.as_secs(),
+                )?;
+                store.write_every = Duration::from_secs(seconds);
             }
             Short('h') | Long("help") => return Ok(Command::Help),
             other => return Err(other.unexpected()),
@@ -408,6 +428,8 @@ mod tests {
             "30",
             "--max-mb",
             "64",
+            "--write-every",
+            "15",
         ]);
 
         assert_eq!(args.interval, Duration::from_secs(2));
@@ -419,6 +441,7 @@ mod tests {
                 keep_full: Duration::from_secs(6 * 3600),
                 keep_rollup: Duration::from_secs(30 * 86_400),
                 max_bytes: 64 << 20,
+                write_every: Duration::from_secs(15),
             })
         );
     }
@@ -440,6 +463,21 @@ mod tests {
         );
         let error = parse_args(&["run", "--jsonl", "--no-store", "--max-mb", "64"]).unwrap_err();
         assert!(error.contains("--max-mb does not apply"), "{error}");
+        let error =
+            parse_args(&["run", "--jsonl", "--no-store", "--write-every", "10"]).unwrap_err();
+        assert!(error.contains("--write-every does not apply"), "{error}");
+    }
+
+    #[test]
+    fn the_bounds_of_write_every_are_the_stores() {
+        // The usage text states them as numbers.
+        assert_eq!(tm_store::MIN_WRITE_EVERY, Duration::from_secs(10));
+        assert_eq!(tm_store::DEFAULT_WRITE_EVERY, Duration::from_secs(60));
+        assert!(USAGE.contains("(10-60, default 60)"));
+        assert_eq!(
+            StoreArgs::default().write_every,
+            tm_store::DEFAULT_WRITE_EVERY
+        );
     }
 
     #[test]
@@ -540,12 +578,17 @@ mod tests {
             &["run", "--keep-rollup-days", "3651"],
             &["run", "--max-mb", "63"],
             &["run", "--max-mb", "1048577"],
+            &["run", "--write-every", "9"],
+            &["run", "--write-every", "61"],
+            &["run", "--write-every", "ten"],
         ] {
             assert!(parse_args(args).is_err(), "{args:?} should be rejected");
         }
         assert!(parse_args(&["query", "--interval-ms", "50"]).is_ok());
         assert!(parse_args(&["run", "--interval", "300"]).is_ok());
         assert!(parse_args(&["run", "--max-mb", "1048576"]).is_ok());
+        assert!(parse_args(&["run", "--write-every", "10"]).is_ok());
+        assert!(parse_args(&["run", "--write-every", "60"]).is_ok());
     }
 
     #[test]

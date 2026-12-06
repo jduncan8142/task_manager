@@ -282,6 +282,7 @@ fn open_store(args: &StoreArgs) -> io::Result<Store> {
         full_retention: args.keep_full,
         rollup_retention: args.keep_rollup,
         max_bytes: args.max_bytes,
+        write_every: args.write_every,
     })
 }
 
