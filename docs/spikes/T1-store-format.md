@@ -1,10 +1,10 @@
 # T1: which on-disk format for history?
 
 Date: 2026-11-28, results added 2026-11-30, unclean stops 2026-12-02,
-wording and what has changed since 2026-12-05.
+decision 2026-12-05.
 Phase 2. **Measured over a day. Recommendation: keep segments and remove
-SQLite. Decision: both are kept for now (on 2026-12-01 the maintainer
-was thinking of keeping them); it is open.**
+SQLite. Decided 2026-12-05: segments. SQLite has been removed, and what
+follows describes both as they were.**
 
 ## The candidates
 
@@ -168,9 +168,8 @@ reached it at about hour 15.
 E was never seen over its cap in the log's 148 entries. Each time it
 reaches it the oldest hour's file goes, some 4 MiB.
 
-F's own count never went over 64.0 MiB, and its directory was 68.2 MiB.
-[ADR 0003](../adr/0003-history.md) says why: the cap counts pages in use.
-The file stays at its high-water mark (64.1 MiB after the run) and the
+F's own count never went over 64.0 MiB, and its directory was 68.2 MiB:
+its cap counted pages in use. The file stays at its high-water mark (64.1 MiB after the run) and the
 write-ahead log of about 4 MiB is beside it. On this machine that is 6.5%
 at the smallest cap and would be under 1% at the default. The log can be
 larger than it was here. When it starts again after a checkpoint it is
@@ -287,8 +286,8 @@ ordinary moments, and 70 s at some writes for two started 2 ms before a
   nothing at a commit: only at a checkpoint, which comes about every
   4 MiB of log (some 40 minutes of the workstation's history, by two
   reviewers' simulations), and when a log is begun. Until then a record
-  is as safe as the kernel's own write-back makes it. It is now set to
-  `FULL`, which syncs the log at every commit. SQLite does sync the
+  is as safe as the kernel's own write-back makes it. It was then set
+  to `FULL` (#7), which synced the log at every commit. SQLite does sync the
   directory when it makes its log.
 
 With `FULL`, a minute costs SQLite a sync for each record it adds, two or
@@ -308,10 +307,17 @@ events over rollups of 3 KB; the timing is one machine's, whose storage
 was not recorded; and a week holds about 10,080 rollups, which is how
 many there can be to remove.
 
-Since 2026-12-05 all that a write removes is one transaction, so
-removals are one commit a write at most, and a write is once a minute
-unless the minute is split into several records (ADR 0003, under its
-consequences, with what was measured after).
+On 2026-12-05, before SQLite was removed, all that a write removed was
+made one transaction, and the size of the events' records was asked for
+once a write, where the events' share of the cap as first written
+summed them again at every removal. A reviewer's flood over 9,000 small
+records of events had taken 3.5 to 10.3 s a write, for up to 1,768
+removals and 1,792 syncs; after, the same writes took 0.06 to 0.13 s
+and made 5 to 7 syncs (release builds on one machine, where a sync
+costs about 0.25 ms; most of the time saved there was the sum). At the
+cap, another reviewer's call that removed about 2,400 small records
+made 6 syncs, and 2,423 with the transaction taken out (a debug build,
+an 8 MiB cap).
 
 ### A killed recorder
 
@@ -453,7 +459,8 @@ bundled C libraries with its advisories to follow (zstd stays either
 way), and a minimum Rust version of 1.89 where 1.88 would do.
 
 **Recommended: segments stay, and SQLite, the `sqlite` feature, `rusqlite`
-and the `--backend` option go.** That is not decided and not done here.
+and the `--backend` option go.** That was decided on 2026-12-05 and has
+been done (below).
 
 The tests of unclean stops, made after this was written, do not change
 it. They found a fault in how SQLite was set up and, once that was put
@@ -468,19 +475,32 @@ for now, until the power-loss case could be tested; that the project has
 to make sure no data is lost in an unclean stop; and that data per app
 will be needed.
 
-The decision between the formats is open. Two things about unclean stops
-are the maintainer's to say. Whether the tests above are enough: they
-are a guest's power cuts, with the limits listed. And whether what both
-formats lose by design is acceptable: what is in memory, up to 70
-seconds at the default interval and usually 65, and more by as long as a
-sample or a write is late, or by as long as a clock that was set back
-keeps a minute open (ADR 0003).
+2026-12-05: the maintainer decided for segments: SQLite goes if it
+helps neither performance nor durability. That it helps neither is the
+author's reading of the measurements above, and it holds for SQLite as
+built. One thing it could have done was not built: with one transaction
+for all that a minute adds, a stop could not have left a minute without
+its summary, or a minute's events out of what `tmcore events` reads.
+Segments leave both of those small gaps (`TODO.md` names what would
+close them). The question put with the tests of unclean stops, whether
+power cuts in a guest are enough, was not answered separately; the
+decision was made with those tests as they are. SQLite has been removed
+(the backend, the `sqlite` feature, `rusqlite`, the `--backend`
+option), and the minimum Rust version is 1.88 again. Its code is in the
+repository's history up to #8. A directory that holds a SQLite history,
+or the log one left behind, is still recognized, and refused.
 
-On data per app, this write-up's reading, and it takes it as a second
-reason where it may have been a remark (what was meant was asked of the
-maintainer on 2026-12-02 and is open): as built, both
-formats hold the same records, so what a record
-holds per app is for the schema and the rollup to settle (`TODO.md`,
-phase 3) and does not tell the formats apart. If what is meant is asking
-for one app's history over time, a database with an index and
-append-only files could differ, and that has not been looked at.
+On unclean stops, the maintainer accepted what is lost by design at the
+default settings, up to about 70 seconds, and asked that how often history is written be
+adjustable, with a floor set by measurement (`TODO.md`).
+
+On data per app, the maintainer meant both: what a summary holds for
+each app, and one app's history over time. The second was looked at
+that day. The summaries on the dev workstation, about 6.4 days of them
+(9,287 records, 26.7 MiB as stored), were read and decoded in 0.35 s,
+and a day of them in 0.06 s (a release build, segments, each timed
+once), so one app's history can be had by going through the summaries,
+for the minutes where the app is in them. SQLite as built is expected
+to have done the same, since both formats kept the same compressed
+records by time; that was not measured.
+What a summary keeps for each app is in `TODO.md`, under phase 3.

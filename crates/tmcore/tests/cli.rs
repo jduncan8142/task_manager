@@ -209,7 +209,6 @@ fn run_records_history_that_survives_a_stop_and_can_be_queried() {
     let report = with_state(&["history"], state.path());
     assert!(report.status.success(), "{}", stderr(&report));
     let report: serde_json::Value = serde_json::from_str(&stdout(&report)).unwrap();
-    assert_eq!(report["backend"], "segments");
     assert!(report["dir"].as_str().unwrap().ends_with("/history"));
     assert!(report["full"]["records"].as_u64().unwrap() >= 1);
     assert_eq!(report["full"]["records"], report["rollup"]["records"]);
@@ -319,48 +318,6 @@ fn a_recorder_says_when_its_size_limit_removes_history() {
         "{report}"
     );
     assert!(report["full"]["records"].as_u64().unwrap() < 6, "{report}");
-}
-
-#[cfg(feature = "sqlite")]
-#[test]
-fn the_sqlite_backend_records_and_answers_too() {
-    let state = TempDir::new().unwrap();
-    let mut recording = command()
-        .args([
-            "run",
-            "--interval",
-            "1",
-            "--backend",
-            "sqlite",
-            "--state-dir",
-        ])
-        .arg(state.path())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(2600));
-    terminate(&recording);
-    assert!(recording.wait().unwrap().success());
-
-    let report = with_state(&["history"], state.path());
-    assert!(report.status.success(), "{}", stderr(&report));
-    let report: serde_json::Value = serde_json::from_str(&stdout(&report)).unwrap();
-    assert_eq!(report["backend"], "sqlite");
-    assert!(report["full"]["records"].as_u64().unwrap() >= 1);
-
-    let answer = with_state(&["query", "--at", "now"], state.path());
-    assert!(answer.status.success(), "{}", stderr(&answer));
-    let point: HistoryPoint = serde_json::from_str(&stdout(&answer)).unwrap();
-    assert_eq!(point.resolution, Resolution::Full);
-
-    // The directory keeps its format: the default backend is refused.
-    let other = command()
-        .args(["run", "--interval", "1", "--state-dir"])
-        .arg(state.path())
-        .output()
-        .unwrap();
-    assert_eq!(other.status.code(), Some(1));
-    assert!(stderr(&other).contains("sqlite"), "{}", stderr(&other));
 }
 
 #[test]

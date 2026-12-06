@@ -19,8 +19,9 @@ progress, and [docs/adr](docs/adr) for recorded decisions.
 
 ## Build
 
-Developed and tested with Rust 1.100. The declared minimum is 1.89, which
-nothing checks yet.
+Developed and tested with Rust 1.100. The declared minimum is 1.88:
+nothing builds with it yet, and clippy checks only which parts of the
+standard library are used.
 
 ```sh
 cargo build --release
@@ -101,12 +102,19 @@ systemctl --user daemon-reload
 systemctl --user enable --now tmcore
 ```
 
-Two history formats exist for now, append-only segment files (the default)
-and SQLite (`cargo build --release --features sqlite`, then
-`tmcore run --backend sqlite`). They have been compared over a full day,
-and the comparison recommends removing SQLite, so a new history is best
-not started with it. Both are kept for now and the choice is open; see
-[docs/spikes/T1-store-format.md](docs/spikes/T1-store-format.md).
+History is kept in append-only segment files. SQLite was tried beside
+them and removed: as built and measured it helped neither speed nor
+what survives a power cut
+([docs/spikes/T1-store-format.md](docs/spikes/T1-store-format.md)). A
+history directory that an earlier build made in the SQLite format is
+refused, with an error that names what it found. Nothing reads or
+expires it any more, so delete it by hand: `history.sqlite`, and
+`history.sqlite-wal` and `history.sqlite-shm` if they are beside it
+(the second holds the newest records). The file can hold more than the
+retention asked for, since SQLite leaves removed rows in its free pages
+until they are written over; that matters if it is kept or handed on
+and not deleted. To read one, build the commit before SQLite was
+removed with `--features sqlite`.
 
 ## Development
 

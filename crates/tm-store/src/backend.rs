@@ -2,8 +2,8 @@
 //! The storage seam: an ordered set of opaque, timestamped records per tier.
 //!
 //! Everything about what a record means (encoding, chunking, rollups,
-//! retention policy) lives above this trait, so that the two backends
-//! differ only in how they keep bytes on disk.
+//! retention policy) lives above this trait, so that what implements it
+//! (segment files) is only about how bytes are kept on disk.
 
 use std::io;
 
@@ -107,30 +107,10 @@ pub trait Backend {
     /// there is nothing it can remove.
     fn drop_oldest(&mut self, tier: Tier) -> io::Result<Option<u64>>;
 
-    /// Says that removals follow, up to [`Backend::end_removals`], which a
-    /// backend may make durable in one step instead of one each. A write
-    /// can remove thousands of small records, and a sync for each is
-    /// seconds in which nothing is sampled. Nothing is to be appended in
-    /// between: with SQLite an append there undoes the removals made so
-    /// far, and the step's end then fails.
-    fn begin_removals(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-
-    /// Ends what [`Backend::begin_removals`] began. With `keep` false a
-    /// backend that can undo the removals does (SQLite); segment files
-    /// that were removed stay removed.
-    fn end_removals(&mut self, keep: bool) -> io::Result<()> {
-        let _ = keep;
-        Ok(())
-    }
-
     /// Bytes this backend occupies on disk.
     fn size_bytes(&self) -> io::Result<u64>;
 
-    /// Bytes one tier occupies on disk, or as near as the backend can
-    /// tell: its segment files, or with SQLite its payloads, without the
-    /// pages' own overhead.
+    /// Bytes one tier occupies on disk: its segment files.
     fn tier_bytes(&self, tier: Tier) -> io::Result<u64>;
 
     fn stats(&self, tier: Tier) -> io::Result<TierStats>;

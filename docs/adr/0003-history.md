@@ -1,13 +1,13 @@
 # 0003: How history is kept
 
 Date: 2026-11-28, last changed 2026-12-05. Status: accepted, except the
-on-disk format and the events' share of the cap. Spike
-[T1](../spikes/T1-store-format.md) has had its 24-hour run and
-recommends segments. Both formats are kept for now (on 2026-12-01 the
-maintainer was thinking of keeping them), and the decision is open. The
-share in item 7, and that the oldest events go past it, are the choice
-of the change that added them (#8, 2026-12-05), which the maintainer has
-not confirmed (`TODO.md`).
+events' share of the cap. The on-disk format is segment files: spike
+[T1](../spikes/T1-store-format.md) compared them with SQLite over a day
+and under unclean stops. On 2026-12-05 the maintainer decided that
+SQLite goes if it helps neither performance nor durability; as built and
+measured it helped neither, and it has been removed. The share in item 7, and that the oldest events go
+past it, are the choice of the change that added them (#8, 2026-12-05),
+which the maintainer has not confirmed (`TODO.md`).
 
 ## Context
 
@@ -25,7 +25,7 @@ on-disk format to a spike.
    tier, and any events in them as one record of the *events* tier. Each
    tier is written whether or not another could be. Full records are kept
    for 24 hours, rollups and events for 7 days; both limits are options.
-   "Kept for" is a minimum: the default backend removes a whole segment
+   "Kept for" is a minimum: the store removes a whole segment
    file once everything in it is old enough, so snapshots can stay about
    an hour longer at most, and rollups and events about a day longer.
 2. **A record is JSON lines compressed with zstd, with a checksum.** JSON
@@ -76,22 +76,24 @@ on-disk format to a spike.
    published JSON Schema states the same limits (`maxItems`); it bounds
    nothing else. A snapshot record is first read only for when its
    snapshots were taken, and then the one asked for is read in full.
-3. **Two backends behind one trait, until T1 decides.** `segments`
-   (default): append-only files. A file holds an hour of snapshots, or a
+3. **Append-only segment files, behind a trait.** A file holds an hour
+   of snapshots, or a
    day of rollups or of events, or less: a new one is started at 8 MiB, so
    that old data can always be removed in small pieces. Old data is removed
    a whole file at a time and nothing is rewritten in place. A file's name
    says which hour or day its records start in and in what order the files
    of that hour or day were begun, no more: readers look through all the
    files of an hour or day, so records written after the clock stepped
-   back are found like any others. `sqlite`: one
-   database in WAL mode, its log synced at every commit
-   (`synchronous=FULL`), built only with the `sqlite` cargo feature because
-   it adds about 2 MB to the binary (2.2 MB without it, 4.3 MB with;
-   stripped release builds, Rust 1.100). A
-   history directory keeps the backend it was created with, and a build
-   without SQLite refuses a SQLite directory instead of starting a second
-   history beside it. The loser of T1 is removed.
+   back are found like any others. Until 2026-12-05 there was a second
+   backend behind the same trait, SQLite, built with a cargo feature; T1
+   compared the two and it was removed. A directory that holds a SQLite
+   history, or what is left of one (`history.sqlite`, or its log
+   `history.sqlite-wal`, or `history.sqlite-shm`), is refused, instead
+   of a second history being started beside it, with an error that names
+   the files as the user's to delete: nothing reads them any more,
+   nothing expires them, and they hold command lines. The names are
+   looked at and not followed, so a link or a directory by one of them
+   is refused as what it is.
 4. **One writer, any number of readers.** The recorder holds an exclusive
    lock on the directory for as long as it runs; a second recorder on the
    same directory fails at once. `tmcore query --at`, `tmcore events` and
@@ -105,7 +107,11 @@ on-disk format to a spike.
    pressure, and the processes and cgroups that mattered: the union of the
    ten busiest and the ten largest of each. Everything else about that
    minute is gone once its full record ages out. Rollup types are part of
-   `tm-schema`.
+   `tm-schema`. On 2026-12-05 the maintainer asked for more per app: the
+   ten that lead by CPU, by memory, by disk, by network and by GPU, and
+   the apps a user pins in the configuration, whatever they use. That is
+   decided and not built; what it takes, and what is still to weigh, is
+   in `TODO.md` under phase 3.
 6. **A query for a time answers with the last thing recorded at or before
    it**: a full snapshot if one is kept and readable, otherwise the rollup
    whose window holds that time, and the answer says which. A rollup's
@@ -125,8 +131,8 @@ on-disk format to a spike.
    oldest data goes: full
    snapshots first, then rollups, events last. What is being written
    always stays: a
-   segment file (up to 8 MiB and one record) per tier, or with SQLite the
-   last record of each tier. That is how far the store can be over its cap,
+   segment file (up to 8 MiB and one record) per tier. That is how far
+   the store can be over its cap,
    and it is what is protected, not whatever carries the latest timestamp:
    data dated later than what is being written, left by a clock that was
    ahead, is the first to go. The default cap is 512 MiB. The smallest
@@ -165,19 +171,18 @@ on-disk format to a spike.
     imply a user namespace, in which every other user's processes appear to
     belong to "nobody", and the snapshots would record that. It ran
     from the file for the 24 hours of T1's run, installed as the README
-    says, with the default backend.
+    says.
 11. **New dependencies.** `zstd` (the C library, built from the crate's
     bundled source) for compression; `signal-hook` to turn stop signals
     into a clean shutdown without `unsafe` in this workspace; `serde` in
-    `tmcore` for the report types; `rusqlite` with bundled SQLite, only
-    under the `sqlite` feature. `tempfile` is test-only. They are not
-    free: the default binary grows from about 0.85 MB at the end of phase 1
+    `tmcore` for the report types. `tempfile` is test-only. They are not
+    free: the binary grows from about 0.85 MB at the end of phase 1
     to 2.2 MB, nearly all of it zstd (built without its legacy-format
     decoders and dictionary builder, which nothing here uses). zstd and its
     bindings are BSD-licensed, which the license check now allows. The
-    declared minimum Rust version rises from 1.88 to 1.89, which the
-    `rusqlite` release with a fixed SQLite needs (RUSTSEC-2026-0459 affects
-    the older bundled copy).
+    declared minimum Rust version is 1.88; it was 1.89 while the SQLite
+    backend was there, which the `rusqlite` release with a fixed SQLite
+    needed (RUSTSEC-2026-0459 affects the older bundled copy).
 
 ## Consequences and known limits
 
@@ -199,13 +204,15 @@ on-disk format to a spike.
   write adds its delay, and so does a clock that is set back within the
   minute being collected, or stands still: that minute stays open, for
   1,024 samples at most, which is 85 minutes at the default interval.
-  Both backends were killed and had their power
-  cut in a guest, and in those tests no stop lost more (T1 write-up,
-  under unclean stops, with what they do not show); a recorder killed
-  again before its first minute is written has stored nothing of that
-  run either. With SQLite
-  that took syncing at every commit: as first set up it lost minutes it
-  had written. A stop between a minute's snapshots and its rollup leaves
+  The recorder was killed and had its power cut in a guest, and in
+  those tests no stop lost more (T1 write-up, under unclean stops, with
+  what they do not show); a recorder killed again before its first
+  minute is written has stored nothing of that run either. On
+  2026-12-05 the maintainer accepted what is lost by design at the
+  default settings, up to about 70 seconds, and asked that how often
+  history is written be adjustable, with a floor set by measurement;
+  that is to come (`TODO.md`). A stop
+  between a minute's snapshots and its rollup leaves
   that minute without a rollup, and one after the rollup leaves its
   events out of what `tmcore events` reads, though they stay in the
   minute's snapshots for as long as those are kept.
@@ -256,9 +263,8 @@ on-disk format to a spike.
   the share is the size of one segment file, so under a flood only the
   file being written is left. In a test there, with 1.4 MiB of events a
   minute for fifty minutes, no rollup was removed, and the snapshots of
-  forty of those minutes stayed with segments and of forty-one with
-  SQLite. With the share taken out, five stayed with segments and the
-  rollups of three earlier days went. A history made before this that
+  forty of those minutes stayed. With the share taken out, five stayed
+  and the rollups of three earlier days went. A history made before this that
   holds more events than the share loses the oldest of them at the
   first write.
 - The share narrows one way for another user of the machine to push
@@ -314,44 +320,12 @@ on-disk format to a spike.
   - Another user who fills a filesystem they share with the history
     stops the recorder at its next write: a write that fails ends it
     (above).
-  - With SQLite the eighth is counted in the bytes of the records, not
-    the pages they take, so snapshots and rollups make way for somewhat
-    more: 1.38 times as much for 800-byte records in a reviewer's test.
 - `tmcore run` says on standard error how much history was removed for
   its size and not its age, at most once an hour and when it stops. A
   recorder that is killed says nothing of its last hour, the amounts
   start again when the recorder does, and they do not tell the
-  machine's own data from a flood's. With segments, what a write
-  removed before it failed is not counted. The history itself does not
+  machine's own data from a flood's. The history itself does not
   say; `tmcore history` shows only the oldest record moving.
-- With SQLite, all that a write removes (by retention, the events'
-  share and the cap) is one transaction, so one commit to sync, and the
-  size of the events' records is asked for once a write. Before, every minute
-  of records removed was a commit of its own: reviewers counted about
-  950 to 1,570 syncs in one write at the cap, over two seconds in one
-  test (on one machine, whose storage was not recorded). With the
-  events' share as first written, which also summed the events' records
-  again at every removal, a reviewer's flood over 9,000 small records
-  of events took 3.5 to 10.3 s a write, for up to 1,768 removals and
-  1,792 syncs. As it is now the same writes took 0.06 to 0.13 s and
-  made 5 to 7 syncs (release builds on one machine, where a sync costs
-  about 0.25 ms; most of the time saved there was the sum, and the
-  transaction counts for more where syncs are slow). At the cap, a
-  call that removed about 2,400 small records made 6 syncs, and 2,423
-  with the transaction taken out. What a minute adds is still a
-  transaction for each record.
-- SQLite does not return freed pages to the filesystem, so the database
-  file stays at its high-water mark, plus a write-ahead log that is cut
-  back to 8 MiB when it starts again after a checkpoint, or to the write
-  then being made if that is larger, and cannot start again while a
-  reader is in the middle of a query; the cap counts pages in use. What
-  retention or the cap removed stays readable in those free pages until
-  it is written over (the bundled SQLite is built without
-  `secure_delete`, and the log holds copies of its own), so command lines
-  can outlast the retention asked for. In the
-  24-hour run of T1 a store capped at 64 MiB took 68 MiB on disk: a file
-  of 64.1 MiB and a log of about 4 MiB.
 - What a recorder costs in CPU, sampling included, is in the T1 write-up:
-  0.85 to 0.87% of one core over a day, with either backend (SQLite then
-  synced less often than it does now). The 0.5% target from
+  0.85 to 0.87% of one core over a day. The 0.5% target from
   [T2](../spikes/T2-footprint.md) is still not met.

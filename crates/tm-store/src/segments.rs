@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The default backend: append-only segment files.
+//! The backend: append-only segment files.
 //!
 //! Each tier is a directory of segment files. A segment holds the records
 //! of one hour (full snapshots) or one day (the others), or less: a new

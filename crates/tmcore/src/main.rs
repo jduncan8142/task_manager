@@ -279,7 +279,6 @@ fn sample_once(probe: &mut Probe, store: Option<&mut Store>, jsonl: bool) -> io:
 fn open_store(args: &StoreArgs) -> io::Result<Store> {
     Store::open(tm_store::Config {
         dir: history_dir(args.state_dir.as_deref())?,
-        backend: args.backend,
         full_retention: args.keep_full,
         rollup_retention: args.keep_rollup,
         max_bytes: args.max_bytes,
