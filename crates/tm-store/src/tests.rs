@@ -1191,6 +1191,65 @@ fn snapshots_and_events_are_written_as_each_stretch_ends_and_the_rollup_with_the
 }
 
 #[test]
+fn the_cap_is_applied_when_a_stretch_is_written() {
+    let dir = TempDir::new().unwrap();
+    let mut store = Store::open(Config {
+        write_every: Duration::from_secs(10),
+        max_bytes: 10 << 20,
+        ..config(&dir)
+    })
+    .unwrap();
+    // 55 seconds inside one minute, of snapshots of megabytes each: far
+    // more than the cap by the time the minute ends.
+    for step in 0..12 {
+        store
+            .record(bulky(T0 + step * 5 * SECOND, 3 << 20))
+            .unwrap();
+    }
+
+    let stats = reader(&dir).stats().unwrap();
+    // The minute has not ended, and the cap has been applied all the
+    // same: what is on disk is within it and the file being written.
+    assert_eq!(stats.rollup.records, 0);
+    assert!(stats.disk_bytes <= (10 + 8) << 20, "{stats:?}");
+    assert!(store.removed_for_size().full_bytes > 0);
+}
+
+#[test]
+fn a_stretch_that_cannot_be_written_is_dropped_and_the_minute_keeps_its_rollup() {
+    let dir = TempDir::new().unwrap();
+    let mut store = store_writing_every(&dir, 10);
+    // Where the snapshots go there is a file, so none can be written.
+    let full = dir.path().join("history/full");
+    fs::remove_dir(&full).unwrap();
+    fs::write(&full, b"").unwrap();
+    let mut first = snapshot(T0);
+    first.events.push(oom_kill(T0));
+    store.record(first).unwrap();
+    store.record(snapshot(T0 + 5 * SECOND)).unwrap();
+
+    // The stretch ends with the next snapshot, and its write fails.
+    assert!(store.record(snapshot(T0 + 10 * SECOND)).is_err());
+    // On the way out the rest is written; the tier that is not there
+    // may make that an error too.
+    let _ = store.flush();
+
+    assert!(full.is_file());
+    let backend = open_backend(&dir.path().join("history"), false).unwrap();
+    // The events of the stretch were written though its snapshots were
+    // not, and the minute has its rollup: of the two snapshots before
+    // the failure. The one that met it is in no record and no rollup.
+    assert_eq!(
+        backend.range_all(Tier::Events, 0, u64::MAX).unwrap().len(),
+        1
+    );
+    let rollups = backend.range_all(Tier::Rollup, 0, u64::MAX).unwrap();
+    assert_eq!(rollups.len(), 1);
+    let rollup = &codec::decode::<Rollup>(&rollups[0].payload).unwrap()[0];
+    assert_eq!(rollup.samples, 2);
+}
+
+#[test]
 fn a_stretch_that_does_not_divide_the_minute_ends_with_it() {
     let dir = TempDir::new().unwrap();
     let mut store = store_writing_every(&dir, 25);

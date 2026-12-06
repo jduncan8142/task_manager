@@ -10,6 +10,10 @@
 //! moment takes to answer. The source is only read, and may be the
 //! history of a recorder that is running.
 //!
+//! The processor time is this thread's own: what the kernel does for a
+//! sync on other threads is not in it. The questions are asked of a store
+//! just written, so the answers come from memory and not from the disk.
+//!
 //! ```sh
 //! TM_MEASURE_FROM=<a history directory> \
 //! TM_MEASURE_IN=<an empty directory on a real disk, not a tmpfs> \
@@ -17,8 +21,11 @@
 //! ```
 //!
 //! `TM_MEASURE_HOURS` is how much of the source to replay, counted back
-//! from its newest snapshot (default 24). Each store is removed when it
-//! has been measured; at most one exists at a time.
+//! from its newest snapshot (default 24). Each store is a copy of the
+//! snapshots replayed, command lines included: it is removed when it has
+//! been measured, or when the measurement fails, and at most one exists
+//! at a time. A run that is killed leaves its store behind, for the next
+//! run to refuse and for whoever ran it to remove.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -36,6 +43,16 @@ fn on_cpu_ns() -> u64 {
         .ok()
         .and_then(|text| text.split_whitespace().next()?.parse().ok())
         .unwrap_or(0)
+}
+
+/// Removes a measured store when it goes out of scope, however that
+/// happens.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn mib(bytes: u64) -> f64 {
@@ -63,6 +80,9 @@ fn what_writing_more_often_costs() {
     let mut base = None;
     for seconds in INTERVALS {
         let dir = scratch.join(format!("every-{seconds}"));
+        // Not added to what an earlier run left.
+        assert!(!dir.exists(), "{} is in the way", dir.display());
+        let _scratch = Scratch(dir.clone());
         let mut store = Store::open(Config {
             // Nothing is to go for its age or its size while it is measured.
             full_retention: Duration::from_secs(400 * 86_400),
@@ -112,16 +132,18 @@ fn what_writing_more_often_costs() {
         let syncs = full_records + records(Tier::Rollup) + records(Tier::Events);
         drop(store);
 
-        // A question about each of a hundred moments spread over the period.
+        // A question about each of a hundred moments spread over the
+        // period. One that falls where the recorder was not running has
+        // no answer, and is timed all the same.
         let reader = Reader::open(&dir).unwrap();
         let began = Instant::now();
+        let mut unanswered = 0;
         for step in 0..100 {
             let at = first_ms + (last_ms - first_ms) / 100 * step + 2_500;
-            reader.at(at).unwrap().expect("a moment in the period");
+            unanswered += u32::from(reader.at(at).unwrap().is_none());
         }
         let answer_ms = began.elapsed().as_secs_f64() * 10.0;
         drop(reader);
-        fs::remove_dir_all(&dir).unwrap();
 
         let base = *base.get_or_insert(full);
         println!(
@@ -137,7 +159,8 @@ fn what_writing_more_often_costs() {
         );
         if seconds == INTERVALS[0] {
             println!(
-                "       ({:.1} hours of snapshots replayed)",
+                "       ({:.1} hours of snapshots replayed; {unanswered} of the hundred \
+                 questions fell where nothing was recorded)",
                 (last_ms - first_ms) as f64 / 3_600_000.0
             );
         }

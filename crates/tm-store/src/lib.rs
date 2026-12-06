@@ -300,7 +300,9 @@ impl Store {
     /// so far, events), then applies retention and the size cap.
     ///
     /// If writing fails what was to be written is gone: a recorder that
-    /// cannot write (a full disk, say) must not hoard it in memory.
+    /// cannot write (a full disk, say) must not hoard it in memory. When
+    /// it is [`Store::record`] that meets the failure, the snapshot it
+    /// was given is gone as well, and is in no record and no rollup.
     pub fn flush(&mut self) -> io::Result<()> {
         let chunk = self.chunk.take();
         let minute = self.minute.take();
@@ -889,6 +891,13 @@ fn detect(dir: &Path) -> io::Result<bool> {
                 ));
             }
         };
+        // A recorder has made sure the directory is its user's own. A
+        // reader may be looking into someone else's.
+        let ours = rustix::process::geteuid().as_raw();
+        let whose_to_remove = match fs::metadata(dir) {
+            Ok(dir) if dir.uid() == ours => "yours",
+            _ => "for the owner of the directory",
+        };
         let kind = found.file_type();
         let what = if kind.is_file() {
             // The index of the log holds no records.
@@ -897,15 +906,15 @@ fn detect(dir: &Path) -> io::Result<bool> {
             } else {
                 "It may hold command lines, and"
             };
-            let whose = if found.uid() == rustix::process::geteuid().as_raw() {
+            let whose = if found.uid() == ours {
                 ""
             } else {
                 " (it belongs to another user)"
             };
             format!(
                 "{}{whose} has the name of a part of a history in the SQLite format, which \
-                 tmcore no longer reads or expires. {holds} is yours to delete, with any of \
-                 {} beside it",
+                 tmcore no longer reads or expires. {holds} is {whose_to_remove} to delete, \
+                 with any of {} beside it",
                 path.display(),
                 SQLITE_FILES.join(", ")
             )
@@ -919,7 +928,7 @@ fn detect(dir: &Path) -> io::Result<bool> {
             };
             format!(
                 "{} is {kind}, and tmcore kept history in the SQLite format under that \
-                 name; it is yours to remove",
+                 name; it is {whose_to_remove} to remove",
                 path.display()
             )
         };
