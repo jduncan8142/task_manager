@@ -194,6 +194,36 @@ impl Segments {
         Ok((frames, offset))
     }
 
+    /// Of the frames in the newest hour or day of `tier` that has any,
+    /// the one that `later` puts last: `later(frame, found)` says whether
+    /// `frame` comes after the one found so far. Headers only.
+    fn last_written(
+        &self,
+        tier: Tier,
+        later: impl Fn(&Frame, &Frame) -> bool,
+    ) -> io::Result<Option<Frame>> {
+        let span = Self::span_ms(tier);
+        let segments = self.segments(tier)?;
+        // As in `latest_at`: group by group from the newest, and all of a
+        // group, since a segment's name within its hour or day does not
+        // say when its records start.
+        for group in segments.chunk_by(|a, b| a.0 / span == b.0 / span).rev() {
+            let mut latest: Option<Frame> = None;
+            for (_, path) in group {
+                for frame in Self::frames(path)? {
+                    let after = latest.as_ref().is_none_or(|found| later(&frame, found));
+                    if after && frame.payload_len <= tier.max_payload_bytes() as u64 {
+                        latest = Some(frame);
+                    }
+                }
+            }
+            if latest.is_some() {
+                return Ok(latest);
+            }
+        }
+        Ok(None)
+    }
+
     /// The record in a frame. None if the segment has gone.
     fn read(path: &Path, frame: &Frame) -> io::Result<Option<Record>> {
         let payload = or_gone((|| {
@@ -332,6 +362,16 @@ impl Backend for Segments {
             }
         }
         Ok(None)
+    }
+
+    fn newest(&self, tier: Tier) -> io::Result<Option<(u64, u64)>> {
+        let latest = self.last_written(tier, |frame, found| frame.start_ms >= found.start_ms)?;
+        Ok(latest.map(|frame| (frame.start_ms, frame.end_ms)))
+    }
+
+    fn latest_end(&self, tier: Tier) -> io::Result<Option<u64>> {
+        let latest = self.last_written(tier, |frame, found| frame.end_ms >= found.end_ms)?;
+        Ok(latest.map(|frame| frame.end_ms))
     }
 
     fn range(

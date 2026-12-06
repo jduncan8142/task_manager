@@ -237,10 +237,12 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
                 store.max_bytes = number(&mut parser, "--max-mb", 64, 1_048_576)? << 20;
             }
             Long("write-every") => {
-                let seconds: u64 = parser.value()?.parse()?;
-                if !seconds_accepted(seconds) {
+                // Whatever else was given, a number or not, the answer is
+                // the six it could have been.
+                let seconds = parser.value()?.parse::<u64>().ok();
+                let Some(seconds) = seconds.filter(|seconds| seconds_accepted(*seconds)) else {
                     return Err("--write-every must be 10, 12, 15, 20, 30 or 60".into());
-                }
+                };
                 store.write_every = Duration::from_secs(seconds);
             }
             Short('h') | Long("help") => return Ok(Command::Help),
@@ -313,12 +315,12 @@ fn history(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     Ok(Command::History(args))
 }
 
-/// The value of the option just parsed, as a whole number within bounds.
 /// Whether history can be written every so many seconds.
 fn seconds_accepted(seconds: u64) -> bool {
     tm_store::WRITE_EVERY.contains(&Duration::from_secs(seconds))
 }
 
+/// The value of the option just parsed, as a whole number within bounds.
 fn number(
     parser: &mut lexopt::Parser,
     option: &str,
@@ -486,12 +488,16 @@ mod tests {
                 Duration::from_secs(seconds)
             );
         }
-        // The rest of ten to sixty is refused, with the six it could be.
-        for seconds in (0..=61).filter(|second| ![10, 12, 15, 20, 30, 60].contains(second)) {
-            let error = parse_args(&["run", "--write-every", &seconds.to_string()]).unwrap_err();
+        // The rest of 0 to 61 is refused, with the six it could be, and so
+        // is what is not a whole number of seconds.
+        let others = (0..=61).filter(|second| ![10, 12, 15, 20, 30, 60].contains(second));
+        let others = others.map(|second: u64| second.to_string());
+        let not_numbers = ["10.5", "-10", "ten", "10s", "", "18446744073709551616"];
+        for value in others.chain(not_numbers.map(String::from)) {
+            let error = parse_args(&["run", "--write-every", &value]).unwrap_err();
             assert!(
-                error.contains("10, 12, 15, 20, 30 or 60"),
-                "{seconds}: {error}"
+                error.contains("--write-every must be 10, 12, 15, 20, 30 or 60"),
+                "{value:?}: {error}"
             );
         }
         assert_eq!(

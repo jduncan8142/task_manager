@@ -76,6 +76,16 @@ pub trait Backend {
     /// The record with the latest start at or before `at_ms`.
     fn latest_at(&self, tier: Tier, at_ms: u64) -> io::Result<Option<Record>>;
 
+    /// The time span of the record with the latest start, without reading
+    /// the record.
+    fn newest(&self, tier: Tier) -> io::Result<Option<(u64, u64)>>;
+
+    /// The latest end of the records written last (in segments, those of
+    /// the newest hour or day that has any), without reading a record.
+    /// Unlike the end of [`Backend::newest`], one record whose times are
+    /// wrong cannot stand in front of the ones written after it.
+    fn latest_end(&self, tier: Tier) -> io::Result<Option<u64>>;
+
     /// Hands `each` the records overlapping `from_ms..=to_ms`, in order of
     /// their start, one at a time, until it returns false. One at a time
     /// because a period can hold far more than fits in memory.

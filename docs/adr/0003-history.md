@@ -24,7 +24,11 @@ on-disk format to a spike.
    snapshots of the current wall-clock minute as they arrive, and
    summarizes them as it goes. When the minute ends it writes them as one
    record of the *full* tier, the summary as one record of the *rollup*
-   tier, and any events in them as one record of the *events* tier. Each
+   tier, and any events in them as one record of the *events* tier:
+   the snapshots first, then their events, and the rollup last, so that
+   after a stop a rollup that reaches as far as the newest snapshots
+   says that their events were written too (a tier that could not be
+   written while the others could is another matter). Each
    tier is written whether or not another could be. `--write-every`
    (10, 12, 15, 20, 30 or 60 seconds, default 60) has the snapshots and
    the events written more often: a record of each when a stretch of
@@ -125,7 +129,9 @@ on-disk format to a spike.
    last finished minute, or stretch of `--write-every`; a file the
    recorder removes meanwhile is, to them, simply gone. A stop signal
    (SIGINT, SIGTERM, SIGHUP, SIGQUIT) writes out the unfinished minute
-   first.
+   first. A recorder that opens the history first makes again what a
+   stop without that left out of what had been written (the maintainer,
+   2026-12-06; under the consequences, with its limits).
 5. **A rollup is a summary, not a smaller snapshot.** It holds the
    minimum, mean and maximum of host CPU, load, available memory, swap and
    pressure, and the processes and cgroups that mattered: the union of the
@@ -242,15 +248,176 @@ on-disk format to a spike.
   10. The tests of unclean stops above were made at 60 only; at a
   shorter setting there is one test, which kills a recorder and reads
   back what it had written. The rollup of the minute in progress is
-  lost at any setting. So below 60 an unclean stop leaves a minute
-  whose snapshots are partly there, for the day they are kept, and
-  whose rollup is missing, or covers only what came after a restart;
-  at 60 that took a stop between two writes. A stop
-  between a minute's snapshots and its rollup leaves
-  that minute without a rollup, and one after the rollup, or below 60
-  between a stretch's snapshots and its events, leaves those
-  events out of what `tmcore events` reads, though they stay in the
-  snapshots for as long as those are kept.
+  lost at any setting, and the next recorder to start makes one of the
+  snapshots that were written (next).
+- A recorder that starts makes again what a stop without a flush left
+  out of what had been written. The maintainer decided for it on
+  2026-12-06 and approved a plan. The outline is the plan's: once, when
+  the history is opened; only what follows the newest rollup, and no
+  further back than ten minutes; the events of the newest snapshots; a
+  line on standard error; and a rollup of its own for each part of a
+  minute the recorder is started again in. The particulars are the
+  author's, and three of them change what the plan said: the order of
+  the writes, that it goes on past what it cannot read, and how much it
+  reads at most (each below). A record of snapshots is
+  written before its events, and the rollup after both, so a kill or a
+  power cut can leave snapshots without one or both. When it opens the
+  history the recorder looks where the newest rollup and the newest
+  snapshots end, which takes their headers and no record. If the
+  rollup reaches as far, nothing was left out and no record is read.
+  If not, it reads the snapshots after the newest
+  rollup, no further back than ten minutes from the newest and then
+  from the start of a minute, and writes a rollup for each minute of
+  them; and if the newest record of snapshots holds events and no
+  record of events ends as late as it begins, it writes their record.
+  It says on standard error what it found and made, as what a run that
+  stopped without writing out leaves; the history does not say why it
+  is so.
+  - A rollup made this way is of the snapshots that were written, so
+    after a kill below 60 it is of part of a minute, and says so in
+    its count of samples. If the recorder is started again within that
+    minute, the rest of the minute gets a rollup of its own when it
+    ends, as a minute too large for one record has several. At 60 a
+    kill in the middle of a minute leaves nothing written of it, so
+    there is nothing to make a rollup of; there it mends only a stop
+    between the writes of a minute's end. What was in memory when the
+    recorder was stopped is gone at any setting.
+  - It is made from the snapshots as stored. One stored without its
+    command lines is summarized without them, and one that was too
+    large to store at all is in no rollup made this way, nor are its
+    events made again, where the recorder's own rollup and events are
+    of every snapshot as it came.
+  - Only the end of the history is looked at. A minute left without a
+    rollup, or events left out of their record, before a later rollup
+    was written stay as they are: gaps from before this change, a
+    rollup or a record of events that could not be written while the
+    snapshots could, and what a kill left under a build that wrote the
+    rollup before the events. Events left out of their record are
+    still in their snapshots, for as long as those are kept, and a
+    minute left without a rollup is missing from the week once its
+    snapshots have gone. After a clock set back the newest record by
+    its start need not be the last written: snapshots written after
+    it are then not looked for (a test holds that), and a start can
+    make rollups for up to ten minutes that have them. Under a clock
+    that stands still, snapshots written at the very moment the newest
+    rollup ends get none.
+  - It does what it can. A record is read through to its checksum
+    before anything is made of it, since a rollup is kept a week under
+    a checksum of its own: one that fails is passed over whole, the
+    rollups of the ones after it are still made, the events and the
+    rollups are each written whether or not the other could be, the
+    first failure is said on standard error in at most 200 characters
+    (it can quote the record), and the recorder starts. The author
+    added that to the plan and told the maintainer of it before the
+    change was made. Review of a first version, which read a record
+    once, changed one bit in a record 4,000 times: 3,544 still got a
+    rollup, 260 of those with a command line no snapshot had. The
+    headers of records have no checksum. Where the newest rollup's
+    header has wrong times, what a start makes is found by the next
+    start by the latest end among the newest rollups, not by the
+    latest start; and nothing is made from a newest record of
+    snapshots that ends before it begins. Review found one start in
+    thirty of a history damaged at random writing the same records
+    again at every start before that. Other damage to a header was
+    not gone through case by case.
+  - The order of the writes was snapshots, rollup, events. With the
+    rollup last, a rollup that reaches the newest snapshots says their
+    events were written too, and a start after a stop that wrote
+    everything reads no record. A first version kept the old order
+    and read the newest record at every start: with that record made
+    large it took a recorder that had stopped cleanly to 122 MiB each
+    time (a sandbox, once, a version that is not in the tree). The
+    change of order is the author's and was not put to the maintainer
+    before it was made.
+  - How much it reads. The plan said that ten minutes would keep a
+    start to about a second. Ten minutes bound the work only where
+    snapshots are of an ordinary size. Review made histories on which
+    the first version took 1.6 seconds to open (ten records, each of
+    twelve snapshots of 4 to 5 MiB), 13.6 seconds (120 records in the
+    ten minutes, each 52.8 MiB as text) and 20 to 28 seconds (ten
+    minutes written by the sampler itself from a made-up machine of
+    40,000 processes: 124 records, 33 MiB on disk). So it also begins
+    no record once it has read 256 MiB of snapshots as text, leaves
+    the later ones as they are, and says so; one record more can
+    follow the 256, and a record is 64 MiB of text at most. The number
+    is the author's. With it, in a sandbox, release builds, twice
+    each, by a test that is not in the tree: ten records of twelve
+    4.2 MiB snapshots opened in 0.80 and 0.83 seconds, six of them
+    read; forty such in a history of 1.2 GiB in 0.78 and 1.03; and
+    120 records of one 48 MiB snapshot each, five seconds apart, in
+    1.2 and 1.6. That is 3 to 6 ms for a MiB of text. It is a bound
+    on what is read and not on time: nothing was measured on a slow
+    or a busy disk, and review's 20 to 28 seconds were not run again.
+    The snapshots left are the newest of them, and stay without a
+    rollup once the recorder has written its next one.
+  - What it costs on an ordinary history, measured once on a copy of
+    two hours of the dev workstation's own (120 records, a release
+    build): opening with ten minutes to make again took 124 ms, and
+    with nothing to make again 0.2 ms (a first version, by a test
+    that is not in the tree; not measured again since a record is
+    read through twice). The recorder's memory 2.5 seconds after it
+    started stood at 9.7 MiB in the first case and 4.4 MiB in the
+    second, against 4.1 MiB on an empty history.
+  - What it costs in memory on a history made large. Held at once:
+    one record as stored; one snapshot of it as text, the same as
+    read, and what the minute's summary copies of it (each process's
+    name, command line and cgroup); the newest record's events; and
+    the rollups made so far. That follows the largest snapshot, at
+    the record as stored and two to four times the snapshot's text.
+    All of these are peaks of a start in a sandbox, release builds,
+    once or twice each, with what was still held afterwards where it
+    was read:
+
+    | Left without its rollup | Peak, MiB | Held after, MiB | Whose |
+    |---|---|---|---|
+    | A record of twelve snapshots of 4.2 to 4.4 MiB | 47 to 65 | the same | author, review |
+    | One snapshot at the sampler's default limits on text (32,768 processes; 28 MiB) | 124 | 124 | review |
+    | One snapshot of 48 to 59 MiB | 142 to 219 | 90 to 165 | author, review |
+    | Records written by the sampler from a made-up machine of 40,000 processes | 141 to 214 | 99 to 154 | review |
+    | 120 records of one 48 MiB snapshot each, six of them read | 245 | 197 | author |
+
+    Whether to give the memory back was not looked at. Review recorded
+    after such a start and found what was held used again and not
+    added to (peaks of 214 to 266 MiB against 226 and 246 without a
+    rebuild first), and ran the largest under limits of 512 and
+    256 MiB without a failure (under 192 it was killed). An earlier wording here put a start
+    below what ADR [0004](0004-collection-limits.md) records for
+    sampling, and it is not: recording snapshots that large took the
+    recorder 127 to 324 MiB there, and a start that mends them takes
+    about as much. The shipped unit allows 512 MiB. After a stop that
+    wrote everything, a start on the same histories costs what an
+    empty one does (3.5 MiB). It is one more thing another user of the
+    machine can make the recorder do, by running enough processes
+    when it is killed; by review's count what such a user reaches
+    alone is the snapshots since the last rollup, 85 to 159 MiB and
+    under a second.
+  - What only the owner of the history can do to a start. A record
+    made by hand of one snapshot at every list limit of the schema
+    (65,536 processes of 65 one-byte arguments; 114 KB as stored; no
+    sampler writes it) took a start to 620 MiB in review, and under a
+    limit of 512 MiB the recorder was killed at every start, which
+    the unit repeats every ten seconds. Before this change only the
+    commands that read history read stored records. Reading at a
+    start also follows a link put in place of a segment file and
+    waits on a FIFO put there, as those commands do. Both need the
+    owner's account; neither is mended here (`TODO.md`).
+  - Tested through the store: a kill at a short setting; a stop
+    between each two of the writes, which is made by having a tier
+    refuse its write and not by a kill at that point; events left out
+    where older records of events exist; a stop while making them
+    again, the order they are made in, and the events refused; a
+    record cut short; a second kill in the same minute; a record of
+    one snapshot; the ten minutes; the limit on text; a record that
+    fails its checksum, one that is not snapshots, and one that is
+    snapshots in part; a rollup and a record of events whose headers
+    have wrong times; a newest record that ends before it begins; a
+    clock set back. At the command line, by killing a recorder and
+    starting another. Review ran a sweep of 1,836 cases through the
+    first version (every setting, a kill after every write of 135
+    seconds, a restart in the same minute, the next and hours later,
+    a rebuild killed after each of its writes) and found each stored
+    snapshot in exactly one rollup and each event stored once; that
+    sweep is not in the tree. Not tested with a power cut.
 - Writing more often costs disk, and little else. Snapshots compress
   against the ones in the same record, so a record of fewer snapshots
   is larger for each. A day of the dev workstation's own history

@@ -428,8 +428,9 @@ What this does not show:
   segments alone, and the name was on disk with the first sync.
 - Each recorder on a filesystem of its own. The two shared one and its
   journal, so a sync by either committed the other's metadata as well.
-- Events. None of these runs wrote one. A minute's events are written
-  after its rollup, so a stop between the two leaves them out of what
+- Events. None of these runs wrote one. A minute's events were written
+  after its rollup (until #12, which writes them before it and makes
+  them again at the next start), so a stop between the two left them out of what
   `tmcore events` reads; they are still in that minute's snapshots for
   the day those are kept.
 - The shipped unit. The kill test ran from a script and the guest's

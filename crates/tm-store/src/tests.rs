@@ -1270,6 +1270,926 @@ fn a_stretch_that_cannot_be_written_is_dropped_and_the_minute_keeps_its_rollup()
     }
 }
 
+/// Puts a file where a tier's directory was, so that nothing can be
+/// written to the tier.
+fn break_tier(dir: &TempDir, tier: &str) {
+    let path = dir.path().join("history").join(tier);
+    fs::remove_dir_all(&path).unwrap();
+    fs::write(&path, b"").unwrap();
+}
+
+/// Undoes [`break_tier`].
+fn mend_tier(dir: &TempDir, tier: &str) {
+    let path = dir.path().join("history").join(tier);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+}
+
+/// How many snapshots each stored rollup is of, in order.
+fn rollup_samples(dir: &TempDir) -> Vec<u32> {
+    open_backend(&dir.path().join("history"), false)
+        .unwrap()
+        .range_all(Tier::Rollup, 0, u64::MAX)
+        .unwrap()
+        .iter()
+        .map(|record| codec::decode::<Rollup>(&record.payload).unwrap()[0].samples)
+        .collect()
+}
+
+#[test]
+fn a_store_opened_after_a_kill_makes_the_rollup_of_what_was_written() {
+    let dir = TempDir::new().unwrap();
+    let mut killed = store_writing_every(&dir, 10);
+    // A whole minute, which gets its rollup when it ends. Then 25
+    // seconds into the next: two stretches are written, the third is in
+    // memory, and so is that minute's rollup.
+    record_minute(&mut killed, T0 - 60 * SECOND);
+    for second in (0..=25).step_by(5) {
+        killed.record(snapshot(T0 + second * SECOND)).unwrap();
+    }
+    // No flush: nothing more reaches the disk, as after a kill.
+    drop(killed);
+    assert_eq!(rollup_samples(&dir), [12]);
+
+    let mut store = store_writing_every(&dir, 10);
+
+    // One rollup is made, of the four snapshots that were written of
+    // the minute that had none. The minute before keeps the one it has.
+    assert_eq!(
+        *store.rebuilt(),
+        Rebuilt {
+            rollups: 1,
+            events: 0,
+            failed: None
+        }
+    );
+    assert_eq!(rollup_samples(&dir), [12, 4]);
+    let rollups = open_backend(&dir.path().join("history"), false)
+        .unwrap()
+        .range_all(Tier::Rollup, 0, u64::MAX)
+        .unwrap();
+    let rollup = &codec::decode::<Rollup>(&rollups[1].payload).unwrap()[0];
+    assert_eq!(rollup.end_ms, T0 + 15 * SECOND);
+
+    // The recorder goes on in the same minute: the rest of the minute
+    // gets a rollup of its own when it ends, as a minute too large for
+    // one record does.
+    for second in (30..=60).step_by(5) {
+        store.record(snapshot(T0 + second * SECOND)).unwrap();
+    }
+    assert_eq!(rollup_samples(&dir), [12, 4, 6]);
+    store.flush().unwrap();
+    drop(store);
+
+    // Opened again after a stop that wrote everything: nothing is made.
+    let store = store_writing_every(&dir, 10);
+    assert_eq!(*store.rebuilt(), Rebuilt::default());
+    assert_eq!(rollup_samples(&dir), [12, 4, 6, 1]);
+}
+
+#[test]
+fn a_store_opened_after_a_stop_between_a_minutes_snapshots_and_its_rollup_makes_the_rollup() {
+    let dir = TempDir::new().unwrap();
+    let mut stopped = store(&dir);
+    record_minute(&mut stopped, T0);
+    // The snapshots can be written and the rollup cannot, which is what
+    // a stop between the two leaves.
+    break_tier(&dir, "rollup");
+    assert!(stopped.flush().is_err());
+    drop(stopped);
+    mend_tier(&dir, "rollup");
+    assert_eq!(reader(&dir).stats().unwrap().full.records, 1);
+
+    let store = store(&dir);
+
+    assert_eq!(store.rebuilt().rollups, 1);
+    assert_eq!(store.rebuilt().failed, None);
+    assert_eq!(rollup_samples(&dir), [12]);
+}
+
+/// A backend that notes which tier each record is appended to, in order,
+/// and how many times records were read, and otherwise is the one it
+/// wraps; but it can refuse what is appended to one tier.
+struct Noting {
+    inner: Box<dyn Backend>,
+    refused: Option<Tier>,
+    appended: std::rc::Rc<std::cell::RefCell<Vec<Tier>>>,
+    reads: std::rc::Rc<std::cell::Cell<u32>>,
+}
+
+impl Noting {
+    /// Puts one around the backend of `store`, and returns what it notes.
+    #[allow(clippy::type_complexity)]
+    fn around(
+        store: &mut Store,
+        dir: &TempDir,
+    ) -> (
+        std::rc::Rc<std::cell::RefCell<Vec<Tier>>>,
+        std::rc::Rc<std::cell::Cell<u32>>,
+    ) {
+        let appended = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        store.backend = Box::new(Noting {
+            inner: open_backend(&dir.path().join("history"), true).unwrap(),
+            refused: None,
+            appended: appended.clone(),
+            reads: reads.clone(),
+        });
+        (appended, reads)
+    }
+
+    /// Puts one around the backend of `store` that refuses what is
+    /// appended to `tier`.
+    fn refusing(store: &mut Store, dir: &TempDir, tier: Tier) {
+        store.backend = Box::new(Noting {
+            inner: open_backend(&dir.path().join("history"), true).unwrap(),
+            refused: Some(tier),
+            appended: Default::default(),
+            reads: Default::default(),
+        });
+    }
+}
+
+impl Backend for Noting {
+    fn append(&mut self, tier: Tier, start_ms: u64, end_ms: u64, payload: &[u8]) -> io::Result<()> {
+        if self.refused == Some(tier) {
+            return Err(io::Error::other("refused"));
+        }
+        self.appended.borrow_mut().push(tier);
+        self.inner.append(tier, start_ms, end_ms, payload)
+    }
+    fn latest_at(&self, tier: Tier, at_ms: u64) -> io::Result<Option<backend::Record>> {
+        self.reads.set(self.reads.get() + 1);
+        self.inner.latest_at(tier, at_ms)
+    }
+    fn newest(&self, tier: Tier) -> io::Result<Option<(u64, u64)>> {
+        self.inner.newest(tier)
+    }
+    fn latest_end(&self, tier: Tier) -> io::Result<Option<u64>> {
+        self.inner.latest_end(tier)
+    }
+    fn range(
+        &self,
+        tier: Tier,
+        from_ms: u64,
+        to_ms: u64,
+        each: &mut dyn FnMut(backend::Record) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        self.reads.set(self.reads.get() + 1);
+        self.inner.range(tier, from_ms, to_ms, each)
+    }
+    fn prune(&mut self, tier: Tier, before_ms: u64) -> io::Result<()> {
+        self.inner.prune(tier, before_ms)
+    }
+    fn drop_oldest(&mut self, tier: Tier) -> io::Result<Option<u64>> {
+        self.inner.drop_oldest(tier)
+    }
+    fn size_bytes(&self) -> io::Result<u64> {
+        self.inner.size_bytes()
+    }
+    fn tier_bytes(&self, tier: Tier) -> io::Result<u64> {
+        self.inner.tier_bytes(tier)
+    }
+    fn stats(&self, tier: Tier) -> io::Result<TierStats> {
+        self.inner.stats(tier)
+    }
+}
+
+#[test]
+fn snapshots_are_written_first_then_their_events_and_the_rollup_last() {
+    let dir = TempDir::new().unwrap();
+    let mut store = store_writing_every(&dir, 30);
+    let (appended, _) = Noting::around(&mut store, &dir);
+    // A minute in two stretches, each with an event, and the start of the
+    // next minute.
+    for second in (0..=60).step_by(5) {
+        let mut snapshot = snapshot(T0 + second * SECOND);
+        if second == 5 || second == 35 {
+            snapshot.events.push(oom_kill(snapshot.taken_at_ms));
+        }
+        store.record(snapshot).unwrap();
+    }
+
+    // The rollup is the last thing written of a minute: one that is
+    // there says that the snapshots and events before it are.
+    use Tier::{Events, Full, Rollup};
+    assert_eq!(*appended.borrow(), [Full, Events, Full, Events, Rollup]);
+}
+
+/// A store stopped after it had written two snapshots, one with an event,
+/// with `broken` tiers unwritable at the time: what a kill between the
+/// writes of a flush leaves, since snapshots are written first, then
+/// their events, then the rollup.
+fn stopped_between_writes(dir: &TempDir, broken: &[&str]) {
+    let mut stopped = store(dir);
+    let mut with_event = snapshot(T0 + 5 * SECOND);
+    with_event.events.push(oom_kill(T0 + 5 * SECOND));
+    stopped.record(snapshot(T0)).unwrap();
+    stopped.record(with_event).unwrap();
+    for tier in broken {
+        break_tier(dir, tier);
+    }
+    assert!(stopped.flush().is_err());
+    drop(stopped);
+    for tier in broken {
+        mend_tier(dir, tier);
+    }
+    assert_eq!(reader(dir).stats().unwrap().full.records, 1);
+}
+
+#[test]
+fn a_store_opened_after_a_stop_before_the_events_were_written_writes_them_once() {
+    let dir = TempDir::new().unwrap();
+    // After the snapshots: neither their events nor the rollup.
+    stopped_between_writes(&dir, &["events", "rollup"]);
+    let reader = reader(&dir);
+    assert_eq!(reader.events(0, u64::MAX).unwrap().events.len(), 0);
+
+    let opened = store(&dir);
+
+    assert_eq!(
+        *opened.rebuilt(),
+        Rebuilt {
+            rollups: 1,
+            events: 1,
+            failed: None
+        }
+    );
+    let found = reader.events(0, u64::MAX).unwrap().events;
+    assert_eq!(found, [oom_kill(T0 + 5 * SECOND)]);
+    assert_eq!(rollup_samples(&dir), [2]);
+    drop(opened);
+
+    // Not a second time.
+    let opened = store(&dir);
+    assert_eq!(*opened.rebuilt(), Rebuilt::default());
+    assert_eq!(reader.events(0, u64::MAX).unwrap().events.len(), 1);
+    assert_eq!(reader.stats().unwrap().events.records, 1);
+    assert_eq!(rollup_samples(&dir), [2]);
+}
+
+#[test]
+fn a_store_opened_after_a_stop_before_the_rollup_does_not_write_the_events_again() {
+    let dir = TempDir::new().unwrap();
+    // After the snapshots and their events: no rollup.
+    stopped_between_writes(&dir, &["rollup"]);
+    let reader = reader(&dir);
+    assert_eq!(reader.stats().unwrap().events.records, 1);
+
+    let opened = store(&dir);
+
+    assert_eq!(
+        *opened.rebuilt(),
+        Rebuilt {
+            rollups: 1,
+            events: 0,
+            failed: None
+        }
+    );
+    assert_eq!(reader.stats().unwrap().events.records, 1);
+    assert_eq!(reader.events(0, u64::MAX).unwrap().events.len(), 1);
+}
+
+#[test]
+fn a_rollup_that_reaches_the_newest_snapshots_says_nothing_was_left_out() {
+    let dir = TempDir::new().unwrap();
+    // The rollup is there and the events are not. No kill leaves that,
+    // since the rollup is written last; an events tier that could not be
+    // written does, and so did a kill under a build that wrote the
+    // rollup before the events. It is not looked for: a store that opens
+    // after a stop that wrote everything reads no record.
+    stopped_between_writes(&dir, &["events"]);
+
+    let mut opened = store(&dir);
+
+    assert_eq!(*opened.rebuilt(), Rebuilt::default());
+    assert_eq!(reader(&dir).stats().unwrap().events.records, 0);
+    let (appended, reads) = Noting::around(&mut opened, &dir);
+    opened.rebuild(REBUILD_AT_MOST_BYTES).unwrap();
+    assert_eq!((reads.get(), appended.borrow().len()), (0, 0));
+}
+
+#[test]
+fn events_left_out_are_written_when_older_records_of_events_are_there() {
+    let dir = TempDir::new().unwrap();
+    // A minute written whole, with an event and its record.
+    let mut whole = store(&dir);
+    let mut with_event = snapshot(T0);
+    with_event.events.push(oom_kill(T0));
+    whole.record(with_event).unwrap();
+    whole.flush().unwrap();
+    drop(whole);
+    // Then the snapshots of a later minute and nothing else of it, put
+    // there directly: one has an event.
+    let mut left = snapshot(T0 + 65 * SECOND);
+    left.events.push(oom_kill(T0 + 65 * SECOND));
+    let payload = codec::encode(&[snapshot(T0 + 60 * SECOND), left]).unwrap();
+    open_backend(&dir.path().join("history"), true)
+        .unwrap()
+        .append(Tier::Full, T0 + 60 * SECOND, T0 + 65 * SECOND, &payload)
+        .unwrap();
+    let reader = reader(&dir);
+    assert_eq!(reader.stats().unwrap().events.records, 1);
+
+    let opened = store(&dir);
+
+    // The record of events that is there is the earlier minute's, and
+    // does not stand for this one's.
+    assert_eq!(
+        *opened.rebuilt(),
+        Rebuilt {
+            rollups: 1,
+            events: 1,
+            failed: None
+        }
+    );
+    let found = reader.events(0, u64::MAX).unwrap().events;
+    assert_eq!(found, [oom_kill(T0), oom_kill(T0 + 65 * SECOND)]);
+    assert_eq!(rollup_samples(&dir), [1, 2]);
+}
+
+#[test]
+fn a_store_stopped_while_making_them_again_goes_on_from_what_it_had_made() {
+    let dir = TempDir::new().unwrap();
+    stopped_between_writes(&dir, &["events", "rollup"]);
+    // The events are made again first and the rollups after them. A
+    // stop between the two leaves the events this store made and no
+    // rollup: here the rollup it made is taken away again.
+    drop(store(&dir));
+    break_tier(&dir, "rollup");
+    mend_tier(&dir, "rollup");
+    let reader = reader(&dir);
+    assert_eq!(reader.stats().unwrap().events.records, 1);
+    assert_eq!(rollup_samples(&dir), [0u32; 0]);
+
+    let opened = store(&dir);
+
+    // The record of events it had made is known for the newest
+    // snapshots' and is not made a second time.
+    assert_eq!(
+        *opened.rebuilt(),
+        Rebuilt {
+            rollups: 1,
+            events: 0,
+            failed: None
+        }
+    );
+    assert_eq!(reader.stats().unwrap().events.records, 1);
+    assert_eq!(reader.events(0, u64::MAX).unwrap().events.len(), 1);
+    assert_eq!(rollup_samples(&dir), [2]);
+}
+
+#[test]
+fn a_record_cut_short_by_the_stop_is_not_there_and_the_ones_before_it_get_their_rollup() {
+    let dir = TempDir::new().unwrap();
+    let mut killed = store_writing_every(&dir, 10);
+    for second in (0..=25).step_by(5) {
+        killed.record(snapshot(T0 + second * SECOND)).unwrap();
+    }
+    drop(killed);
+    // Two records of snapshots were written. The second is cut short, as
+    // a stop in the middle of writing it leaves it.
+    let path = fs::read_dir(dir.path().join("history/full"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, &bytes[..bytes.len() - 3]).unwrap();
+    assert_eq!(reader(&dir).stats().unwrap().full.records, 1);
+
+    let mut store = store_writing_every(&dir, 10);
+
+    assert_eq!(
+        *store.rebuilt(),
+        Rebuilt {
+            rollups: 1,
+            events: 0,
+            failed: None
+        }
+    );
+    assert_eq!(rollup_samples(&dir), [2]);
+    // And what is recorded next is kept: it is written where the whole
+    // records end.
+    for second in (30..=40).step_by(5) {
+        store.record(snapshot(T0 + second * SECOND)).unwrap();
+    }
+    assert_eq!(reader(&dir).stats().unwrap().full.records, 2);
+}
+
+#[test]
+fn a_store_killed_twice_in_a_minute_makes_a_rollup_of_each_part_once() {
+    let dir = TempDir::new().unwrap();
+    let mut killed = store_writing_every(&dir, 10);
+    for second in (0..=25).step_by(5) {
+        killed.record(snapshot(T0 + second * SECOND)).unwrap();
+    }
+    drop(killed);
+    // Started again in the same minute, and killed again: of 30 to 45
+    // seconds, the stretch of 30 and 35 was written.
+    let mut killed = store_writing_every(&dir, 10);
+    assert_eq!(rollup_samples(&dir), [4]);
+    for second in (30..=45).step_by(5) {
+        killed.record(snapshot(T0 + second * SECOND)).unwrap();
+    }
+    drop(killed);
+
+    let store = store_writing_every(&dir, 10);
+
+    // A rollup of the two snapshots written since the one made at the
+    // start before, which stays as it was.
+    assert_eq!(store.rebuilt().rollups, 1);
+    assert_eq!(rollup_samples(&dir), [4, 2]);
+    let rollups = open_backend(&dir.path().join("history"), false)
+        .unwrap()
+        .range_all(Tier::Rollup, 0, u64::MAX)
+        .unwrap();
+    assert_eq!(
+        rollups
+            .iter()
+            .map(|rollup| (rollup.start_ms, rollup.end_ms))
+            .collect::<Vec<_>>(),
+        // A rollup begins where its first snapshot's interval began.
+        [
+            (T0 - 5 * SECOND, T0 + 15 * SECOND),
+            (T0 + 25 * SECOND, T0 + 35 * SECOND)
+        ]
+    );
+}
+
+/// The only segment file of a tier.
+fn only_segment(dir: &TempDir, tier: &str) -> std::path::PathBuf {
+    let mut files = fs::read_dir(dir.path().join("history").join(tier)).unwrap();
+    let path = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    path
+}
+
+#[test]
+fn no_rollup_is_made_from_a_record_whose_checksum_fails() {
+    let dir = TempDir::new().unwrap();
+    let mut killed = store_writing_every(&dir, 10);
+    for second in (0..=25).step_by(5) {
+        // Large enough that a reader has their text before it comes to
+        // the end of the record.
+        let large = bulky(T0 + second * SECOND, 1 << 20);
+        killed.record(large).unwrap();
+    }
+    drop(killed);
+    // Two records of snapshots. The last byte of the first is changed:
+    // its text still comes out whole, and its checksum, which is at its
+    // end, does not agree.
+    let path = only_segment(&dir, "full");
+    let mut bytes = fs::read(&path).unwrap();
+    let payload_len = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+    bytes[24 + payload_len - 1] ^= 0x01;
+    fs::write(&path, bytes).unwrap();
+
+    let store = store_writing_every(&dir, 10);
+
+    // The rollup is of the second record only, and the first is said.
+    assert_eq!(store.rebuilt().rollups, 1);
+    assert!(store.rebuilt().failed.is_some());
+    assert_eq!(rollup_samples(&dir), [2]);
+}
+
+#[test]
+fn a_rollup_whose_times_are_wrong_does_not_have_the_same_made_at_every_start() {
+    let dir = TempDir::new().unwrap();
+    let mut killed = store_writing_every(&dir, 10);
+    record_minute(&mut killed, T0 - 60 * SECOND);
+    for second in (0..=25).step_by(5) {
+        killed.record(snapshot(T0 + second * SECOND)).unwrap();
+    }
+    drop(killed);
+    // The one rollup there is, of the minute before, with its start
+    // changed to half an hour on: a header has no checksum. By its start
+    // it is now the newest whatever is written after it, and its end is
+    // before the newest snapshots'.
+    let path = only_segment(&dir, "rollup");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[4..12].copy_from_slice(&(T0 + 1800 * SECOND).to_le_bytes());
+    fs::write(&path, bytes).unwrap();
+
+    let first = store_writing_every(&dir, 10);
+    assert_eq!(first.rebuilt().rollups, 1);
+    drop(first);
+    let second = store_writing_every(&dir, 10);
+
+    // What the first start made is seen by the second.
+    assert_eq!(*second.rebuilt(), Rebuilt::default());
+    // In order of their starts, as the headers give them.
+    assert_eq!(rollup_samples(&dir), [4, 12]);
+}
+
+#[test]
+fn nothing_is_made_from_a_newest_record_that_ends_before_it_begins() {
+    let dir = TempDir::new().unwrap();
+    drop(store(&dir));
+    let mut with_event = snapshot(T0 + 60 * SECOND);
+    with_event.events.push(oom_kill(T0 + 60 * SECOND));
+    let payload = codec::encode(&[with_event]).unwrap();
+    open_backend(&dir.path().join("history"), true)
+        .unwrap()
+        .append(Tier::Full, T0 + 60 * SECOND, T0, &payload)
+        .unwrap();
+
+    for _ in 0..2 {
+        let opened = store(&dir);
+
+        // A record of its events would begin after it ends, and the next
+        // start would not know it for this record's: none is written,
+        // and it is said.
+        let rebuilt = opened.rebuilt();
+        assert_eq!((rebuilt.rollups, rebuilt.events), (0, 0));
+        assert!(rebuilt.failed.as_ref().unwrap().contains("ends before"));
+        let stats = reader(&dir).stats().unwrap();
+        assert_eq!((stats.events.records, stats.rollup.records), (0, 0));
+    }
+}
+
+#[test]
+fn the_reason_kept_is_short_whatever_the_record_held() {
+    let dir = TempDir::new().unwrap();
+    drop(store(&dir));
+    // A long string where a snapshot is expected: the reason quotes it.
+    let payload = codec::encode(&["é".repeat(10_000)]).unwrap();
+    open_backend(&dir.path().join("history"), true)
+        .unwrap()
+        .append(Tier::Full, T0, T0, &payload)
+        .unwrap();
+
+    let opened = store(&dir);
+
+    let why = opened.rebuilt().failed.as_ref().unwrap();
+    assert_eq!(why.chars().count(), 203, "{why}");
+    assert!(why.ends_with("..."));
+}
+
+#[test]
+fn a_record_of_events_whose_times_are_wrong_does_not_have_the_newest_written_twice() {
+    let dir = TempDir::new().unwrap();
+    // A minute with an event, written whole. Then a later one with an
+    // event, stopped after its events were written.
+    let mut stopped = store(&dir);
+    let mut first = snapshot(T0);
+    first.events.push(oom_kill(T0));
+    stopped.record(first).unwrap();
+    let mut second = snapshot(T0 + 60 * SECOND);
+    second.events.push(oom_kill(T0 + 60 * SECOND));
+    stopped.record(second).unwrap();
+    break_tier(&dir, "rollup");
+    assert!(stopped.flush().is_err());
+    drop(stopped);
+    mend_tier(&dir, "rollup");
+    // The first record of events with its start changed to half an hour
+    // on: by its start it is the newest, and it ends before the newest
+    // snapshots begin.
+    let path = only_segment(&dir, "events");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[4..12].copy_from_slice(&(T0 + 1800 * SECOND).to_le_bytes());
+    fs::write(&path, bytes).unwrap();
+    let reader = reader(&dir);
+    assert_eq!(reader.stats().unwrap().events.records, 2);
+
+    let opened = store(&dir);
+
+    // The record of the newest snapshots' events is found by its end.
+    assert_eq!(opened.rebuilt().events, 0);
+    assert_eq!(reader.stats().unwrap().events.records, 2);
+}
+
+#[test]
+fn what_is_made_again_is_written_events_first() {
+    let dir = TempDir::new().unwrap();
+    stopped_between_writes(&dir, &["events", "rollup"]);
+    let mut opened = store(&dir);
+    assert_eq!((opened.rebuilt().events, opened.rebuilt().rollups), (1, 1));
+    // The same again, with the writes noted.
+    for tier in ["events", "rollup"] {
+        break_tier(&dir, tier);
+        mend_tier(&dir, tier);
+    }
+    let (appended, _) = Noting::around(&mut opened, &dir);
+
+    opened.rebuild(REBUILD_AT_MOST_BYTES).unwrap();
+
+    // A stop between the two leaves the events without the rollup, which
+    // the next start sees; the rollup without the events it would take
+    // for nothing left out.
+    assert_eq!(*appended.borrow(), [Tier::Events, Tier::Rollup]);
+}
+
+#[test]
+fn only_the_newest_records_events_are_written_when_older_records_are_read_too() {
+    let dir = TempDir::new().unwrap();
+    // Two minutes, each with an event. The first is written whole; of
+    // the second only the snapshots are there. No rollup of either, so
+    // both records are read.
+    let mut whole = store(&dir);
+    let mut first = snapshot(T0);
+    first.events.push(oom_kill(T0));
+    whole.record(first).unwrap();
+    whole.flush().unwrap();
+    drop(whole);
+    break_tier(&dir, "rollup");
+    mend_tier(&dir, "rollup");
+    let mut second = snapshot(T0 + 60 * SECOND);
+    second.events.push(oom_kill(T0 + 60 * SECOND));
+    let payload = codec::encode(&[second]).unwrap();
+    open_backend(&dir.path().join("history"), true)
+        .unwrap()
+        .append(Tier::Full, T0 + 60 * SECOND, T0 + 60 * SECOND, &payload)
+        .unwrap();
+
+    let opened = store(&dir);
+
+    assert_eq!((opened.rebuilt().rollups, opened.rebuilt().events), (2, 1));
+    let found = reader(&dir).events(0, u64::MAX).unwrap().events;
+    assert_eq!(found, [oom_kill(T0), oom_kill(T0 + 60 * SECOND)]);
+}
+
+#[test]
+fn a_newest_record_read_in_part_has_its_rollup_made_once() {
+    let dir = TempDir::new().unwrap();
+    drop(store(&dir));
+    // Three snapshots and then a line that is not one, in a record whose
+    // times say it goes on to the fourth.
+    let mut writer = codec::Writer::new().unwrap();
+    for second in [0, 5, 10] {
+        let line = serde_json::to_vec(&snapshot(T0 + second * SECOND)).unwrap();
+        writer.push_json(&line).unwrap();
+    }
+    writer.push_json(b"\"not a snapshot\"").unwrap();
+    let payload = writer.finish().unwrap();
+    open_backend(&dir.path().join("history"), true)
+        .unwrap()
+        .append(Tier::Full, T0, T0 + 15 * SECOND, &payload)
+        .unwrap();
+
+    for start in 0..3 {
+        let opened = store(&dir);
+
+        // The rollup never reaches the end of the record, so every start
+        // reads it; only the first has snapshots without a rollup.
+        assert_eq!(opened.rebuilt().rollups, u64::from(start == 0));
+        assert!(opened.rebuilt().failed.is_some());
+        assert_eq!(rollup_samples(&dir), [3]);
+    }
+}
+
+#[test]
+fn the_events_of_a_record_of_one_snapshot_are_not_written_again() {
+    let dir = TempDir::new().unwrap();
+    // One snapshot, with an event: its record begins and ends at the same
+    // moment, and so does the record of its events. Stopped before the
+    // rollup.
+    let mut stopped = store(&dir);
+    let mut only = snapshot(T0);
+    only.events.push(oom_kill(T0));
+    stopped.record(only).unwrap();
+    break_tier(&dir, "rollup");
+    assert!(stopped.flush().is_err());
+    drop(stopped);
+    mend_tier(&dir, "rollup");
+    let reader = reader(&dir);
+    assert_eq!(reader.stats().unwrap().events.records, 1);
+
+    let opened = store(&dir);
+
+    assert_eq!((opened.rebuilt().rollups, opened.rebuilt().events), (1, 0));
+    assert_eq!(reader.stats().unwrap().events.records, 1);
+}
+
+#[test]
+fn the_rollups_are_made_when_the_events_cannot_be_written() {
+    let dir = TempDir::new().unwrap();
+    stopped_between_writes(&dir, &["events", "rollup"]);
+    let mut opened = store(&dir);
+    // The same again, with the events refused.
+    for tier in ["events", "rollup"] {
+        break_tier(&dir, tier);
+        mend_tier(&dir, tier);
+    }
+    Noting::refusing(&mut opened, &dir, Tier::Events);
+    opened.rebuilt = Rebuilt::default();
+
+    let said = opened.rebuild(REBUILD_AT_MOST_BYTES);
+
+    // Each tier is written whether or not the other could be, and the
+    // failure is said.
+    assert_eq!(said.unwrap_err().to_string(), "refused");
+    assert_eq!((opened.rebuilt.rollups, opened.rebuilt.events), (1, 0));
+    assert_eq!(rollup_samples(&dir), [2]);
+}
+
+#[test]
+fn snapshots_written_after_the_clock_was_set_back_are_not_looked_for() {
+    let dir = TempDir::new().unwrap();
+    let mut killed = store_writing_every(&dir, 10);
+    record_minute(&mut killed, T0);
+    // The clock is set back ten minutes. The minute that was open is
+    // written with its rollup, then a stretch of the earlier time, and
+    // the recorder is killed.
+    for second in [0, 5, 10] {
+        let at_ms = T0 - 600 * SECOND + second * SECOND;
+        killed.record(snapshot(at_ms)).unwrap();
+    }
+    drop(killed);
+    let before = reader(&dir).stats().unwrap();
+    assert_eq!(rollup_samples(&dir), [12]);
+
+    let store = store_writing_every(&dir, 10);
+
+    // A limit, and not what would be wished: what was left out is looked
+    // for after the newest rollup, and these snapshots are before it.
+    // They stay as snapshots, without a rollup.
+    assert_eq!(*store.rebuilt(), Rebuilt::default());
+    assert_eq!(reader(&dir).stats().unwrap(), before);
+    assert_eq!(before.full.records, 7);
+}
+
+/// How long the snapshots of a record of them are as text.
+fn text_bytes(payload: &[u8]) -> u64 {
+    codec::decompress(payload, codec::MAX_DECODED_BYTES)
+        .unwrap()
+        .len() as u64
+}
+
+#[test]
+fn no_record_is_begun_once_as_much_text_as_allowed_has_been_read() {
+    let dir = TempDir::new().unwrap();
+    let mut stopped = store(&dir);
+    for minute in 0..5 {
+        record_minute(&mut stopped, T0 + minute * 60 * SECOND);
+    }
+    stopped.flush().unwrap();
+    drop(stopped);
+    let history = dir.path().join("history");
+    let records = open_backend(&history, false)
+        .unwrap()
+        .range_all(Tier::Full, 0, u64::MAX)
+        .unwrap();
+    assert_eq!(records.len(), 5);
+    let a_minute = text_bytes(&records[0].payload);
+    let mut opened = store(&dir);
+    // Five minutes of snapshots with an event in the last, and no rollup
+    // or events of any of it, three times over.
+    let mut made = |at_most_bytes: u64| {
+        break_tier(&dir, "rollup");
+        mend_tier(&dir, "rollup");
+        opened.backend = open_backend(&history, true).unwrap();
+        opened.rebuilt = Rebuilt::default();
+        let said = opened.rebuild(at_most_bytes);
+        (
+            opened.rebuilt.rollups,
+            said.map_err(|error| error.to_string()),
+        )
+    };
+
+    // Allowed less than a record: the first is read, since nothing had
+    // been read when it was begun, and no other.
+    let (rollups, said) = made(1);
+    assert_eq!(rollups, 1);
+    assert!(said.unwrap_err().contains("more than 0 MiB"));
+    assert_eq!(rollup_samples(&dir), [12]);
+
+    // Allowed exactly a record: that much has been read when the second
+    // would be begun.
+    let (rollups, said) = made(a_minute);
+    assert_eq!((rollups, said.is_err()), (1, true));
+
+    // Allowed a byte more than a record: the second is begun too, and
+    // they are the oldest two.
+    let (rollups, said) = made(a_minute + 1);
+    assert_eq!(rollups, 2);
+    assert!(said.is_err());
+    let rollups = open_backend(&history, false)
+        .unwrap()
+        .range_all(Tier::Rollup, 0, u64::MAX)
+        .unwrap();
+    assert_eq!(rollups[1].end_ms, T0 + 2 * 60 * SECOND - 1);
+
+    // Allowed exactly what there is: all of it is read, and reading it
+    // all is not a failure.
+    let (rollups, said) = made(5 * a_minute);
+    assert_eq!((rollups, said), (5, Ok(())));
+}
+
+#[test]
+fn the_events_of_the_newest_record_are_not_made_again_when_it_was_not_read() {
+    let dir = TempDir::new().unwrap();
+    let mut stopped = store(&dir);
+    // Two records of snapshots, each with an event.
+    for at_ms in [T0, T0 + 60 * SECOND] {
+        let mut with_event = snapshot(at_ms);
+        with_event.events.push(oom_kill(at_ms));
+        stopped.record(with_event).unwrap();
+    }
+    stopped.flush().unwrap();
+    drop(stopped);
+    let mut opened = store(&dir);
+    for tier in ["rollup", "events"] {
+        break_tier(&dir, tier);
+        mend_tier(&dir, tier);
+    }
+    opened.backend = open_backend(&dir.path().join("history"), true).unwrap();
+    opened.rebuilt = Rebuilt::default();
+
+    // Only the first of the two records is read.
+    assert!(opened.rebuild(1).is_err());
+
+    // It is not the newest, and only the newest can be without its
+    // events: its own are not written as the newest's, whose snapshots
+    // were not read.
+    assert_eq!(opened.rebuilt.rollups, 1);
+    assert_eq!(opened.rebuilt.events, 0);
+    assert_eq!(reader(&dir).stats().unwrap().events.records, 0);
+}
+
+#[test]
+fn a_store_opened_after_a_stop_that_wrote_everything_makes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let mut stopped = store_writing_every(&dir, 10);
+    for second in (0..=65).step_by(5) {
+        let mut snapshot = snapshot(T0 + second * SECOND);
+        // The newest snapshots have events, and a record of them.
+        if second == 5 || second == 65 {
+            snapshot.events.push(oom_kill(snapshot.taken_at_ms));
+        }
+        stopped.record(snapshot).unwrap();
+    }
+    stopped.flush().unwrap();
+    drop(stopped);
+    let before = reader(&dir).stats().unwrap();
+
+    let mut opened = store_writing_every(&dir, 10);
+
+    assert_eq!(*opened.rebuilt(), Rebuilt::default());
+    assert_eq!(reader(&dir).stats().unwrap(), before);
+    // And it read no record to know: where the newest rollup and the
+    // newest snapshots end is enough.
+    let (appended, reads) = Noting::around(&mut opened, &dir);
+    opened.rebuild(REBUILD_AT_MOST_BYTES).unwrap();
+    assert_eq!((reads.get(), appended.borrow().len()), (0, 0));
+}
+
+#[test]
+fn a_store_opened_makes_the_rollups_of_no_more_than_its_last_ten_minutes() {
+    let dir = TempDir::new().unwrap();
+    let mut stopped = store(&dir);
+    for minute in 0..30 {
+        record_minute(&mut stopped, T0 + minute * 60 * SECOND);
+    }
+    stopped.flush().unwrap();
+    drop(stopped);
+    // Half an hour of snapshots, and no rollup of any of it.
+    break_tier(&dir, "rollup");
+    mend_tier(&dir, "rollup");
+
+    let opened = store(&dir);
+
+    // The last ten minutes, each whole.
+    assert_eq!(opened.rebuilt().rollups, 10);
+    assert_eq!(rollup_samples(&dir), [12; 10]);
+    let first = open_backend(&dir.path().join("history"), false)
+        .unwrap()
+        .range_all(Tier::Rollup, 0, u64::MAX)
+        .unwrap()[0]
+        .end_ms;
+    assert_eq!(first, T0 + 21 * 60 * SECOND - 1);
+}
+
+#[test]
+fn a_store_still_opens_when_what_was_left_cannot_be_read() {
+    let dir = TempDir::new().unwrap();
+    drop(store(&dir));
+    // Two records of snapshots without a rollup. The first is not
+    // snapshots at all.
+    let mut backend = open_backend(&dir.path().join("history"), true).unwrap();
+    let nonsense = codec::encode(&["not a snapshot"]).unwrap();
+    backend
+        .append(Tier::Full, T0, T0 + 5 * SECOND, &nonsense)
+        .unwrap();
+    let sound = codec::encode(&[snapshot(T0 + 10 * SECOND)]).unwrap();
+    backend
+        .append(Tier::Full, T0 + 10 * SECOND, T0 + 10 * SECOND, &sound)
+        .unwrap();
+    drop(backend);
+
+    let mut opened = store(&dir);
+
+    // What can be read has its rollup, the failure is kept to be said,
+    // and the store records.
+    assert_eq!(opened.rebuilt().rollups, 1);
+    assert!(opened.rebuilt().failed.is_some());
+    assert_eq!(rollup_samples(&dir), [1]);
+    opened.record(snapshot(T0 + 120 * SECOND)).unwrap();
+    opened.flush().unwrap();
+    assert_eq!(rollup_samples(&dir), [1, 1]);
+}
+
 #[test]
 fn a_record_never_runs_across_the_end_of_a_minute() {
     let dir = TempDir::new().unwrap();
