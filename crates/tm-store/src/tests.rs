@@ -1217,44 +1217,68 @@ fn the_cap_is_applied_when_a_stretch_is_written() {
 
 #[test]
 fn a_stretch_that_cannot_be_written_is_dropped_and_the_minute_keeps_its_rollup() {
-    let dir = TempDir::new().unwrap();
-    let mut store = store_writing_every(&dir, 10);
-    // Where the snapshots go there is a file, so none can be written.
-    let full = dir.path().join("history/full");
-    fs::remove_dir(&full).unwrap();
-    fs::write(&full, b"").unwrap();
-    let mut first = snapshot(T0);
-    first.events.push(oom_kill(T0));
-    store.record(first).unwrap();
-    store.record(snapshot(T0 + 5 * SECOND)).unwrap();
+    // Once with a flush while the tier is still broken, as a recorder
+    // makes on its way out, and once without: the stretch must be gone
+    // after the failed write itself, not only after a flush.
+    for flushed_while_broken in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let mut store = store_writing_every(&dir, 10);
+        // Where the snapshots go there is a file, so none can be written.
+        let full = dir.path().join("history/full");
+        fs::remove_dir(&full).unwrap();
+        fs::write(&full, b"").unwrap();
+        let mut first = snapshot(T0);
+        first.events.push(oom_kill(T0));
+        store.record(first).unwrap();
+        store.record(snapshot(T0 + 5 * SECOND)).unwrap();
 
-    // The stretch ends with the next snapshot, and its write fails.
-    assert!(store.record(snapshot(T0 + 10 * SECOND)).is_err());
-    // On the way out the rest is written; the tier that is not there
-    // may make that an error too.
-    let _ = store.flush();
+        // The stretch ends with the next snapshot, and its write fails.
+        assert!(store.record(snapshot(T0 + 10 * SECOND)).is_err());
+        if flushed_while_broken {
+            // The rest is written; the tier that is not there may make
+            // that an error too.
+            let _ = store.flush();
+            assert!(full.is_file());
+        }
+        // The stretch is gone, not kept for another try: with the tier
+        // back, the stretches that follow are written and it is not,
+        // neither when the next one ends nor at the flush.
+        fs::remove_file(&full).unwrap();
+        fs::create_dir(&full).unwrap();
+        store.record(snapshot(T0 + 15 * SECOND)).unwrap();
+        store.record(snapshot(T0 + 20 * SECOND)).unwrap();
+        store.flush().unwrap();
 
-    assert!(full.is_file());
-    let backend = open_backend(&dir.path().join("history"), false).unwrap();
-    // The events of the stretch were written though its snapshots were
-    // not, and the minute has its rollup: of the two snapshots before
-    // the failure. The one that met it is in no record and no rollup.
-    assert_eq!(
-        backend.range_all(Tier::Events, 0, u64::MAX).unwrap().len(),
-        1
-    );
-    let rollups = backend.range_all(Tier::Rollup, 0, u64::MAX).unwrap();
-    assert_eq!(rollups.len(), 1);
-    let rollup = &codec::decode::<Rollup>(&rollups[0].payload).unwrap()[0];
-    assert_eq!(rollup.samples, 2);
+        let backend = open_backend(&dir.path().join("history"), false).unwrap();
+        let records = |tier| backend.range_all(tier, 0, u64::MAX).unwrap();
+        let starts: Vec<_> = records(Tier::Full)
+            .iter()
+            .map(|record| (record.start_ms - T0) / SECOND)
+            .collect();
+        assert_eq!(starts, [15, 20], "{flushed_while_broken}");
+        // The events of the stretch were written though its snapshots
+        // were not. The snapshot that met the failure is in no record
+        // and no rollup: the rollups are of the two before it and the two
+        // after, in one if the minute was not flushed in between.
+        assert_eq!(records(Tier::Events).len(), 1, "{flushed_while_broken}");
+        let samples: Vec<_> = records(Tier::Rollup)
+            .iter()
+            .map(|record| codec::decode::<Rollup>(&record.payload).unwrap()[0].samples)
+            .collect();
+        let expected: &[u32] = if flushed_while_broken { &[2, 2] } else { &[4] };
+        assert_eq!(samples, expected, "{flushed_while_broken}");
+    }
 }
 
 #[test]
-fn a_stretch_that_does_not_divide_the_minute_ends_with_it() {
+fn a_record_never_runs_across_the_end_of_a_minute() {
     let dir = TempDir::new().unwrap();
-    let mut store = store_writing_every(&dir, 25);
-    // Stretches of 25 seconds: 0, 25, 50 and 75 seconds after T0. The
-    // third runs across the end of the minute, and is cut there.
+    let mut store = store_writing_every(&dir, 10);
+    // Not a length the store accepts, and set past its check: this is
+    // why. Stretches of 25 seconds begin 0, 25, 50 and 75 seconds after
+    // T0. The third runs across the end of the minute and is cut there,
+    // which makes four records of what would be three.
+    store.write_every_ms = 25_000;
     for second in (0..=75).step_by(5) {
         store.record(snapshot(T0 + second * SECOND)).unwrap();
     }
@@ -1277,30 +1301,37 @@ fn a_stretch_that_does_not_divide_the_minute_ends_with_it() {
 }
 
 #[test]
-fn a_write_interval_out_of_range_is_refused_before_anything_is_made() {
-    for (millis, accepted) in [
-        (0, false),
-        (9_999, false),
-        (10_000, true),
-        (60_000, true),
-        (60_001, false),
-        (u64::MAX, false),
-    ] {
+fn only_a_write_interval_that_divides_a_minute_is_accepted_and_nothing_is_made_for_another() {
+    let accepted = [10_000, 12_000, 15_000, 20_000, 30_000, 60_000];
+    assert_eq!(WRITE_EVERY.map(|every| every.as_millis()), accepted);
+    // Every whole second from none to past a minute, and a few that are
+    // not whole or not sane.
+    let whole = (0..=61).map(|seconds| seconds * 1000);
+    let odd = [9_999, 10_001, 12_500, 59_999, 60_001, 120_000, u64::MAX];
+    for millis in whole.chain(odd) {
         let dir = TempDir::new().unwrap();
         let opened = Store::open(Config {
             write_every: Duration::from_millis(millis),
             ..config(&dir)
         });
         match opened {
-            Ok(_) => assert!(accepted, "{millis}"),
+            Ok(_) => assert!(accepted.contains(&u128::from(millis)), "{millis}"),
             Err(error) => {
-                assert!(!accepted, "{millis}: {error}");
+                assert!(!accepted.contains(&u128::from(millis)), "{millis}: {error}");
                 assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
-                assert!(error.to_string().contains("10 to 60 seconds"), "{error}");
+                let said = error.to_string();
+                assert!(said.contains("10, 12, 15, 20, 30 or 60 seconds"), "{said}");
                 assert!(!dir.path().join("history").exists(), "{millis}");
             }
         }
     }
+    // Ten seconds and a little is not ten seconds.
+    let dir = TempDir::new().unwrap();
+    let opened = Store::open(Config {
+        write_every: Duration::from_micros(10_000_500),
+        ..config(&dir)
+    });
+    assert!(opened.is_err());
 }
 
 #[test]
@@ -1979,8 +2010,9 @@ fn a_sqlite_history_is_refused_and_not_ignored() {
             // The index of the log holds no records, and is not said to.
             let index = left[0].ends_with("-shm");
             assert_eq!(said.contains("may hold command lines"), !index, "{said}");
-            // It is this user's own file.
+            // It is this user's own file, in this user's own directory.
             assert!(!said.contains("another user"), "{said}");
+            assert!(said.contains("is yours to delete"), "{said}");
         }
         // Nothing was started beside it.
         assert!(!history.join("full").exists(), "{left:?}");
@@ -2017,6 +2049,7 @@ fn a_link_by_the_name_of_a_sqlite_history_is_not_followed() {
                 assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{name} {kind}");
                 let said = error.to_string();
                 assert!(said.contains(said_to_be), "{said}");
+                assert!(said.contains("it is yours to remove"), "{said}");
                 assert!(!said.contains("command lines"), "{said}");
                 assert!(!said.contains("target"), "{said}");
             }

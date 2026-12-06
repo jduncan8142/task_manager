@@ -493,8 +493,9 @@ or the log one left behind, is still recognized, and refused.
 On unclean stops, the maintainer accepted what is lost by design at the
 default settings, up to about 70 seconds, and asked that how often
 history is written be adjustable, with a test that sets its floor. That
-was built next (#10): `--write-every`, 10 to 60 seconds, with the
-measurement behind the floor in ADR 0003. This write-up describes the
+was built next (#10, and #11 for which lengths are accepted):
+`--write-every`, 10 to 60 seconds in lengths that divide a minute, with
+the measurement behind the floor in ADR 0003. This write-up describes the
 recorders as they were, writing once a minute.
 
 On data per app, the maintainer meant both: what a summary holds for
