@@ -44,7 +44,10 @@ pub const EVENTS_SHARE_OF_CAP: u64 = 8;
 const MINUTE_MS: u64 = 60_000;
 /// The file of a history in the SQLite format, which builds before the
 /// choice of segment files (spike T1) could write.
-const SQLITE_FILE: &str = "history.sqlite";
+/// What a history in the SQLite format was made of: the database, its
+/// write-ahead log and the index of that log. The log can outlive the
+/// database, and holds its newest pages.
+const SQLITE_FILES: [&str; 3] = ["history.sqlite", "history.sqlite-wal", "history.sqlite-shm"];
 /// Open flag: fail rather than follow a symbolic link at the final path.
 pub(crate) const NOFOLLOW: i32 = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
 /// How old the nearest stored data may be and still answer a query. Beyond
@@ -748,19 +751,40 @@ pub(crate) fn ours_alone(found: &fs::Metadata, path: &Path) -> io::Result<()> {
 }
 
 /// Whether `dir` holds history. An error if it holds history in the SQLite
-/// format: nothing reads that any more, and nothing must be started beside
-/// it as if it were not there. No recorder can open it to expire it, so
-/// the error says that it is the user's to delete.
+/// format, or any part of one: nothing reads that any more, and nothing
+/// must be started beside it as if it were not there. No recorder can open
+/// it to expire it, so the error names the files, which are the user's to
+/// delete. The names are looked at and not followed, so that a link by one
+/// of them is reported as a link.
 fn detect(dir: &Path) -> io::Result<bool> {
-    if dir.join(SQLITE_FILE).is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
+    for name in SQLITE_FILES {
+        let path = dir.join(name);
+        let found = match fs::symlink_metadata(&path) {
+            Ok(found) => found,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", path.display()),
+                ));
+            }
+        };
+        let what = if found.is_file() {
             format!(
-                "{} holds history in the SQLite format, which tmcore no longer reads or \
-                 expires; it holds command lines, and is yours to delete",
-                dir.display()
-            ),
-        ));
+                "{} is left from a history in the SQLite format, which tmcore no longer \
+                 reads or expires. It holds command lines, and is yours to delete, with \
+                 any of {} beside it",
+                path.display(),
+                SQLITE_FILES.join(", ")
+            )
+        } else {
+            format!(
+                "{} is not a file, and tmcore kept history in the SQLite format under \
+                 that name; it is yours to remove",
+                path.display()
+            )
+        };
+        return Err(io::Error::new(io::ErrorKind::Unsupported, what));
     }
     Ok(segments::Segments::exists_in(dir))
 }

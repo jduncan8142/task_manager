@@ -136,7 +136,7 @@ fn payloads(records: &[backend::Record]) -> Vec<&[u8]> {
 }
 
 #[test]
-fn backends_store_and_find_records() {
+fn the_backend_stores_and_finds_records() {
     let dir = TempDir::new().unwrap();
     let mut backend = open_backend(dir.path(), true).unwrap();
     backend.append(Tier::Full, 1000, 1900, b"one").unwrap();
@@ -1737,21 +1737,68 @@ fn a_write_that_fails_is_an_error_and_the_minute_is_dropped() {
 
 #[test]
 fn a_sqlite_history_is_refused_and_not_ignored() {
-    let dir = TempDir::new().unwrap();
-    let history = dir.path().join("history");
-    fs::create_dir(&history).unwrap();
-    fs::write(history.join("history.sqlite"), b"SQLite format 3\0").unwrap();
+    // The database, or what an unclean stop or a half-done delete leaves
+    // of one: its log, which holds the newest pages.
+    for left in [
+        &["history.sqlite"][..],
+        &["history.sqlite-wal", "history.sqlite-shm"],
+        &["history.sqlite-shm"],
+    ] {
+        let dir = TempDir::new().unwrap();
+        let history = dir.path().join("history");
+        fs::create_dir(&history).unwrap();
+        for name in left {
+            fs::write(history.join(name), b"SQLite format 3\0").unwrap();
+        }
 
-    let reading = Reader::open(&history).err().unwrap();
-    let writing = Store::open(config(&dir)).err().unwrap();
+        let reading = Reader::open(&history).err().unwrap();
+        let writing = Store::open(config(&dir)).err().unwrap();
 
-    for error in [reading, writing] {
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert!(error.to_string().contains("SQLite"), "{error}");
-        assert!(error.to_string().contains("delete"), "{error}");
+        for error in [reading, writing] {
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{left:?}");
+            let said = error.to_string();
+            assert!(said.contains("SQLite"), "{said}");
+            assert!(said.contains("delete"), "{said}");
+            // It names the one found, and all three to look for.
+            assert!(said.contains(&format!("/{} is left", left[0])), "{said}");
+            for name in [
+                "history.sqlite,",
+                "history.sqlite-wal,",
+                "history.sqlite-shm",
+            ] {
+                assert!(said.contains(name), "{said}");
+            }
+        }
+        // Nothing was started beside it.
+        assert!(!history.join("full").exists(), "{left:?}");
     }
-    // Nothing was started beside it.
-    assert!(!history.join("full").exists());
+}
+
+#[test]
+fn a_link_by_the_name_of_a_sqlite_history_is_not_followed() {
+    // To a file, to nothing, and a directory by that name: none of them is
+    // called a history that holds command lines, and none is ignored.
+    for make in [
+        (|at| std::os::unix::fs::symlink("/etc/passwd", at)) as fn(&Path) -> io::Result<()>,
+        |at| std::os::unix::fs::symlink("nowhere", at),
+        |at| fs::create_dir(at),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let history = dir.path().join("history");
+        fs::create_dir(&history).unwrap();
+        make(&history.join("history.sqlite")).unwrap();
+
+        let reading = Reader::open(&history).err().unwrap();
+        let writing = Store::open(config(&dir)).err().unwrap();
+
+        for error in [reading, writing] {
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            let said = error.to_string();
+            assert!(said.contains("is not a file"), "{said}");
+            assert!(!said.contains("command lines"), "{said}");
+        }
+        assert!(!history.join("full").exists());
+    }
 }
 
 #[test]

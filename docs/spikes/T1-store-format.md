@@ -168,9 +168,8 @@ reached it at about hour 15.
 E was never seen over its cap in the log's 148 entries. Each time it
 reaches it the oldest hour's file goes, some 4 MiB.
 
-F's own count never went over 64.0 MiB, and its directory was 68.2 MiB.
-[ADR 0003](../adr/0003-history.md) says why: the cap counts pages in use.
-The file stays at its high-water mark (64.1 MiB after the run) and the
+F's own count never went over 64.0 MiB, and its directory was 68.2 MiB:
+its cap counted pages in use. The file stays at its high-water mark (64.1 MiB after the run) and the
 write-ahead log of about 4 MiB is beside it. On this machine that is 6.5%
 at the smallest cap and would be under 1% at the default. The log can be
 larger than it was here. When it starts again after a checkpoint it is
@@ -287,8 +286,8 @@ ordinary moments, and 70 s at some writes for two started 2 ms before a
   nothing at a commit: only at a checkpoint, which comes about every
   4 MiB of log (some 40 minutes of the workstation's history, by two
   reviewers' simulations), and when a log is begun. Until then a record
-  is as safe as the kernel's own write-back makes it. It is now set to
-  `FULL`, which syncs the log at every commit. SQLite does sync the
+  is as safe as the kernel's own write-back makes it. It was then set
+  to `FULL` (#7), which synced the log at every commit. SQLite does sync the
   directory when it makes its log.
 
 With `FULL`, a minute costs SQLite a sync for each record it adds, two or
@@ -477,22 +476,31 @@ to make sure no data is lost in an unclean stop; and that data per app
 will be needed.
 
 2026-12-05: the maintainer decided for segments: SQLite goes if it
-helps neither performance nor durability, and by the measurements above
-it helps neither. It has been removed (the backend, the `sqlite`
-feature, `rusqlite`, the `--backend` option), and the minimum Rust
-version is 1.88 again. Its code is in the repository's history up to
-#8. A directory that holds a SQLite history is still recognized, and
-refused.
+helps neither performance nor durability. That it helps neither is the
+author's reading of the measurements above, and it holds for SQLite as
+built. One thing it could have done was not built: with one transaction
+for all that a minute adds, a stop could not have left a minute without
+its summary, or a minute's events out of what `tmcore events` reads.
+Segments leave both of those small gaps (`TODO.md` names what would
+close them). The question put with the tests of unclean stops, whether
+power cuts in a guest are enough, was not answered separately; the
+decision was made with those tests as they are. SQLite has been removed
+(the backend, the `sqlite` feature, `rusqlite`, the `--backend`
+option), and the minimum Rust version is 1.88 again. Its code is in the
+repository's history up to #8. A directory that holds a SQLite history,
+or the log one left behind, is still recognized, and refused.
 
 On unclean stops, the maintainer accepted what is lost by design at the
-default, about a minute, and asked that how often history is written be
+default settings, up to about 70 seconds, and asked that how often history is written be
 adjustable, with a floor set by measurement (`TODO.md`).
 
 On data per app, the maintainer meant both: what a summary holds for
 each app, and one app's history over time. The second was looked at
-that day. A week of summaries on the dev workstation (9,287 records,
-26.7 MiB as stored) was read and decoded in 0.35 s, and a day of them
-in 0.06 s (a release build, segments), so one app's history can be had
-by going through the summaries. SQLite as built would have done the
-same, since both formats kept the same compressed records by time.
+that day. The summaries on the dev workstation, about 6.4 days of them
+(9,287 records, 26.7 MiB as stored), were read and decoded in 0.35 s,
+and a day of them in 0.06 s (a release build, segments, each timed
+once), so one app's history can be had by going through the summaries,
+for the minutes where the app is in them. SQLite as built is expected
+to have done the same, since both formats kept the same compressed
+records by time; that was not measured.
 What a summary keeps for each app is in `TODO.md`, under phase 3.

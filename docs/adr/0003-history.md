@@ -3,9 +3,9 @@
 Date: 2026-11-28, last changed 2026-12-05. Status: accepted, except the
 events' share of the cap. The on-disk format is segment files: spike
 [T1](../spikes/T1-store-format.md) compared them with SQLite over a day
-and under unclean stops, and on 2026-12-05 the maintainer decided for
-segments, since SQLite helped neither performance nor durability. SQLite
-has been removed. The share in item 7, and that the oldest events go
+and under unclean stops. On 2026-12-05 the maintainer decided that
+SQLite goes if it helps neither performance nor durability; as built and
+measured it helped neither, and it has been removed. The share in item 7, and that the oldest events go
 past it, are the choice of the change that added them (#8, 2026-12-05),
 which the maintainer has not confirmed (`TODO.md`).
 
@@ -87,9 +87,13 @@ on-disk format to a spike.
    back are found like any others. Until 2026-12-05 there was a second
    backend behind the same trait, SQLite, built with a cargo feature; T1
    compared the two and it was removed. A directory that holds a SQLite
-   history is refused, instead of a second history being started beside
-   it, with an error that says it is the user's to delete: nothing reads
-   it any more, nothing expires it, and it holds command lines.
+   history, or what is left of one (`history.sqlite`, or its log
+   `history.sqlite-wal`, or `history.sqlite-shm`), is refused, instead
+   of a second history being started beside it, with an error that names
+   the files as the user's to delete: nothing reads them any more,
+   nothing expires them, and they hold command lines. The names are
+   looked at and not followed, so a link or a directory by one of them
+   is refused as what it is.
 4. **One writer, any number of readers.** The recorder holds an exclusive
    lock on the directory for as long as it runs; a second recorder on the
    same directory fails at once. `tmcore query --at`, `tmcore events` and
@@ -103,7 +107,11 @@ on-disk format to a spike.
    pressure, and the processes and cgroups that mattered: the union of the
    ten busiest and the ten largest of each. Everything else about that
    minute is gone once its full record ages out. Rollup types are part of
-   `tm-schema`.
+   `tm-schema`. On 2026-12-05 the maintainer asked for more per app: the
+   ten that lead by CPU, by memory, by disk, by network and by GPU, and
+   the apps a user pins in the configuration, whatever they use. That is
+   decided and not built; what it takes, and what is still to weigh, is
+   in `TODO.md` under phase 3.
 6. **A query for a time answers with the last thing recorded at or before
    it**: a full snapshot if one is kept and readable, otherwise the rollup
    whose window holds that time, and the answer says which. A rollup's
@@ -168,12 +176,13 @@ on-disk format to a spike.
     bundled source) for compression; `signal-hook` to turn stop signals
     into a clean shutdown without `unsafe` in this workspace; `serde` in
     `tmcore` for the report types. `tempfile` is test-only. They are not
-    free: the default binary grows from about 0.85 MB at the end of phase 1
+    free: the binary grows from about 0.85 MB at the end of phase 1
     to 2.2 MB, nearly all of it zstd (built without its legacy-format
     decoders and dictionary builder, which nothing here uses). zstd and its
     bindings are BSD-licensed, which the license check now allows. The
     declared minimum Rust version is 1.88; it was 1.89 while the SQLite
-    backend was there, for the `rusqlite` release it needed.
+    backend was there, which the `rusqlite` release with a fixed SQLite
+    needed (RUSTSEC-2026-0459 affects the older bundled copy).
 
 ## Consequences and known limits
 
@@ -199,9 +208,10 @@ on-disk format to a spike.
   those tests no stop lost more (T1 write-up, under unclean stops, with
   what they do not show); a recorder killed again before its first
   minute is written has stored nothing of that run either. On
-  2026-12-05 the maintainer accepted this loss at the default, about a
-  minute, and asked that how often history is written be adjustable,
-  with a floor set by measurement; that is to come (`TODO.md`). A stop
+  2026-12-05 the maintainer accepted what is lost by design at the
+  default settings, up to about 70 seconds, and asked that how often
+  history is written be adjustable, with a floor set by measurement;
+  that is to come (`TODO.md`). A stop
   between a minute's snapshots and its rollup leaves
   that minute without a rollup, and one after the rollup leaves its
   events out of what `tmcore events` reads, though they stay in the
