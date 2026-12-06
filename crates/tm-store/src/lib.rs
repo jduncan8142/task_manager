@@ -2,13 +2,13 @@
 //! History on disk: full snapshots for a day, one-minute rollups and events
 //! for a week, under a size cap.
 //!
-//! A [`Store`] is the single writer. It compresses the snapshots of the
-//! current wall-clock minute as they arrive and, when the minute ends,
-//! writes them as one record together with their
-//! [`Rollup`](tm_schema::Rollup) and events. A
-//! [`Reader`] answers questions about the past and may run in another
-//! process while the store writes; it sees everything up to the last
-//! finished minute.
+//! A [`Store`] is the single writer. It compresses snapshots as they
+//! arrive and writes them, with their events, as one record each time a
+//! stretch of the wall clock ends ([`Config::write_every`], a minute
+//! unless set shorter). When the minute ends it writes the minute's
+//! [`Rollup`](tm_schema::Rollup) as well. A [`Reader`] answers questions
+//! about the past and may run in another process while the store writes;
+//! it sees everything that has been written.
 //!
 //! The directory and everything in it is readable by its owner only: it
 //! holds command lines.
@@ -40,10 +40,17 @@ pub const DEFAULT_MAX_BYTES: u64 = 512 << 20;
 /// own their records would be the last to go, after every snapshot and
 /// summary.
 pub const EVENTS_SHARE_OF_CAP: u64 = 8;
+/// How often snapshots and events are written unless asked otherwise, and
+/// the longest that can be asked for: a rollup is of a minute, and is
+/// written when its minute ends.
+pub const DEFAULT_WRITE_EVERY: Duration = Duration::from_secs(60);
+/// The shortest [`Config::write_every`]. Writing more often costs disk
+/// more than anything: each record is compressed by itself, and snapshots
+/// compress well only against the ones before them in the same record.
+/// What each setting costs was measured (`measure.rs`, and ADR 0003).
+pub const MIN_WRITE_EVERY: Duration = Duration::from_secs(10);
 
 const MINUTE_MS: u64 = 60_000;
-/// The file of a history in the SQLite format, which builds before the
-/// choice of segment files (spike T1) could write.
 /// What a history in the SQLite format was made of: the database, its
 /// write-ahead log and the index of that log. The log can outlive the
 /// database, and holds its newest pages.
@@ -110,6 +117,13 @@ pub struct Config {
     /// ([`EVENTS_SHARE_OF_CAP`]): past that the oldest events go, whatever
     /// room is left.
     pub max_bytes: u64,
+    /// How often snapshots and events are written: when the first
+    /// snapshot of a later stretch of this length arrives, counted from
+    /// the Unix epoch. From [`MIN_WRITE_EVERY`] to
+    /// [`DEFAULT_WRITE_EVERY`], which is a minute. What is not yet
+    /// written is what a kill or a power cut loses. The one-minute rollup
+    /// is written when its minute ends, whatever this is.
+    pub write_every: Duration,
 }
 
 impl Config {
@@ -119,6 +133,7 @@ impl Config {
             full_retention: DEFAULT_FULL_RETENTION,
             rollup_retention: DEFAULT_ROLLUP_RETENTION,
             max_bytes: DEFAULT_MAX_BYTES,
+            write_every: DEFAULT_WRITE_EVERY,
         }
     }
 }
@@ -127,8 +142,12 @@ impl Config {
 pub struct Store {
     backend: Box<dyn Backend>,
     config: Config,
-    /// The record in progress.
+    /// [`Config::write_every`] in milliseconds.
+    write_every_ms: u64,
+    /// The rollup in progress.
     minute: Option<Minute>,
+    /// The record of snapshots and the record of events in progress.
+    chunk: Option<Chunk>,
     cut: Cut,
     removed: Removed,
     /// Held for as long as the store lives; the lock goes when it closes.
@@ -139,9 +158,24 @@ impl Store {
     /// Opens the directory for writing, creating it if needed.
     ///
     /// Fails with [`io::ErrorKind::WouldBlock`] if another store has it
-    /// open, and with [`io::ErrorKind::Unsupported`] if it holds history
-    /// in a format this build cannot read.
+    /// open, with [`io::ErrorKind::Unsupported`] if it holds history
+    /// in the SQLite format, which is no longer read, and with
+    /// [`io::ErrorKind::InvalidInput`], before anything is made, if
+    /// [`Config::write_every`] is out of range.
     pub fn open(config: Config) -> io::Result<Self> {
+        if !(MIN_WRITE_EVERY..=DEFAULT_WRITE_EVERY).contains(&config.write_every) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "history is written every {} to {} seconds, not every {:?}",
+                    MIN_WRITE_EVERY.as_secs(),
+                    DEFAULT_WRITE_EVERY.as_secs(),
+                    config.write_every
+                ),
+            ));
+        }
+        // In range, so it fits and is not zero.
+        let write_every_ms = config.write_every.as_millis() as u64;
         private_dir(&config.dir)?;
 
         let lock = OpenOptions::new()
@@ -172,15 +206,19 @@ impl Store {
         Ok(Self {
             backend: open_backend(&config.dir, true)?,
             config,
+            write_every_ms,
             minute: None,
+            chunk: None,
             cut: Cut::default(),
             removed: Removed::default(),
             _lock: lock,
         })
     }
 
-    /// Adds a snapshot. Snapshots are written out when their minute ends;
-    /// call [`Store::flush`] before exiting to keep the last ones.
+    /// Adds a snapshot. Snapshots and their events are written out when
+    /// their stretch of [`Config::write_every`] ends, and the rollup when
+    /// its minute ends; call [`Store::flush`] before exiting to keep the
+    /// last ones.
     ///
     /// A snapshot too large for a record is kept without its command lines
     /// and its processes' cgroup names, and says so in its `proc`
@@ -201,26 +239,44 @@ impl Store {
         }
         let kept = (json.len() as u64) < MAX_CHUNK_BYTES;
         let number = snapshot.taken_at_ms / MINUTE_MS;
-        let ended = self.minute.as_ref().is_some_and(|minute| {
-            let full = minute.snapshots.raw_bytes() + json.len() as u64 >= MAX_CHUNK_BYTES;
-            minute.number != number
-                || minute.summary_samples >= MAX_PENDING
-                || minute.events.items() >= MAX_RECORD_EVENTS
-                || minute.events.raw_bytes() >= MAX_RECORD_EVENT_BYTES
-                // One that is not kept takes no room among the snapshots.
-                || (kept && full)
-        });
+        let stretch = snapshot.taken_at_ms / self.write_every_ms;
+        // What ends the rollup with the record: a new minute, a clock
+        // that stands still, and a record that is full, so that a minute
+        // too large for one record has a rollup for each.
+        let ended = self
+            .minute
+            .as_ref()
+            .is_some_and(|minute| minute.number != number || minute.samples >= MAX_PENDING)
+            || self.chunk.as_ref().is_some_and(|chunk| {
+                let full = chunk.snapshots.raw_bytes() + json.len() as u64 >= MAX_CHUNK_BYTES;
+                chunk.events.items() >= MAX_RECORD_EVENTS
+                    || chunk.events.raw_bytes() >= MAX_RECORD_EVENT_BYTES
+                    // One that is not kept takes no room among the snapshots.
+                    || (kept && full)
+            });
         if ended {
             self.flush()?;
+        } else if self
+            .chunk
+            .as_ref()
+            .is_some_and(|chunk| chunk.stretch != stretch)
+        {
+            // The minute goes on, and its rollup with it.
+            self.write_chunk()?;
         }
         let minute = match &mut self.minute {
             Some(minute) => minute,
-            empty => empty.insert(Minute::new(number)?),
+            empty => empty.insert(Minute::new(number)),
+        };
+        let chunk = match &mut self.chunk {
+            Some(chunk) => chunk,
+            empty => empty.insert(Chunk::new(stretch)?),
         };
         // Summarized as it came, whatever is kept of it.
-        minute.summarize(&snapshot)?;
+        minute.summarize(&snapshot);
+        chunk.note(&snapshot)?;
         if kept {
-            minute.keep(&json, snapshot.taken_at_ms)?;
+            chunk.keep(&json, snapshot.taken_at_ms)?;
             self.cut.without_text += u64::from(!whole);
         } else {
             self.cut.not_kept += 1;
@@ -240,49 +296,66 @@ impl Store {
         self.removed
     }
 
-    /// Writes out the record in progress (snapshots, their rollup and their
-    /// events), then applies retention and the size cap.
+    /// Writes out what is in progress (snapshots, the rollup of the minute
+    /// so far, events), then applies retention and the size cap.
     ///
-    /// If writing fails the snapshots of that record are gone: a recorder
-    /// that cannot write (a full disk, say) must not hoard them in memory.
+    /// If writing fails what was to be written is gone: a recorder that
+    /// cannot write (a full disk, say) must not hoard it in memory. When
+    /// it is [`Store::record`] that meets the failure, the snapshot it
+    /// was given is gone as well, and is in no record and no rollup.
     pub fn flush(&mut self) -> io::Result<()> {
-        let Some(minute) = self.minute.take() else {
-            return Ok(());
-        };
-        let Some((first_ms, last_ms)) = minute.summary.taken() else {
-            return Ok(());
+        let chunk = self.chunk.take();
+        let minute = self.minute.take();
+        let now_ms = match (&chunk, &minute) {
+            (Some(chunk), _) => chunk.taken.1,
+            (None, Some(minute)) => match minute.summary.taken() {
+                Some((_, last_ms)) => last_ms,
+                None => return Ok(()),
+            },
+            (None, None) => return Ok(()),
         };
         // Each tier is written whether or not another could be: the summary
         // of a minute is worth having without its snapshots. The first
-        // failure is what is reported.
+        // failure is what is reported. The rollup goes between the
+        // snapshots and the events, as it did when all three were always
+        // written together.
+        let (snapshots, events) = match chunk {
+            Some(chunk) => chunk.finish(),
+            None => (None, None),
+        };
         let mut results = Vec::new();
-        if minute.snapshots.items() > 0 {
-            let (start_ms, end_ms) = minute.kept;
-            results.push(
-                minute.snapshots.finish().and_then(|payload| {
-                    self.backend.append(Tier::Full, start_ms, end_ms, &payload)
-                }),
-            );
-        }
-        if let Some(rollup) = minute.summary.finish() {
+        results.extend(snapshots.map(|record| self.append(Tier::Full, record)));
+        if let Some(rollup) = minute.and_then(|minute| minute.summary.finish()) {
             // Filed under the start of its window, which is one interval
             // before the first snapshot, so that a question about any
             // moment in the window finds it.
-            results.push(
-                codec::encode(std::slice::from_ref(&rollup)).and_then(|payload| {
-                    self.backend
-                        .append(Tier::Rollup, rollup.start_ms, rollup.end_ms, &payload)
-                }),
-            );
+            let payload = codec::encode(std::slice::from_ref(&rollup));
+            results.push(self.append(Tier::Rollup, (rollup.start_ms, rollup.end_ms, payload)));
         }
-        if minute.events.items() > 0 {
-            results.push(minute.events.finish().and_then(|payload| {
-                self.backend
-                    .append(Tier::Events, first_ms, last_ms, &payload)
-            }));
-        }
-        results.push(self.enforce_limits(last_ms));
+        results.extend(events.map(|record| self.append(Tier::Events, record)));
+        results.push(self.enforce_limits(now_ms));
         results.into_iter().collect()
+    }
+
+    /// Writes out the snapshots and the events in progress, and applies
+    /// retention and the size cap; the minute's rollup stays in the
+    /// making. What [`Store::flush`] says of a failure holds here.
+    fn write_chunk(&mut self) -> io::Result<()> {
+        let Some(chunk) = self.chunk.take() else {
+            return Ok(());
+        };
+        let now_ms = chunk.taken.1;
+        let (snapshots, events) = chunk.finish();
+        let mut results = Vec::new();
+        results.extend(snapshots.map(|record| self.append(Tier::Full, record)));
+        results.extend(events.map(|record| self.append(Tier::Events, record)));
+        results.push(self.enforce_limits(now_ms));
+        results.into_iter().collect()
+    }
+
+    fn append(&mut self, tier: Tier, record: Pending) -> io::Result<()> {
+        let (start_ms, end_ms, payload) = record;
+        self.backend.append(tier, start_ms, end_ms, &payload?)
     }
 
     /// Applies retention as of `now_ms`, then the events' share of the
@@ -327,37 +400,64 @@ impl Store {
     }
 }
 
-/// One record in the making: the snapshots of (usually) a wall-clock
-/// minute, compressed as they arrive, and what is summarized from them.
+/// A record on its way to a tier: the time it spans, and its payload if
+/// that could be finished.
+type Pending = (u64, u64, io::Result<Vec<u8>>);
+
+/// The rollup in the making: what is summarized of the snapshots of
+/// (usually) a wall-clock minute.
 struct Minute {
     /// Minutes since the Unix epoch.
     number: u64,
-    snapshots: codec::Writer,
-    /// When the first and last of the snapshots kept in full were taken.
-    kept: (u64, u64),
     summary: Summary,
-    summary_samples: usize,
-    /// The events of the snapshots, compressed as they arrive like the
-    /// snapshots themselves.
-    events: codec::Writer,
+    samples: usize,
 }
 
 impl Minute {
-    fn new(number: u64) -> io::Result<Self> {
-        Ok(Self {
+    fn new(number: u64) -> Self {
+        Self {
             number,
+            summary: Summary::default(),
+            samples: 0,
+        }
+    }
+
+    fn summarize(&mut self, snapshot: &Snapshot) {
+        self.summary.add(snapshot);
+        self.samples += 1;
+    }
+}
+
+/// A record of snapshots and a record of events in the making: those of
+/// one stretch of [`Config::write_every`], compressed as they arrive.
+struct Chunk {
+    /// Stretches since the Unix epoch.
+    stretch: u64,
+    snapshots: codec::Writer,
+    /// When the first and last of the snapshots kept in full were taken.
+    kept: (u64, u64),
+    /// The events of the snapshots, kept in full or not.
+    events: codec::Writer,
+    /// When the first and last of the snapshots were taken, kept in full
+    /// or not.
+    taken: (u64, u64),
+}
+
+impl Chunk {
+    fn new(stretch: u64) -> io::Result<Self> {
+        Ok(Self {
+            stretch,
             snapshots: codec::Writer::new()?,
             kept: (u64::MAX, 0),
-            summary: Summary::default(),
-            summary_samples: 0,
             events: codec::Writer::new()?,
+            taken: (u64::MAX, 0),
         })
     }
 
-    /// Takes a snapshot into the summary and its events into the record.
-    fn summarize(&mut self, snapshot: &Snapshot) -> io::Result<()> {
-        self.summary.add(snapshot);
-        self.summary_samples += 1;
+    /// Takes a snapshot's events into the record of events.
+    fn note(&mut self, snapshot: &Snapshot) -> io::Result<()> {
+        let at = snapshot.taken_at_ms;
+        self.taken = (self.taken.0.min(at), self.taken.1.max(at));
         for event in &snapshot.events {
             let json = serde_json::to_vec(event).map_err(io::Error::other)?;
             self.events.push_json(&json)?;
@@ -365,11 +465,22 @@ impl Minute {
         Ok(())
     }
 
-    /// Takes a snapshot, as it is to be stored, into the record.
+    /// Takes a snapshot, as it is to be stored, into the record of
+    /// snapshots.
     fn keep(&mut self, json: &[u8], taken_at_ms: u64) -> io::Result<()> {
         self.snapshots.push_json(json)?;
         self.kept = (self.kept.0.min(taken_at_ms), self.kept.1.max(taken_at_ms));
         Ok(())
+    }
+
+    /// The record of snapshots and the record of events, where there is
+    /// anything for one.
+    fn finish(self) -> (Option<Pending>, Option<Pending>) {
+        let snapshots = (self.snapshots.items() > 0)
+            .then(|| (self.kept.0, self.kept.1, self.snapshots.finish()));
+        let events =
+            (self.events.items() > 0).then(|| (self.taken.0, self.taken.1, self.events.finish()));
+        (snapshots, events)
     }
 }
 
@@ -495,8 +606,10 @@ pub struct StoreStats {
 
 impl Reader {
     /// Opens `dir`. Fails with [`io::ErrorKind::NotFound`] if it holds no
-    /// history, and with [`io::ErrorKind::Unsupported`] if it holds history
-    /// in a format this build cannot read.
+    /// history or is not a directory, and with
+    /// [`io::ErrorKind::Unsupported`] if it holds history in the SQLite
+    /// format, which is no longer read. A failure to look into it at all
+    /// (no permission, say) is passed on.
     pub fn open(dir: &Path) -> io::Result<Self> {
         if !detect(dir)? {
             return Err(io::Error::new(
@@ -755,32 +868,67 @@ pub(crate) fn ours_alone(found: &fs::Metadata, path: &Path) -> io::Result<()> {
 /// must be started beside it as if it were not there. No recorder can open
 /// it to expire it, so the error names the files, which are the user's to
 /// delete. The names are looked at and not followed, so that a link by one
-/// of them is reported as a link.
+/// of them is called a link and not a history. A `dir` that is not there,
+/// or is not a directory, holds none; any other failure to look is an
+/// error.
 fn detect(dir: &Path) -> io::Result<bool> {
     for name in SQLITE_FILES {
         let path = dir.join(name);
         let found = match fs::symlink_metadata(&path) {
             Ok(found) => found,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
             Err(error) => {
                 return Err(io::Error::new(
                     error.kind(),
-                    format!("{}: {error}", path.display()),
+                    format!("cannot look for history in {}: {error}", dir.display()),
                 ));
             }
         };
-        let what = if found.is_file() {
+        // A recorder has made sure the directory is its user's own. A
+        // reader may be looking into someone else's.
+        let ours = rustix::process::geteuid().as_raw();
+        let whose_to_remove = match fs::metadata(dir) {
+            Ok(dir) if dir.uid() == ours => "yours",
+            _ => "for the owner of the directory",
+        };
+        let kind = found.file_type();
+        let what = if kind.is_file() {
+            // The index of the log holds no records.
+            let holds = if name.ends_with("-shm") {
+                "It"
+            } else {
+                "It may hold command lines, and"
+            };
+            let whose = if found.uid() == ours {
+                ""
+            } else {
+                " (it belongs to another user)"
+            };
             format!(
-                "{} is left from a history in the SQLite format, which tmcore no longer \
-                 reads or expires. It holds command lines, and is yours to delete, with \
-                 any of {} beside it",
+                "{}{whose} has the name of a part of a history in the SQLite format, which \
+                 tmcore no longer reads or expires. {holds} is {whose_to_remove} to delete, \
+                 with any of {} beside it",
                 path.display(),
                 SQLITE_FILES.join(", ")
             )
         } else {
+            let kind = if kind.is_symlink() {
+                "a symbolic link"
+            } else if kind.is_dir() {
+                "a directory"
+            } else {
+                "not a regular file"
+            };
             format!(
-                "{} is not a file, and tmcore kept history in the SQLite format under \
-                 that name; it is yours to remove",
+                "{} is {kind}, and tmcore kept history in the SQLite format under that \
+                 name; it is {whose_to_remove} to remove",
                 path.display()
             )
         };
@@ -793,5 +941,7 @@ fn open_backend(dir: &Path, write: bool) -> io::Result<Box<dyn Backend>> {
     Ok(Box::new(segments::Segments::open(dir, write)?))
 }
 
+#[cfg(test)]
+mod measure;
 #[cfg(test)]
 mod tests;

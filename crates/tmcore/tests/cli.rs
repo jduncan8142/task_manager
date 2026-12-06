@@ -321,6 +321,71 @@ fn a_recorder_says_when_its_size_limit_removes_history() {
 }
 
 #[test]
+fn a_killed_recorder_keeps_what_it_had_written() {
+    let clock = || {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        now.unwrap().as_secs()
+    };
+    // A minute that ends while this runs spoils it: the end of a minute
+    // writes at any setting, and what is to be seen is a write that only
+    // the setting explains. So it starts where the minute has room, and
+    // tries once more if a slow machine ran it over the end all the same.
+    for attempt in 1..=2 {
+        while clock() % 60 > 45 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let state = TempDir::new().unwrap();
+        let began_in = clock() / 60;
+        let mut recording = command()
+            .args(["run", "--interval", "1", "--write-every", "10"])
+            .arg("--state-dir")
+            .arg(state.path())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // How many records of snapshots and of summaries the history holds.
+        let records = || {
+            let report = with_state(&["history"], state.path());
+            let report = serde_json::from_str::<serde_json::Value>(&stdout(&report)).ok();
+            let of = |tier: &str| {
+                report
+                    .as_ref()
+                    .and_then(|all| all[tier]["records"].as_u64())
+            };
+            (of("full").unwrap_or(0), of("rollup").unwrap_or(0))
+        };
+        // A stretch of ten seconds on the clock ends within ten seconds,
+        // and is written with the first sample after it.
+        let began = std::time::Instant::now();
+        while records().0 == 0 && began.elapsed() < Duration::from_secs(13) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let (written, summaries) = records();
+        let same_minute = clock() / 60 == began_in;
+        // No signal it can answer: nothing more is written out.
+        recording.kill().unwrap();
+        recording.wait().unwrap();
+        if !same_minute {
+            assert!(attempt < 2, "the minute ended during both tries");
+            continue;
+        }
+
+        assert!(written >= 1, "nothing was written within thirteen seconds");
+        // Written because the stretch ended: the minute has not.
+        assert_eq!(summaries, 0);
+        assert!(records().0 >= written);
+        let answer = with_state(&["query", "--at", "now"], state.path());
+        assert!(answer.status.success(), "{}", stderr(&answer));
+        let point: HistoryPoint = serde_json::from_str(&stdout(&answer)).unwrap();
+        assert_eq!(point.resolution, Resolution::Full);
+        // What was lost is the stretch in progress, not the minute.
+        let lost_ms = point.requested_ms - point.snapshot.unwrap().taken_at_ms;
+        assert!(lost_ms < 15_000, "{lost_ms} ms");
+        return;
+    }
+}
+
+#[test]
 fn a_closed_terminal_or_a_quit_also_writes_out_the_unfinished_minute() {
     for signal in ["-HUP", "-QUIT"] {
         let state = TempDir::new().unwrap();

@@ -16,7 +16,7 @@ pub const MAX_RECORD_BYTES: usize = 64 << 20;
 /// What kind of data a record holds. Each tier has its own retention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
-    /// Complete snapshots, a chunk per minute.
+    /// Complete snapshots, a record per minute or per shorter stretch.
     Full,
     /// One summary per minute.
     Rollup,

@@ -1099,6 +1099,210 @@ fn a_frame_that_claims_more_than_a_record_may_hold_ends_the_segment() {
     assert_eq!(latest.payload, b"first");
 }
 
+/// A store that writes every `seconds`.
+fn store_writing_every(dir: &TempDir, seconds: u64) -> Store {
+    Store::open(Config {
+        write_every: Duration::from_secs(seconds),
+        ..config(dir)
+    })
+    .unwrap()
+}
+
+#[test]
+fn by_default_nothing_is_written_until_the_minute_ends() {
+    let dir = TempDir::new().unwrap();
+    assert_eq!(config(&dir).write_every, Duration::from_secs(60));
+    let mut store = store(&dir);
+    for step in 0..12 {
+        store.record(snapshot(T0 + step * 5 * SECOND)).unwrap();
+    }
+    let reader = reader(&dir);
+    let stats = reader.stats().unwrap();
+    assert_eq!((stats.full.records, stats.rollup.records), (0, 0));
+
+    store.record(snapshot(T0 + 60 * SECOND)).unwrap();
+
+    let stats = reader.stats().unwrap();
+    assert_eq!((stats.full.records, stats.rollup.records), (1, 1));
+}
+
+#[test]
+fn snapshots_and_events_are_written_as_each_stretch_ends_and_the_rollup_with_the_minute() {
+    let dir = TempDir::new().unwrap();
+    let mut store = store_writing_every(&dir, 10);
+    // A snapshot every five seconds, two of them with an event.
+    fn record(store: &mut Store, seconds: std::ops::RangeInclusive<u64>) {
+        for second in seconds.step_by(5) {
+            let mut snapshot = snapshot(T0 + second * SECOND);
+            if second == 5 || second == 35 {
+                snapshot.events.push(oom_kill(snapshot.taken_at_ms));
+            }
+            store.record(snapshot).unwrap();
+        }
+    }
+
+    // 25 seconds in: two stretches of ten seconds have ended.
+    record(&mut store, 0..=25);
+    let reader = reader(&dir);
+    let stats = reader.stats().unwrap();
+    assert_eq!(
+        (
+            stats.full.records,
+            stats.rollup.records,
+            stats.events.records
+        ),
+        (2, 0, 1)
+    );
+    // What a reader finds is what a kill now would leave: all but the
+    // stretch in progress.
+    let point = reader.at(T0 + 25 * SECOND).unwrap().unwrap();
+    assert_eq!(point.resolution, Resolution::Full);
+    assert_eq!(point.snapshot.unwrap().taken_at_ms, T0 + 15 * SECOND);
+    assert_eq!(reader.events(T0, T0 + 25 * SECOND).unwrap().events.len(), 1);
+
+    // The minute ends: its last stretch is written, and its one rollup.
+    record(&mut store, 30..=65);
+    let stats = reader.stats().unwrap();
+    assert_eq!(
+        (
+            stats.full.records,
+            stats.rollup.records,
+            stats.events.records
+        ),
+        (6, 1, 2)
+    );
+    let point = reader.at(T0 + 59 * SECOND).unwrap().unwrap();
+    assert_eq!(point.snapshot.unwrap().taken_at_ms, T0 + 55 * SECOND);
+    // The rollup is of the whole minute, not of its last stretch.
+    let rollups = open_backend(&dir.path().join("history"), false)
+        .unwrap()
+        .range_all(Tier::Rollup, 0, u64::MAX)
+        .unwrap();
+    let rollup = &codec::decode::<Rollup>(&rollups[0].payload).unwrap()[0];
+    assert_eq!(rollup.samples, 12);
+    assert_eq!(rollup.end_ms, T0 + 55 * SECOND);
+
+    // A stop writes out the rest: the stretch and the minute in progress.
+    store.flush().unwrap();
+    let stats = reader.stats().unwrap();
+    assert_eq!((stats.full.records, stats.rollup.records), (7, 2));
+    let point = reader.at(T0 + 65 * SECOND).unwrap().unwrap();
+    assert_eq!(point.snapshot.unwrap().taken_at_ms, T0 + 65 * SECOND);
+}
+
+#[test]
+fn the_cap_is_applied_when_a_stretch_is_written() {
+    let dir = TempDir::new().unwrap();
+    let mut store = Store::open(Config {
+        write_every: Duration::from_secs(10),
+        max_bytes: 10 << 20,
+        ..config(&dir)
+    })
+    .unwrap();
+    // 55 seconds inside one minute, of snapshots of megabytes each: far
+    // more than the cap by the time the minute ends.
+    for step in 0..12 {
+        store
+            .record(bulky(T0 + step * 5 * SECOND, 3 << 20))
+            .unwrap();
+    }
+
+    let stats = reader(&dir).stats().unwrap();
+    // The minute has not ended, and the cap has been applied all the
+    // same: what is on disk is within it and the file being written.
+    assert_eq!(stats.rollup.records, 0);
+    assert!(stats.disk_bytes <= (10 + 8) << 20, "{stats:?}");
+    assert!(store.removed_for_size().full_bytes > 0);
+}
+
+#[test]
+fn a_stretch_that_cannot_be_written_is_dropped_and_the_minute_keeps_its_rollup() {
+    let dir = TempDir::new().unwrap();
+    let mut store = store_writing_every(&dir, 10);
+    // Where the snapshots go there is a file, so none can be written.
+    let full = dir.path().join("history/full");
+    fs::remove_dir(&full).unwrap();
+    fs::write(&full, b"").unwrap();
+    let mut first = snapshot(T0);
+    first.events.push(oom_kill(T0));
+    store.record(first).unwrap();
+    store.record(snapshot(T0 + 5 * SECOND)).unwrap();
+
+    // The stretch ends with the next snapshot, and its write fails.
+    assert!(store.record(snapshot(T0 + 10 * SECOND)).is_err());
+    // On the way out the rest is written; the tier that is not there
+    // may make that an error too.
+    let _ = store.flush();
+
+    assert!(full.is_file());
+    let backend = open_backend(&dir.path().join("history"), false).unwrap();
+    // The events of the stretch were written though its snapshots were
+    // not, and the minute has its rollup: of the two snapshots before
+    // the failure. The one that met it is in no record and no rollup.
+    assert_eq!(
+        backend.range_all(Tier::Events, 0, u64::MAX).unwrap().len(),
+        1
+    );
+    let rollups = backend.range_all(Tier::Rollup, 0, u64::MAX).unwrap();
+    assert_eq!(rollups.len(), 1);
+    let rollup = &codec::decode::<Rollup>(&rollups[0].payload).unwrap()[0];
+    assert_eq!(rollup.samples, 2);
+}
+
+#[test]
+fn a_stretch_that_does_not_divide_the_minute_ends_with_it() {
+    let dir = TempDir::new().unwrap();
+    let mut store = store_writing_every(&dir, 25);
+    // Stretches of 25 seconds: 0, 25, 50 and 75 seconds after T0. The
+    // third runs across the end of the minute, and is cut there.
+    for second in (0..=75).step_by(5) {
+        store.record(snapshot(T0 + second * SECOND)).unwrap();
+    }
+
+    let records = open_backend(&dir.path().join("history"), false)
+        .unwrap()
+        .range_all(Tier::Full, 0, u64::MAX)
+        .unwrap();
+    let spans: Vec<_> = records
+        .iter()
+        .map(|record| {
+            (
+                (record.start_ms - T0) / SECOND,
+                (record.end_ms - T0) / SECOND,
+            )
+        })
+        .collect();
+    assert_eq!(spans, [(0, 20), (25, 45), (50, 55), (60, 70)]);
+    assert_eq!(reader(&dir).stats().unwrap().rollup.records, 1);
+}
+
+#[test]
+fn a_write_interval_out_of_range_is_refused_before_anything_is_made() {
+    for (millis, accepted) in [
+        (0, false),
+        (9_999, false),
+        (10_000, true),
+        (60_000, true),
+        (60_001, false),
+        (u64::MAX, false),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let opened = Store::open(Config {
+            write_every: Duration::from_millis(millis),
+            ..config(&dir)
+        });
+        match opened {
+            Ok(_) => assert!(accepted, "{millis}"),
+            Err(error) => {
+                assert!(!accepted, "{millis}: {error}");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+                assert!(error.to_string().contains("10 to 60 seconds"), "{error}");
+                assert!(!dir.path().join("history").exists(), "{millis}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_minute_too_large_for_one_record_is_written_as_several() {
     let dir = TempDir::new().unwrap();
@@ -1738,10 +1942,11 @@ fn a_write_that_fails_is_an_error_and_the_minute_is_dropped() {
 #[test]
 fn a_sqlite_history_is_refused_and_not_ignored() {
     // The database, or what an unclean stop or a half-done delete leaves
-    // of one: its log, which holds the newest pages.
+    // of one: its log, which holds the newest pages, and the log's index.
     for left in [
         &["history.sqlite"][..],
         &["history.sqlite-wal", "history.sqlite-shm"],
+        &["history.sqlite-wal"],
         &["history.sqlite-shm"],
     ] {
         let dir = TempDir::new().unwrap();
@@ -1760,7 +1965,10 @@ fn a_sqlite_history_is_refused_and_not_ignored() {
             assert!(said.contains("SQLite"), "{said}");
             assert!(said.contains("delete"), "{said}");
             // It names the one found, and all three to look for.
-            assert!(said.contains(&format!("/{} is left", left[0])), "{said}");
+            assert!(
+                said.contains(&format!("/{} has the name", left[0])),
+                "{said}"
+            );
             for name in [
                 "history.sqlite,",
                 "history.sqlite-wal,",
@@ -1768,6 +1976,11 @@ fn a_sqlite_history_is_refused_and_not_ignored() {
             ] {
                 assert!(said.contains(name), "{said}");
             }
+            // The index of the log holds no records, and is not said to.
+            let index = left[0].ends_with("-shm");
+            assert_eq!(said.contains("may hold command lines"), !index, "{said}");
+            // It is this user's own file.
+            assert!(!said.contains("another user"), "{said}");
         }
         // Nothing was started beside it.
         assert!(!history.join("full").exists(), "{left:?}");
@@ -1776,29 +1989,67 @@ fn a_sqlite_history_is_refused_and_not_ignored() {
 
 #[test]
 fn a_link_by_the_name_of_a_sqlite_history_is_not_followed() {
-    // To a file, to nothing, and a directory by that name: none of them is
-    // called a history that holds command lines, and none is ignored.
-    for make in [
-        (|at| std::os::unix::fs::symlink("/etc/passwd", at)) as fn(&Path) -> io::Result<()>,
-        |at| std::os::unix::fs::symlink("nowhere", at),
-        |at| fs::create_dir(at),
-    ] {
-        let dir = TempDir::new().unwrap();
-        let history = dir.path().join("history");
-        fs::create_dir(&history).unwrap();
-        make(&history.join("history.sqlite")).unwrap();
+    // A link to a file, a link to nothing and a directory, by each of the
+    // names: none is called a history that holds command lines, and none
+    // is ignored.
+    for name in ["history.sqlite", "history.sqlite-wal", "history.sqlite-shm"] {
+        for (kind, said_to_be) in [
+            ("link", "is a symbolic link"),
+            ("dangling", "is a symbolic link"),
+            ("directory", "is a directory"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let history = dir.path().join("history");
+            fs::create_dir(&history).unwrap();
+            let target = dir.path().join("target");
+            fs::write(&target, b"SQLite format 3\0").unwrap();
+            let at = history.join(name);
+            match kind {
+                "link" => std::os::unix::fs::symlink(&target, &at).unwrap(),
+                "dangling" => std::os::unix::fs::symlink("nowhere", &at).unwrap(),
+                _ => fs::create_dir(&at).unwrap(),
+            }
 
-        let reading = Reader::open(&history).err().unwrap();
-        let writing = Store::open(config(&dir)).err().unwrap();
+            let reading = Reader::open(&history).err().unwrap();
+            let writing = Store::open(config(&dir)).err().unwrap();
 
-        for error in [reading, writing] {
-            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-            let said = error.to_string();
-            assert!(said.contains("is not a file"), "{said}");
-            assert!(!said.contains("command lines"), "{said}");
+            for error in [reading, writing] {
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{name} {kind}");
+                let said = error.to_string();
+                assert!(said.contains(said_to_be), "{said}");
+                assert!(!said.contains("command lines"), "{said}");
+                assert!(!said.contains("target"), "{said}");
+            }
+            assert!(!history.join("full").exists(), "{name} {kind}");
         }
-        assert!(!history.join("full").exists());
     }
+}
+
+#[test]
+fn a_reader_says_no_history_where_there_is_none_and_passes_on_what_it_cannot_tell() {
+    let dir = TempDir::new().unwrap();
+    // Not there; there and empty; a file where the directory would be.
+    let missing = dir.path().join("missing");
+    let empty = dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let file = dir.path().join("file");
+    fs::write(&file, b"").unwrap();
+    for path in [&missing, &empty, &file] {
+        let error = Reader::open(path).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        assert!(error.to_string().contains("no history in"), "{error}");
+    }
+
+    // A path that cannot be looked into is not "no history": the error
+    // is passed on, and names the directory, not a file nobody had.
+    let around = dir.path().join("around");
+    std::os::unix::fs::symlink("around", &around).unwrap();
+    let error = Reader::open(&around.join("history")).err().unwrap();
+    assert_ne!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    assert_ne!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+    let said = error.to_string();
+    assert!(said.contains("cannot look for history in"), "{said}");
+    assert!(!said.contains("sqlite"), "{said}");
 }
 
 #[test]

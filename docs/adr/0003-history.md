@@ -1,13 +1,15 @@
 # 0003: How history is kept
 
-Date: 2026-11-28, last changed 2026-12-05. Status: accepted, except the
-events' share of the cap. The on-disk format is segment files: spike
+Date: 2026-11-28, last changed 2026-12-05. Status: accepted; the size
+of the events' share of the cap is the author's choice. The on-disk format is segment files: spike
 [T1](../spikes/T1-store-format.md) compared them with SQLite over a day
 and under unclean stops. On 2026-12-05 the maintainer decided that
 SQLite goes if it helps neither performance nor durability; as built and
 measured it helped neither, and it has been removed. The share in item 7, and that the oldest events go
-past it, are the choice of the change that added them (#8, 2026-12-05),
-which the maintainer has not confirmed (`TODO.md`).
+past it, were the choice of the change that added them (#8). On
+2026-12-05 the maintainer confirmed that the oldest go. The size of the
+share was recommended to him with that and he did not speak to it: the
+eighth stays as built, which is the author's choice.
 
 ## Context
 
@@ -23,14 +25,22 @@ on-disk format to a spike.
    summarizes them as it goes. When the minute ends it writes them as one
    record of the *full* tier, the summary as one record of the *rollup*
    tier, and any events in them as one record of the *events* tier. Each
-   tier is written whether or not another could be. Full records are kept
+   tier is written whether or not another could be. `--write-every`
+   (10 to 60 seconds, default 60) has the snapshots and the events
+   written more often: a record of each when a stretch of that length on
+   the wall clock ends, counted from the Unix epoch, and at the end of
+   the minute whatever is left. The rollup stays one a minute, written
+   when the minute ends, which is why 60 is the longest setting as well
+   as the default; that, like the floor, is the author's choice. What that costs is under the consequences.
+   Full records are kept
    for 24 hours, rollups and events for 7 days; both limits are options.
    "Kept for" is a minimum: the store removes a whole segment
    file once everything in it is old enough, so snapshots can stay about
    an hour longer at most, and rollups and events about a day longer.
 2. **A record is JSON lines compressed with zstd, with a checksum.** JSON
    because the schema types are the contract and need a self-describing
-   encoding; one frame per minute because consecutive snapshots are nearly
+   encoding; one frame per minute (unless `--write-every` asks for
+   shorter) because consecutive snapshots are nearly
    the same text, which is where the compression comes from (about 6 KB
    per snapshot on the dev workstation, against about 300 KB of JSON).
    Sizes are bounded on both sides. The writer adds no snapshot to a
@@ -91,14 +101,16 @@ on-disk format to a spike.
    `history.sqlite-wal`, or `history.sqlite-shm`), is refused, instead
    of a second history being started beside it, with an error that names
    the files as the user's to delete: nothing reads them any more,
-   nothing expires them, and they hold command lines. The names are
-   looked at and not followed, so a link or a directory by one of them
-   is refused as what it is.
+   nothing expires them, and the first two may hold command lines. The
+   names are looked at and not followed, so a link or a directory by one
+   of them is refused as a link or a directory, and not called a
+   history.
 4. **One writer, any number of readers.** The recorder holds an exclusive
    lock on the directory for as long as it runs; a second recorder on the
    same directory fails at once. `tmcore query --at`, `tmcore events` and
    `tmcore history` read the files directly, with the recorder running or
-   not, and see everything up to the last finished minute; a file the
+   not, and see everything that has been written, which is up to the
+   last finished minute, or stretch of `--write-every`; a file the
    recorder removes meanwhile is, to them, simply gone. A stop signal
    (SIGINT, SIGTERM, SIGHUP, SIGQUIT) writes out the unfinished minute
    first.
@@ -109,9 +121,11 @@ on-disk format to a spike.
    minute is gone once its full record ages out. Rollup types are part of
    `tm-schema`. On 2026-12-05 the maintainer asked for more per app: the
    ten that lead by CPU, by memory, by disk, by network and by GPU, and
-   the apps a user pins in the configuration, whatever they use. That is
-   decided and not built; what it takes, and what is still to weigh, is
-   in `TODO.md` under phase 3.
+   the apps a user pins in the configuration, whatever they use. A pin
+   matches name patterns against the unit or cgroup and against the
+   command name (proposed to him, and agreed). That is decided and not
+   built; what it takes, what of it is the author's reading, and what
+   is still to weigh, is in `TODO.md` under phase 3.
 6. **A query for a time answers with the last thing recorded at or before
    it**: a full snapshot if one is kept and readable, otherwise the rollup
    whose window holds that time, and the answer says which. A rollup's
@@ -210,15 +224,72 @@ on-disk format to a spike.
   minute is written has stored nothing of that run either. On
   2026-12-05 the maintainer accepted what is lost by design at the
   default settings, up to about 70 seconds, and asked that how often
-  history is written be adjustable, with a floor set by measurement;
-  that is to come (`TODO.md`). A stop
+  history is written be adjustable, with a test that sets its floor.
+  That is `--write-every`: with it, what is lost of snapshots and
+  events is up to that long and two sampling intervals, 20 seconds at
+  10. The tests of unclean stops above were made at 60 only; at a
+  shorter setting there is one test, which kills a recorder and reads
+  back what it had written. The rollup of the minute in progress is
+  lost at any setting. So below 60 an unclean stop leaves a minute
+  whose snapshots are partly there, for the day they are kept, and
+  whose rollup is missing, or covers only what came after a restart;
+  at 60 that took a stop between two writes. A stop
   between a minute's snapshots and its rollup leaves
-  that minute without a rollup, and one after the rollup leaves its
+  that minute without a rollup, and one after the rollup, or below 60
+  between a stretch's snapshots and its events, leaves those
   events out of what `tmcore events` reads, though they stay in the
-  minute's snapshots for as long as those are kept.
-- If a write fails (a full disk), what was not written of that minute is
-  dropped and the recorder exits with the error; under the shipped unit
-  systemd restarts it.
+  snapshots for as long as those are kept.
+- Writing more often costs disk, and little else. Snapshots compress
+  against the ones in the same record, so a record of fewer snapshots
+  is larger for each. A day of the dev workstation's own history
+  (17,279 snapshots, one every 5 seconds) was replayed into a new store
+  at each setting, once each, with the measurement in
+  `crates/tm-store/src/measure.rs`:
+
+  | `--write-every` | Snapshots, MiB a day | Against 60 | Records written a day | Store's processor time, s a day | A question about a moment, ms |
+  |---|---|---|---|---|---|
+  | 60 | 90.8 | 1.00 | 2,901 | 11.7 | 5.8 |
+  | 30 | 117.0 | 1.29 | 4,342 | 12.4 | 3.5 |
+  | 20 | 154.5 | 1.70 | 5,783 | 13.3 | 2.6 |
+  | 15 | 193.1 | 2.13 | 7,224 | 14.3 | 2.3 |
+  | 10 | 269.6 | 2.97 | 10,102 | 16.5 | 2.1 |
+  | 5, not accepted | 499.9 | 5.51 | 18,739 | 23.5 | 2.1 |
+
+  Each record written is one sync. Rollups took 4.0 MiB a day and
+  events next to nothing at every setting, and the longest single call
+  into the store was 10 to 12 ms at every setting. The processor time
+  is the store's own work, without sampling: at 10 it is 5 seconds a
+  day more than at 60, where the recorder as a whole uses about 740
+  (0.86% of a core, T1). What limits the setting is disk. At 10 the
+  day of snapshots is a little over half the default cap here. At 5,
+  which is the default sampling interval, every snapshot is a record of
+  its own, and with the week of rollups (28 MiB) the day no longer fits
+  under 512 MiB. The floor of 10 seconds is the author's reading of
+  these figures; the maintainer had thought about 10 would do on most
+  current machines. They are of one
+  machine and one day, replayed and not recorded live, on ext4. A
+  machine with larger snapshots takes more at every setting, and how
+  much more a short setting takes depends on how many snapshots share
+  a record, which changes with `--interval`; neither was measured. The
+  most it can be is `60 / write-every` times, 6 at 10, for text that
+  is the same from one sample to the next and is paid for once a
+  record: a reviewer of this change added 100 KiB to 1.9 MiB of such
+  text to every snapshot and got 2.0 times at 30 and 6.0 at 10. That
+  is also what a short setting gives another user of the machine (see
+  the ways listed under the events' share, below).
+  Two more limits of the figures: the processor time is that of the
+  recorder's own thread, so what the kernel does for each sync on
+  other threads is not in it, and syncs are what a short setting adds;
+  and the questions were asked just after the store was written, so
+  they were answered from memory the kernel still held, not from disk.
+  When the day does not fit under the cap, the oldest snapshots go
+  first, and the recorder says so on standard error.
+- If a write fails (a full disk), what was to be written is dropped:
+  the minute at 60, and below 60 the stretch. The snapshot that arrived
+  as the write failed is dropped with it, and is in no record and no
+  rollup. The recorder exits with the error, writing on its way out
+  what it still holds, which below 60 is the rollup of the minute so
+  far; under the shipped unit systemd restarts it.
 - Retention trusts the clock. A clock set far into the future makes the
   recorder treat everything it holds as expired. Data recorded while the
   clock was ahead outlives its retention until real time catches up or the
@@ -231,8 +302,9 @@ on-disk format to a spike.
   costs that one record: a question about that minute is answered from its
   rollup, and `tmcore events` leaves the record out, prints the rest and
   exits with an error that says how many were left out.
-- A minute written as several records has several rollups, each covering
-  part of it.
+- A minute written as several records because it is too large for one
+  has several rollups, each covering part of it. A minute written in
+  stretches by `--write-every` has one.
 - `tmcore events` counts at most 64 MiB of events for one question, read
   a record at a time; with what the count leaves out, that is about
   twice as much in memory. A period that holds more is
@@ -310,6 +382,20 @@ on-disk format to a spike.
     their share throughout, and another after 68 minutes with rollups
     of 25 KiB over 29.7 MiB of the machine's own. At the default cap it
     is about five hours with a record a sample.
+  - Below 60 seconds of `--write-every`, what such a user adds to
+    every sample costs up to `60 / write-every` times as much, so the
+    same effort pushes out the day of full detail, and fills the
+    events' share, that much sooner. A reviewer of the change that
+    added the setting measured it through the store, ten minutes at
+    5 s: text that stays the same from sample to sample (under 2 MiB a
+    snapshot, which is the compressor's window) took 2.0 times as much
+    at 30 and 6.0 at 10, and twenty kills a sample in cgroups with
+    long names took 2.0 and 5.9 to 6.0 times, in the events' records and in
+    the snapshots alike. By arithmetic from those sizes, twenty kills
+    a sample fill the events' share of the default cap in about four
+    hours at 10, against about 23 at 60. The worst cases above are not
+    made worse: a snapshot too large to save anything between samples
+    costs the same at every setting, and rollups are no more frequent.
   - At the smallest cap the flood of the test above removes rollups
     once the machine's own take more than about 50 MiB (47.5 MiB lost
     none, 53.4 MiB lost 397): what must stay of each kind no longer

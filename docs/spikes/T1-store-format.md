@@ -472,8 +472,8 @@ which says little about ordinary running.
 
 2026-12-01: the maintainer said he was thinking of keeping both formats
 for now, until the power-loss case could be tested; that the project has
-to make sure no data is lost in an unclean stop; and that data per app
-will be needed.
+to make sure no data is lost in an unclean stop; and that the project
+would need data for each app.
 
 2026-12-05: the maintainer decided for segments: SQLite goes if it
 helps neither performance nor durability. That it helps neither is the
@@ -491,8 +491,11 @@ repository's history up to #8. A directory that holds a SQLite history,
 or the log one left behind, is still recognized, and refused.
 
 On unclean stops, the maintainer accepted what is lost by design at the
-default settings, up to about 70 seconds, and asked that how often history is written be
-adjustable, with a floor set by measurement (`TODO.md`).
+default settings, up to about 70 seconds, and asked that how often
+history is written be adjustable, with a test that sets its floor. That
+was built next (#10): `--write-every`, 10 to 60 seconds, with the
+measurement behind the floor in ADR 0003. This write-up describes the
+recorders as they were, writing once a minute.
 
 On data per app, the maintainer meant both: what a summary holds for
 each app, and one app's history over time. The second was looked at
