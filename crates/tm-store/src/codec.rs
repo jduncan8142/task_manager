@@ -87,15 +87,15 @@ pub fn decode_within<T: DeserializeOwned>(payload: &[u8], limit: u64) -> io::Res
 /// Hands `each` the items of a record one at a time, each still as text,
 /// so that beside the record as stored no more than one of them is held
 /// at once. Fails as [`decompress`] does, when it comes to what is wrong;
-/// the items before that have been handed over by then.
+/// the items before that have been handed over by then, and a record's
+/// checksum is at its end: [`check`] the record first where items of a
+/// damaged one must not be used.
 pub fn each_line(
     payload: &[u8],
     limit: u64,
     each: &mut dyn FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut decoder = zstd::stream::Decoder::new(payload).map_err(invalid)?;
-    decoder.window_log_max(MAX_WINDOW_LOG).map_err(invalid)?;
-    let mut text = io::BufReader::new(decoder.take(limit.saturating_add(1)));
+    let mut text = io::BufReader::new(decoder(payload)?.take(limit.saturating_add(1)));
     let (mut line, mut total) = (Vec::new(), 0u64);
     loop {
         line.clear();
@@ -114,6 +114,40 @@ pub fn each_line(
     }
 }
 
+/// Reads a record to its end and keeps none of it: fails as
+/// [`decompress`] does, which is how a damaged record is told from a
+/// whole one. Adds what it read of the text to `read_bytes`, also when
+/// it fails.
+pub fn check(payload: &[u8], limit: u64, read_bytes: &mut u64) -> io::Result<()> {
+    let mut text = decoder(payload)?.take(limit.saturating_add(1));
+    let mut part = vec![0u8; 64 << 10];
+    let mut total = 0u64;
+    loop {
+        let read = match text.read(&mut part) {
+            Ok(0) => return Ok(()),
+            Ok(read) => read as u64,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(invalid(error)),
+        };
+        total += read;
+        *read_bytes += read;
+        if total > limit {
+            return Err(invalid("record is larger than the decoding limit"));
+        }
+    }
+}
+
+/// A decoder of `payload` that refuses a window larger than is written
+/// here.
+fn decoder(payload: &[u8]) -> io::Result<zstd::stream::Decoder<'static, io::BufReader<&[u8]>>> {
+    // Whatever goes wrong with it, the cause is the record's content.
+    let mut decoder = zstd::stream::Decoder::new(payload).map_err(invalid)?;
+    // The writer's level uses a window of a few megabytes. A frame that
+    // asks for a far larger one was not written here.
+    decoder.window_log_max(MAX_WINDOW_LOG).map_err(invalid)?;
+    Ok(decoder)
+}
+
 /// The items of a decompressed record, each still as text.
 pub fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     text.split(|byte| *byte == b'\n')
@@ -127,13 +161,8 @@ pub fn parse<T: DeserializeOwned>(line: &[u8]) -> io::Result<T> {
 
 /// The text of a record, if it is no more than `limit` bytes.
 pub fn decompress(payload: &[u8], limit: u64) -> io::Result<Vec<u8>> {
-    // Whatever goes wrong here, the cause is the record's content.
     let mut text = Vec::new();
-    let mut decoder = zstd::stream::Decoder::new(payload).map_err(invalid)?;
-    // The writer's level uses a window of a few megabytes. A frame that
-    // asks for a far larger one was not written here.
-    decoder.window_log_max(MAX_WINDOW_LOG).map_err(invalid)?;
-    decoder
+    decoder(payload)?
         .take(limit.saturating_add(1))
         .read_to_end(&mut text)
         .map_err(invalid)?;
@@ -248,6 +277,42 @@ mod tests {
         let error = decode::<String>(&payload).unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        // Nor is it read an item at a time, or checked through.
+        let by_line = each_line(&payload, MAX_DECODED_BYTES, &mut |_| Ok(()));
+        assert_eq!(by_line.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let checked = check(&payload, MAX_DECODED_BYTES, &mut 0);
+        assert_eq!(checked.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_record_is_checked_through_without_being_kept() {
+        let payload = encode(&["one", "two"]).unwrap();
+        let text_len = decompress(&payload, MAX_DECODED_BYTES).unwrap().len() as u64;
+
+        let mut read_bytes = 5;
+        check(&payload, text_len, &mut read_bytes).unwrap();
+        assert_eq!(read_bytes, 5 + text_len);
+
+        // Over the limit, and what was read is still counted.
+        let mut read_bytes = 0;
+        let over = check(&payload, text_len - 1, &mut read_bytes);
+        assert_eq!(over.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(read_bytes, text_len);
+        // Each byte of the record changed in turn: the check fails, by
+        // the frame's own structure or by the checksum at its end, or
+        // the text is what it was (a bit of the frame's header that
+        // the text does not depend on).
+        let text = decompress(&payload, MAX_DECODED_BYTES).unwrap();
+        let mut found = 0;
+        for at in 0..payload.len() {
+            let mut damaged = payload.clone();
+            damaged[at] ^= 0x04;
+            match check(&damaged, MAX_DECODED_BYTES, &mut 0) {
+                Ok(()) => assert_eq!(decompress(&damaged, MAX_DECODED_BYTES).unwrap(), text),
+                Err(_) => found += 1,
+            }
+        }
+        assert!(found >= payload.len() - 4, "{found} of {}", payload.len());
     }
 
     #[test]

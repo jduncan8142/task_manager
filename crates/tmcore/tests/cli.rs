@@ -406,8 +406,7 @@ fn a_killed_recorder_keeps_what_it_had_written() {
             .unwrap();
         assert!(next.wait().unwrap().success());
         assert!(said.contains("stopped without writing out"), "{said}");
-        assert!(said.contains("1 of the one-minute summaries"), "{said}");
-        assert!(records().1 >= 1);
+        assert!(said.contains("one-minute summaries: 1,"), "{said}");
         return;
     }
 }

@@ -216,24 +216,29 @@ fn cut_line(cut: Cut, said: Cut, since_said: Option<Duration>) -> Option<String>
     })
 }
 
-/// What to say about what the store made again when it was opened: that
-/// an earlier run stopped without writing out, which nothing else says,
-/// and what could be made of what it left. Nothing after a stop that
-/// wrote everything.
+/// What to say about what the store made again when it was opened: what
+/// it found without a summary or its events and what it made of that,
+/// and separately whatever kept it from making all of it. Nothing after
+/// a stop that wrote everything.
 fn rebuilt_lines(rebuilt: &Rebuilt) -> Vec<String> {
     let mut lines = Vec::new();
     if rebuilt.rollups > 0 || rebuilt.events > 0 {
+        // What was found, and what leaves it so most often: a run
+        // stopped without writing out is not something the history says.
         lines.push(format!(
-            "tmcore: an earlier run stopped without writing out; made again from the \
-             snapshots it had written: {} of the one-minute summaries, {} of the records \
-             of events",
+            "tmcore: the newest snapshots in the history were without one-minute summaries \
+             or a record of their events, as a run that stopped without writing out leaves \
+             them; made from those snapshots, one-minute summaries: {}, records of events: {}",
             rebuilt.rollups, rebuilt.events
         ));
     }
     if let Some(why) = &rebuilt.failed {
+        // The reason can carry text out of a record that could not be
+        // read, which is not this program's.
         lines.push(format!(
-            "tmcore: not all of the newest history could be read to make missing \
-             summaries and events again ({why}); recording goes on"
+            "tmcore: not all of the missing summaries and events were made again ({}); \
+             recording goes on",
+            printable(why)
         ));
     }
     lines
@@ -499,10 +504,9 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines[0].contains("2 of the one-minute summaries"),
+            lines[0].contains("one-minute summaries: 2, records of events: 1"),
             "{lines:?}"
         );
-        assert!(lines[0].contains("1 of the records of events"), "{lines:?}");
 
         // What could not be read is said as well, with what was made.
         let lines = rebuilt_lines(&Rebuilt {
@@ -511,8 +515,15 @@ mod tests {
             failed: Some("a record is damaged".into()),
         });
         assert_eq!(lines.len(), 2);
-        assert!(lines[1].contains("a record is damaged"), "{lines:?}");
+        assert!(lines[1].contains("(a record is damaged)"), "{lines:?}");
         assert!(lines[1].contains("recording goes on"), "{lines:?}");
+        // A reason is printed as text and cannot steer the terminal.
+        let lines = rebuilt_lines(&Rebuilt {
+            rollups: 0,
+            events: 0,
+            failed: Some("unknown field `\u{1b}[2J`\n".into()),
+        });
+        assert!(lines[0].contains("`\\u{1b}[2J`\\n)"), "{lines:?}");
         let lines = rebuilt_lines(&Rebuilt {
             rollups: 0,
             events: 0,
