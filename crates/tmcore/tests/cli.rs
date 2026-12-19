@@ -501,7 +501,8 @@ fn only_one_recorder_may_use_a_state_directory() {
 
     let second = recorder(state.path()).wait_with_output().unwrap();
 
-    assert_eq!(second.status.code(), Some(1));
+    // A status of its own, which the shipped unit does not restart on.
+    assert_eq!(second.status.code(), Some(3));
     assert!(
         stderr(&second).contains("another recorder"),
         "{}",
@@ -526,4 +527,114 @@ fn asking_about_history_that_does_not_exist_fails_plainly() {
             stderr(&output)
         );
     }
+}
+
+/// Starts a recorder like [`recorder`], writing every ten seconds.
+fn recorder_writing_every_10(state: &Path) -> Child {
+    command()
+        .args([
+            "run",
+            "--interval",
+            "1",
+            "--write-every",
+            "10",
+            "--state-dir",
+        ])
+        .arg(state)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn said(child: &mut Child) -> String {
+    let mut said = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut said)
+        .unwrap();
+    said
+}
+
+#[test]
+fn a_recorder_that_cannot_write_carries_on_and_writes_again_once_it_can() {
+    let state = TempDir::new().unwrap();
+    let mut recording = recorder_writing_every_10(state.path());
+    std::thread::sleep(Duration::from_millis(1600));
+    // As in the test of the last minute above: as root, or with a file
+    // open already, there is nothing to see.
+    let full = state.path().join("history/full");
+    let untouched = std::fs::read_dir(&full).unwrap().count() == 0;
+    std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let blocked = std::fs::File::create(full.join("probe")).is_err();
+    // At least one stretch ends while it cannot be written.
+    std::thread::sleep(Duration::from_secs(12));
+    let running_while_blocked = recording.try_wait().unwrap().is_none();
+    std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // And at least one after.
+    std::thread::sleep(Duration::from_secs(12));
+
+    terminate(&recording);
+    let status = recording.wait().unwrap();
+    let said = said(&mut recording);
+
+    assert!(running_while_blocked, "{said}");
+    assert!(status.success(), "{status}: {said}");
+    if blocked && untouched {
+        assert!(said.contains("writing history failed"), "{said}");
+        assert!(said.contains("recording goes on"), "{said}");
+        assert!(said.contains("writing history works again"), "{said}");
+        let report = with_state(&["history"], state.path());
+        let report: serde_json::Value = serde_json::from_str(&stdout(&report)).unwrap();
+        assert!(report["full"]["records"].as_u64().unwrap() >= 1, "{said}");
+    }
+}
+
+#[test]
+fn a_recorder_whose_history_directory_goes_stops() {
+    let state = TempDir::new().unwrap();
+    let mut recording = recorder_writing_every_10(state.path());
+    std::thread::sleep(Duration::from_millis(1600));
+    let history = state.path().join("history");
+    let untouched = std::fs::read_dir(history.join("full")).unwrap().count() == 0;
+    std::fs::remove_dir_all(&history).unwrap();
+
+    // A stretch ends within ten seconds; its write finds nothing there.
+    let mut status = None;
+    for _ in 0..150 {
+        status = recording.try_wait().unwrap();
+        if status.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if status.is_none() {
+        terminate(&recording);
+    }
+    let status = status.unwrap_or_else(|| recording.wait().unwrap());
+    let said = said(&mut recording);
+
+    if untouched {
+        // Not refused: a unit starts it again, to make the directory anew.
+        assert_eq!(status.code(), Some(1), "{said}");
+        assert!(!history.exists(), "it is not made again by this recorder");
+    }
+}
+
+#[test]
+fn a_history_that_is_a_file_is_refused_with_a_status_of_its_own() {
+    let state = TempDir::new().unwrap();
+    let history = state.path().join("history");
+    std::fs::write(&history, b"mine").unwrap();
+
+    let output = with_state(&["run", "--interval", "1"], state.path());
+
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        stderr(&output).contains("is not a directory"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stderr(&output).contains("Usage:"), "{}", stderr(&output));
 }

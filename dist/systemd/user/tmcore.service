@@ -22,6 +22,9 @@ Documentation=https://github.com/jduncan8142/task_manager
 Type=exec
 ExecStart=%h/.local/bin/tmcore run
 Restart=on-failure
+# A mistake on the command line (2), or a history directory that is
+# refused or already in use (3), is not mended by starting again.
+RestartPreventExitStatus=2 3
 RestartSec=10
 
 # Stay out of the way of the work being observed.

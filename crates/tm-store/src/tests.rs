@@ -1565,7 +1565,7 @@ fn a_rollup_that_reaches_the_newest_snapshots_says_nothing_was_left_out() {
     assert_eq!(*opened.rebuilt(), Rebuilt::default());
     assert_eq!(reader(&dir).stats().unwrap().events.records, 0);
     let (appended, reads) = Noting::around(&mut opened, &dir);
-    opened.rebuild(REBUILD_AT_MOST_BYTES).unwrap();
+    rebuild(&mut opened, REBUILD_AT_MOST_BYTES).unwrap();
     assert_eq!((reads.get(), appended.borrow().len()), (0, 0));
 }
 
@@ -1873,7 +1873,7 @@ fn what_is_made_again_is_written_events_first() {
     }
     let (appended, _) = Noting::around(&mut opened, &dir);
 
-    opened.rebuild(REBUILD_AT_MOST_BYTES).unwrap();
+    rebuild(&mut opened, REBUILD_AT_MOST_BYTES).unwrap();
 
     // A stop between the two leaves the events without the rollup, which
     // the next start sees; the rollup without the events it would take
@@ -1975,7 +1975,7 @@ fn the_rollups_are_made_when_the_events_cannot_be_written() {
     Noting::refusing(&mut opened, &dir, Tier::Events);
     opened.rebuilt = Rebuilt::default();
 
-    let said = opened.rebuild(REBUILD_AT_MOST_BYTES);
+    let said = rebuild(&mut opened, REBUILD_AT_MOST_BYTES);
 
     // Each tier is written whether or not the other could be, and the
     // failure is said.
@@ -2010,6 +2010,42 @@ fn snapshots_written_after_the_clock_was_set_back_are_not_looked_for() {
     assert_eq!(before.full.records, 7);
 }
 
+/// What [`Store::rebuild`] says: nothing when all was made, and
+/// otherwise each reason, joined as [`Store::open`] joins them.
+fn rebuild(store: &mut Store, at_most_bytes: u64) -> Result<(), String> {
+    match store.rebuild(at_most_bytes) {
+        Ok(reasons) if reasons.is_empty() => Ok(()),
+        Ok(reasons) => Err(reasons
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[test]
+fn every_reason_a_start_could_not_make_everything_is_said() {
+    let dir = TempDir::new().unwrap();
+    let mut stopped = store(&dir);
+    for minute in 0..3 {
+        record_minute(&mut stopped, T0 + minute * 60 * SECOND);
+    }
+    stopped.flush().unwrap();
+    drop(stopped);
+    let mut opened = store(&dir);
+    break_tier(&dir, "rollup");
+    mend_tier(&dir, "rollup");
+    Noting::refusing(&mut opened, &dir, Tier::Rollup);
+    opened.rebuilt = Rebuilt::default();
+
+    // Its rollup cannot be written, and the other records are not read.
+    let said = rebuild(&mut opened, 1).unwrap_err();
+
+    assert!(said.contains("refused"), "{said}");
+    assert!(said.contains("more than 0 MiB"), "{said}");
+}
+
 /// How long the snapshots of a record of them are as text.
 fn text_bytes(payload: &[u8]) -> u64 {
     codec::decompress(payload, codec::MAX_DECODED_BYTES)
@@ -2041,7 +2077,7 @@ fn no_record_is_begun_once_as_much_text_as_allowed_has_been_read() {
         mend_tier(&dir, "rollup");
         opened.backend = open_backend(&history, true).unwrap();
         opened.rebuilt = Rebuilt::default();
-        let said = opened.rebuild(at_most_bytes);
+        let said = rebuild(&mut opened, at_most_bytes);
         (
             opened.rebuilt.rollups,
             said.map_err(|error| error.to_string()),
@@ -2098,7 +2134,7 @@ fn the_events_of_the_newest_record_are_not_made_again_when_it_was_not_read() {
     opened.rebuilt = Rebuilt::default();
 
     // Only the first of the two records is read.
-    assert!(opened.rebuild(1).is_err());
+    assert!(rebuild(&mut opened, 1).is_err());
 
     // It is not the newest, and only the newest can be without its
     // events: its own are not written as the newest's, whose snapshots
@@ -2131,7 +2167,7 @@ fn a_store_opened_after_a_stop_that_wrote_everything_makes_nothing() {
     // And it read no record to know: where the newest rollup and the
     // newest snapshots end is enough.
     let (appended, reads) = Noting::around(&mut opened, &dir);
-    opened.rebuild(REBUILD_AT_MOST_BYTES).unwrap();
+    rebuild(&mut opened, REBUILD_AT_MOST_BYTES).unwrap();
     assert_eq!((reads.get(), appended.borrow().len()), (0, 0));
 }
 
@@ -2934,9 +2970,28 @@ fn a_sqlite_history_is_refused_and_not_ignored() {
             assert!(!said.contains("another user"), "{said}");
             assert!(said.contains("is yours to delete"), "{said}");
         }
-        // Nothing was started beside it.
+        // Nothing was started beside it, not even the lock.
         assert!(!history.join("full").exists(), "{left:?}");
+        assert!(!history.join("lock").exists(), "{left:?}");
     }
+}
+
+#[test]
+fn a_history_that_is_a_file_is_refused_by_name_and_left_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let history = dir.path().join("history");
+    fs::write(&history, b"mine").unwrap();
+    fs::set_permissions(&history, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let error = Store::open(config(&dir)).err().unwrap();
+
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    let said = error.to_string();
+    assert!(said.contains("is not a directory"), "{said}");
+    assert!(said.contains(&history.display().to_string()), "{said}");
+    let mode = fs::metadata(&history).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o644);
 }
 
 #[test]

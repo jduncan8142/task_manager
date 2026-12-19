@@ -207,6 +207,9 @@ impl Store {
         // One of six, so it fits and is not zero.
         let write_every_ms = config.write_every.as_millis() as u64;
         private_dir(&config.dir)?;
+        // Before the lock is made, so that a directory refused for what
+        // it holds is left as it was found.
+        detect(&config.dir)?;
 
         let lock = OpenOptions::new()
             .write(true)
@@ -232,7 +235,6 @@ impl Store {
             },
         )?;
 
-        detect(&config.dir)?;
         let mut store = Self {
             backend: open_backend(&config.dir, true)?,
             config,
@@ -248,15 +250,26 @@ impl Store {
         // made again from the snapshots that were written. A history that
         // cannot be mended is still one that can be added to, so a
         // failure here is kept to be reported and is not this call's.
-        if let Err(error) = store.rebuild(REBUILD_AT_MOST_BYTES) {
-            // The reason can quote a record that could not be read, at
-            // any length: the start of it is enough to say.
-            let mut why = error.to_string();
-            if let Some((cut, _)) = why.char_indices().nth(REBUILD_FAILED_AT_MOST_CHARS) {
-                why.truncate(cut);
-                why.push_str("...");
-            }
-            store.rebuilt.failed = Some(why);
+        let reasons = match store.rebuild(REBUILD_AT_MOST_BYTES) {
+            Ok(reasons) => reasons,
+            Err(error) => vec![error],
+        };
+        if !reasons.is_empty() {
+            // A reason can quote a record that could not be read, at any
+            // length: the start of each is enough to say. Each is said,
+            // so that one going wrong does not hide another.
+            let why: Vec<String> = reasons
+                .iter()
+                .map(|error| {
+                    let mut why = error.to_string();
+                    if let Some((cut, _)) = why.char_indices().nth(REBUILD_FAILED_AT_MOST_CHARS) {
+                        why.truncate(cut);
+                        why.push_str("...");
+                    }
+                    why
+                })
+                .collect();
+            store.rebuilt.failed = Some(why.join("; "));
         }
         Ok(store)
     }
@@ -278,18 +291,20 @@ impl Store {
     /// far as the newest snapshots, and this reads nothing but where the
     /// two end. Otherwise it reads no further back than
     /// [`REBUILD_AT_MOST_MS`] and begins no record once it has read
-    /// `at_most_bytes` of text; what it then leaves undone it says in
-    /// its error, after writing what it made.
-    fn rebuild(&mut self, at_most_bytes: u64) -> io::Result<()> {
+    /// `at_most_bytes` of text; what it then leaves undone it returns,
+    /// one reason for each kind of thing that went wrong, after writing
+    /// what it made. An error is what stopped it before it could make
+    /// anything.
+    fn rebuild(&mut self, at_most_bytes: u64) -> io::Result<Vec<io::Error>> {
         let Some(newest) = self.backend.newest(Tier::Full)? else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         // The latest end of the rollups written last, not the end of the
         // one with the latest start: what this writes must be seen by the
         // next start whatever the times of a rollup before it say.
         let summarized = self.backend.latest_end(Tier::Rollup)?;
         if summarized.is_some_and(|end_ms| end_ms >= newest.1) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if newest.1 < newest.0 {
             // No recorder wrote that. Nothing made from it could be told
@@ -392,16 +407,16 @@ impl Store {
                 }
             }
         }
-        match unwritten.or(unread) {
-            Some(error) => Err(error),
-            None if left_unread => Err(io::Error::other(format!(
+        let mut reasons: Vec<io::Error> = unwritten.into_iter().chain(unread).collect();
+        if left_unread {
+            reasons.push(io::Error::other(format!(
                 "the snapshots without a summary are more than {} MiB as text; those after \
                  the first {} MiB were left as they are",
                 at_most_bytes >> 20,
                 read_bytes >> 20
-            ))),
-            None => Ok(()),
+            )));
         }
+        Ok(reasons)
     }
 
     /// Adds a snapshot. Snapshots and their events are written out when
@@ -1065,6 +1080,17 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     }
     if found.uid() != me {
         return Err(refuse(&dir, "belongs to another user"));
+    }
+    if !found.is_dir() {
+        // Said before anything is changed: a file of the user's own in
+        // its place keeps the mode it had.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is not a directory; history is not kept there",
+                dir.display()
+            ),
+        ));
     }
     // A directory that already existed keeps the mode it had.
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))

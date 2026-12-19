@@ -41,7 +41,11 @@ fn main() -> ExitCode {
             Ok(at_ms) => query_at(&args, at_ms),
             Err(message) => return usage_error(&message),
         },
-        Command::Run(args) => run(&args),
+        Command::Run(args) => match run(&args) {
+            Ok(()) => Ok(()),
+            Err(Ended::Refused(error)) => return refused(&error),
+            Err(Ended::Failed(error)) => Err(error),
+        },
         Command::Events(args) => {
             let now_ms = wall_ms();
             let end = |typed: &Option<String>, default: u64| match typed {
@@ -137,31 +141,100 @@ fn history(args: &HistoryArgs) -> io::Result<()> {
     print_json(&report, args.pretty)
 }
 
+/// Why `tmcore run` ended other than by being asked to.
+enum Ended {
+    /// The history could not be opened: the directory was refused, or
+    /// another recorder has it. Starting again changes nothing until
+    /// someone does something about it, so it has a status of its own.
+    Refused(io::Error),
+    /// Something went wrong while running.
+    Failed(io::Error),
+}
+
+/// How many samples in a row may fail before `tmcore run` gives up. One
+/// that fails now and then is passed over; one that never works again
+/// is better left to whoever reads why it stopped.
+const SAMPLE_FAILURES_AT_MOST: u32 = 10;
+
 /// Samples once per interval, recording and printing as asked, until a
 /// signal says to stop, the reader of the output goes away, or something
-/// fails. Whatever ends it, snapshots still buffered are written out.
-fn run(args: &RunArgs) -> io::Result<()> {
-    let mut store = args.store.as_ref().map(open_store).transpose()?;
+/// fails that will not mend. Whatever ends it, snapshots still buffered
+/// are written out.
+///
+/// A sample that fails is passed over, and so is a write: a full disk,
+/// or a run out of file descriptors, loses what could not be written
+/// and recording goes on, to write again once it can. Both are said on
+/// standard error, at most once a minute, and so is their mending. What
+/// ends it: as many failed samples in a row as
+/// [`SAMPLE_FAILURES_AT_MOST`], and a history directory that has gone.
+fn run(args: &RunArgs) -> Result<(), Ended> {
+    let mut store = args
+        .store
+        .as_ref()
+        .map(open_store)
+        .transpose()
+        .map_err(|error| match error.kind() {
+            // What Store::open refuses before it records anything.
+            io::ErrorKind::PermissionDenied
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::Unsupported
+            | io::ErrorKind::WouldBlock => Ended::Refused(error),
+            _ => Ended::Failed(error),
+        })?;
+    let reports = Reports::start();
     for line in store
         .iter()
         .flat_map(|store| rebuilt_lines(store.rebuilt()))
     {
-        // Recording goes on whether or not anyone reads standard error.
-        let _ = writeln!(io::stderr(), "{line}");
+        reports.say(line);
     }
-    let stop = stop_signal()?;
+    let stop = stop_signal().map_err(Ended::Failed)?;
     let mut probe = Probe::new(args.redact);
     let mut due = Instant::now();
     // Snapshots too large to keep whole, as last reported, and when.
     let mut said = (Cut::default(), None::<Instant>);
     // History removed for its size, as last reported, and when.
     let mut said_removed = (Removed::default(), None::<Instant>);
+    let mut sampling = Failing::new("taking a sample");
+    let mut writing = Failing::new("writing history");
     let outcome = loop {
-        if let Err(error) = sample_once(&mut probe, store.as_mut(), args.jsonl) {
-            break Err(error);
+        let snapshot = match probe.sample() {
+            Ok(snapshot) => {
+                sampling.worked(&reports);
+                snapshot
+            }
+            Err(error) => {
+                sampling.failed(&error, &reports);
+                if sampling.in_a_row >= SAMPLE_FAILURES_AT_MOST {
+                    break Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "{SAMPLE_FAILURES_AT_MOST} samples in a row failed, the last with: {error}"
+                        ),
+                    ));
+                }
+                None
+            }
+        };
+        if let Some(snapshot) = snapshot {
+            if args.jsonl
+                && let Err(error) = print_jsonl(&snapshot)
+            {
+                break Err(error);
+            }
+            if let Some(store) = store.as_mut() {
+                match store.record(snapshot) {
+                    Ok(()) => writing.worked(&reports),
+                    // The directory has gone: nothing will be written
+                    // until someone makes it again, and a recorder that
+                    // makes it again would be one that kept no lock.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => break Err(error),
+                    Err(error) => writing.failed(&error, &reports),
+                }
+            }
         }
-        report_cut(store.as_ref(), &mut said, false);
-        report_removed(store.as_ref(), &mut said_removed, false);
+        report_cut(store.as_ref(), &mut said, false, &reports);
+        report_removed(store.as_ref(), &mut said_removed, false, &reports);
         due += args.interval;
         let wait = due
             .checked_duration_since(Instant::now())
@@ -178,9 +251,134 @@ fn run(args: &RunArgs) -> io::Result<()> {
     };
     let flushed = store.as_mut().map_or(Ok(()), Store::flush);
     // What was cut since the last report is said before leaving.
-    report_cut(store.as_ref(), &mut said, true);
-    report_removed(store.as_ref(), &mut said_removed, true);
-    outcome.and(flushed)
+    report_cut(store.as_ref(), &mut said, true, &reports);
+    report_removed(store.as_ref(), &mut said_removed, true, &reports);
+    reports.finish();
+    outcome.and(flushed).map_err(Ended::Failed)
+}
+
+/// How often at most `tmcore run` says that something keeps failing.
+const FAILED_REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// One kind of thing that can fail while recording, and what has been
+/// said of it.
+struct Failing {
+    what: &'static str,
+    /// Failures since it last worked.
+    in_a_row: u32,
+    /// Failures since the recorder started.
+    total: u64,
+    /// When a failure was last said, if one of this run of them was.
+    said_at: Option<Instant>,
+}
+
+impl Failing {
+    fn new(what: &'static str) -> Self {
+        Self {
+            what,
+            in_a_row: 0,
+            total: 0,
+            said_at: None,
+        }
+    }
+
+    fn failed(&mut self, error: &io::Error, reports: &Reports) {
+        self.in_a_row = self.in_a_row.saturating_add(1);
+        self.total += 1;
+        if let Some(line) = failed_line(
+            self.what,
+            error,
+            self.total,
+            self.said_at.map(|at| at.elapsed()),
+        ) {
+            reports.say(line);
+            self.said_at = Some(Instant::now());
+        }
+    }
+
+    fn worked(&mut self, reports: &Reports) {
+        // Its mending is said if its failing was, so that a reader of the
+        // log knows where the gap ends.
+        if self.said_at.take().is_some() {
+            reports.say(format!(
+                "tmcore: {} works again, after {} failure(s) in a row",
+                self.what, self.in_a_row
+            ));
+        }
+        self.in_a_row = 0;
+    }
+}
+
+/// What to say about a failure, if anything: nothing when one of the same
+/// kind was said less than a minute ago.
+fn failed_line(
+    what: &str,
+    error: &io::Error,
+    total: u64,
+    since_said: Option<Duration>,
+) -> Option<String> {
+    let quiet = since_said.is_some_and(|since| since < FAILED_REPORT_EVERY);
+    (!quiet).then(|| {
+        format!(
+            "tmcore: {what} failed ({}); {total} such failure(s) since the start; \
+             recording goes on",
+            printable(&error.to_string())
+        )
+    })
+}
+
+/// How many reports may wait for standard error before more are dropped.
+const REPORTS_QUEUED_AT_MOST: usize = 64;
+
+/// Writes reports to standard error from a thread of its own, so that a
+/// standard error nobody reads (a pipe left open, say) cannot stop the
+/// recorder: once enough are waiting, more are dropped and counted, and
+/// the count is said with the next one that fits.
+struct Reports {
+    queue: mpsc::SyncSender<String>,
+    done: mpsc::Receiver<()>,
+    dropped: std::cell::Cell<u64>,
+}
+
+impl Reports {
+    fn start() -> Self {
+        let (queue, waiting) = mpsc::sync_channel::<String>(REPORTS_QUEUED_AT_MOST);
+        let (finished, done) = mpsc::channel();
+        thread::spawn(move || {
+            for line in waiting {
+                // Recording goes on whether or not anyone reads standard
+                // error.
+                let _ = writeln!(io::stderr(), "{line}");
+            }
+            let _ = finished.send(());
+        });
+        Self {
+            queue,
+            done,
+            dropped: std::cell::Cell::new(0),
+        }
+    }
+
+    fn say(&self, line: String) {
+        let line = match self.dropped.get() {
+            0 => line,
+            dropped => format!(
+                "tmcore: {dropped} report(s) were dropped, as standard error was not being read\n{line}"
+            ),
+        };
+        match self.queue.try_send(line) {
+            Ok(()) => self.dropped.set(0),
+            Err(_) => self.dropped.set(self.dropped.get() + 1),
+        }
+    }
+
+    /// Lets what is waiting be written, for a second at most: a standard
+    /// error that is not being read must not hold up the exit either.
+    fn finish(self) {
+        let Self { queue, done, .. } = self;
+        drop(queue);
+        let _ = done.recv_timeout(Duration::from_secs(1));
+    }
 }
 
 /// How often at most `tmcore run` says that snapshots were cut.
@@ -191,14 +389,18 @@ const CUT_REPORT_EVERY: Duration = Duration::from_secs(60);
 /// if the counts have risen since. A stored snapshot that lacks its text
 /// says so itself; one that was not kept at all would otherwise look like
 /// data that has aged out.
-fn report_cut(store: Option<&Store>, said: &mut (Cut, Option<Instant>), last: bool) {
+fn report_cut(
+    store: Option<&Store>,
+    said: &mut (Cut, Option<Instant>),
+    last: bool,
+    reports: &Reports,
+) {
     let Some(cut) = store.map(Store::snapshots_cut) else {
         return;
     };
     let since_said = said.1.filter(|_| !last).map(|at| at.elapsed());
     if let Some(line) = cut_line(cut, said.0, since_said) {
-        // Recording goes on whether or not anyone reads standard error.
-        let _ = writeln!(io::stderr(), "{line}");
+        reports.say(line);
         *said = (cut, Some(Instant::now()));
     }
 }
@@ -253,14 +455,18 @@ const REMOVED_REPORT_EVERY: Duration = Duration::from_secs(3600);
 /// and not its age: at most once an hour while recording, and once more
 /// at the end (`last`) if the amounts have risen since. Nothing in the
 /// history itself says so; its oldest record just moves.
-fn report_removed(store: Option<&Store>, said: &mut (Removed, Option<Instant>), last: bool) {
+fn report_removed(
+    store: Option<&Store>,
+    said: &mut (Removed, Option<Instant>),
+    last: bool,
+    reports: &Reports,
+) {
     let Some(removed) = store.map(Store::removed_for_size) else {
         return;
     };
     let since_said = said.1.filter(|_| !last).map(|at| at.elapsed());
     if let Some(line) = removed_line(removed, said.0, since_said) {
-        // Recording goes on whether or not anyone reads standard error.
-        let _ = writeln!(io::stderr(), "{line}");
+        reports.say(line);
         *said = (removed, Some(Instant::now()));
     }
 }
@@ -293,22 +499,14 @@ fn amount(bytes: u64) -> String {
     }
 }
 
-fn sample_once(probe: &mut Probe, store: Option<&mut Store>, jsonl: bool) -> io::Result<()> {
-    let Some(snapshot) = probe.sample()? else {
-        return Ok(());
-    };
-    if jsonl {
-        let json = serde_json::to_string(&snapshot).map_err(io::Error::other)?;
-        let mut line = terminal_safe(json);
-        line.push('\n');
-        let mut out = io::stdout().lock();
-        out.write_all(line.as_bytes())?;
-        out.flush()?;
-    }
-    match store {
-        Some(store) => store.record(snapshot),
-        None => Ok(()),
-    }
+/// Prints a snapshot as one line of JSON.
+fn print_jsonl(snapshot: &Snapshot) -> io::Result<()> {
+    let json = serde_json::to_string(snapshot).map_err(io::Error::other)?;
+    let mut line = terminal_safe(json);
+    line.push('\n');
+    let mut out = io::stdout().lock();
+    out.write_all(line.as_bytes())?;
+    out.flush()
 }
 
 fn open_store(args: &StoreArgs) -> io::Result<Store> {
@@ -458,6 +656,18 @@ fn terminal_safe(json: String) -> String {
     safe
 }
 
+/// The exit status of a recorder that could not open its history: the
+/// directory was refused or another recorder has it. The shipped unit
+/// names it, and 2, in `RestartPreventExitStatus=`: starting again would
+/// meet the same.
+const REFUSED: u8 = 3;
+
+/// Reports a history that could not be opened for recording.
+fn refused(error: &io::Error) -> ExitCode {
+    let _ = writeln!(io::stderr(), "tmcore: {}", printable(&error.to_string()));
+    ExitCode::from(REFUSED)
+}
+
 /// Reports a command-line mistake. Exit status 2, like most Unix tools.
 fn usage_error(message: &str) -> ExitCode {
     // stderr may be closed; there is nowhere left to report that.
@@ -586,6 +796,88 @@ mod tests {
         assert_eq!(amount((1 << 20) - 1024), "1023 KiB");
         assert_eq!(amount((1 << 20) - 1), "1.0 MiB");
         assert_eq!(amount(1), "1 KiB");
+    }
+
+    /// Reports that queue up to `room` lines with nothing writing them,
+    /// and the end the test reads them from.
+    fn unread_reports(room: usize) -> (Reports, mpsc::Receiver<String>) {
+        let (queue, waiting) = mpsc::sync_channel(room);
+        let (_finished, done) = mpsc::channel();
+        let reports = Reports {
+            queue,
+            done,
+            dropped: std::cell::Cell::new(0),
+        };
+        (reports, waiting)
+    }
+
+    #[test]
+    fn failures_are_said_at_most_once_a_minute_and_their_mending_once() {
+        let (reports, waiting) = unread_reports(16);
+        let mut writing = Failing::new("writing history");
+        let full = io::Error::other("No space left on device");
+
+        writing.failed(&full, &reports);
+        writing.failed(&full, &reports);
+        writing.worked(&reports);
+        writing.worked(&reports);
+
+        let said: Vec<String> = waiting.try_iter().collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said[0].contains("writing history failed (No space left on device)"),
+            "{said:?}"
+        );
+        assert!(
+            said[0].contains("1 such failure(s) since the start"),
+            "{said:?}"
+        );
+        assert!(said[0].contains("recording goes on"), "{said:?}");
+        assert!(
+            said[1].contains("works again, after 2 failure(s) in a row"),
+            "{said:?}"
+        );
+        assert_eq!((writing.in_a_row, writing.total), (0, 2));
+
+        // A failure that was not said has no mending to say.
+        let mut sampling = Failing::new("taking a sample");
+        sampling.worked(&reports);
+        assert_eq!(waiting.try_iter().count(), 0);
+
+        // Within the minute, quiet; after it, the running total.
+        let minute = Duration::from_secs(60);
+        assert_eq!(
+            failed_line("x", &full, 3, Some(minute - Duration::from_millis(1))),
+            None
+        );
+        let line = failed_line("x", &full, 3, Some(minute)).unwrap();
+        assert!(line.contains("3 such failure(s)"), "{line}");
+        // The reason cannot steer the terminal.
+        let line = failed_line("x", &io::Error::other("\u{1b}[2J"), 1, None).unwrap();
+        assert!(line.contains("\\u{1b}[2J"), "{line}");
+    }
+
+    #[test]
+    fn reports_nobody_reads_are_dropped_and_counted_and_never_wait() {
+        let (reports, waiting) = unread_reports(2);
+
+        for n in 0..5 {
+            reports.say(format!("report {n}"));
+        }
+        // Two fit; three were dropped, without waiting for room.
+        assert_eq!(reports.dropped.get(), 3);
+        assert_eq!(waiting.recv().unwrap(), "report 0");
+        assert_eq!(waiting.recv().unwrap(), "report 1");
+
+        // The next that fits says how many went before it.
+        reports.say("report 5".into());
+        let line = waiting.recv().unwrap();
+        assert!(
+            line.starts_with("tmcore: 3 report(s) were dropped"),
+            "{line}"
+        );
+        assert!(line.ends_with("\nreport 5"), "{line}");
+        assert_eq!(reports.dropped.get(), 0);
     }
 
     #[test]

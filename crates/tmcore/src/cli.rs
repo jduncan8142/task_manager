@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn the_history_has_one_format_and_no_option_to_choose_it() {
         let error = parse_args(&["run", "--backend", "segments"]).unwrap_err();
-        assert!(error.contains("--backend"), "{error}");
+        assert!(error.contains("invalid option '--backend'"), "{error}");
     }
 
     #[test]
