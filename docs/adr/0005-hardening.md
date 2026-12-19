@@ -54,8 +54,11 @@ choices in it are the author's unless said otherwise.
      count is said with the next report that fits and at the end. The
      end waits at most a second for the queue.
 2. **`Store::record` accepts only what `tmcore`'s sampler can make.** It
-   requires a `proc` collector, keeps the number of collectors below the
-   limit a reader accepts, and bounds the reason it repeats. Today
+   requires a `proc` collector, keeps the number of collectors within the
+   limit a reader accepts, and bounds the reason it repeats. The
+   maintainer's words were "below the 64-status limit"; the author reads
+   that as at most 64, since with `proc` required no status is added to
+   make a 65th, which was what went wrong. Today
    nothing reaches it but the sampler; behind a socket the store is a
    boundary.
 3. **What another local user can make the history lose: cheap caps now,
@@ -81,7 +84,10 @@ choices in it are the author's unless said otherwise.
   snapshot without a `proc` collector or with more than 64 collectors,
   and repeats at most 512 characters (the author's number) of what the
   `proc` collector said before a cut. A record larger than its kind
-  allows is handed to readers unread and counted as damaged. A new
+  allows is handed to readers unread and counted as damaged where
+  damage is counted (`tmcore events`; at a start, a reason of its own);
+  `tmcore query --at` still passes over one, to an older snapshot or a
+  rollup, without saying so. A new
   segment file's directory is synced when the file is made, so its
   name does not rest on ext4 committing it with the file's data.
 - A full disk no longer restarts the recorder every ten seconds. What is
@@ -100,8 +106,9 @@ choices in it are the author's unless said otherwise.
 - A start that cannot make again all that a stop left out says the
   first reason of each kind (reading, writing, and the limit on what it
   reads), not only the first of all.
-- Not tested: the stop after ten failed samples (no test makes the
-  sampler fail); a full disk as such (the tests make writing fail by
+- Not tested: the sync of a new segment file's directory, and that a run
+  that lost its lock writes nothing at the end (#14); the stop after ten
+  failed samples (no test makes the sampler fail); a full disk as such (the tests make writing fail by
   taking away the permission to write); the second's wait at the end.
   The tests of a failed write need a user other than root, and pass
   without checking it as root.

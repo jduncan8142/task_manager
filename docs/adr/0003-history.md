@@ -93,7 +93,8 @@ on-disk format to a spike.
    snapshot made by hand. A reader takes one record into memory at a time,
    and does not take what no writer here produces. It passes over a record
    of more than 64 MiB of snapshots, 4 MiB of a summary or 16 MiB of events
-   as stored (without, so far, counting it as damaged). It refuses one that
+   as stored (since #14 counted as damaged where damage is counted,
+   which is by `tmcore events`; ADR [0005](0005-hardening.md)). It refuses one that
    decompresses to more than 64 MiB, 4 MiB and 32 MiB; a compression window
    over 16 MiB (this writer's is 2 MiB); a single event longer than 64 KiB;
    and a list longer than the schema's types accept: in a snapshot 65,536

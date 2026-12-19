@@ -267,16 +267,17 @@ impl Segments {
             None => group_end - Self::span_ms(tier),
         };
         let path = self.path(tier, name);
-        // One writer: what is not there now is made by the open below.
-        let new = matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound);
         let file = OpenOptions::new()
             .append(true)
             .create(true)
             .mode(0o600)
             .custom_flags(crate::NOFOLLOW)
             .open(&path)?;
-        crate::ours_alone(&file.metadata()?, &path)?;
-        if new {
+        let found = file.metadata()?;
+        crate::ours_alone(&found, &path)?;
+        // Empty: just made, or made by an earlier try whose sync of the
+        // directory failed. Syncing again costs one call an hour.
+        if found.len() == 0 {
             // The new name is synced with its directory, before any record
             // in it is said to be written: syncing the file alone keeps
             // its name only on filesystems that commit the two together,

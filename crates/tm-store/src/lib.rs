@@ -381,6 +381,16 @@ impl Store {
                 let whole =
                     codec::check(&record.payload, codec::MAX_DECODED_BYTES, &mut read_bytes);
                 if let Err(error) = whole {
+                    // A record larger than its tier allows comes unread
+                    // (see Backend::range), which says nothing of damage.
+                    let error = if record.payload.is_empty() {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "a record of snapshots is larger than a record may be",
+                        )
+                    } else {
+                        error
+                    };
                     unread.get_or_insert(error);
                     return Ok(true);
                 }
