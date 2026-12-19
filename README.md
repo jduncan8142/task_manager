@@ -131,6 +131,15 @@ systemctl --user daemon-reload
 systemctl --user enable --now tmcore
 ```
 
+A recorder that cannot take a sample or write its history says so on
+standard error, about once a minute while it lasts, and carries on: a
+full disk loses what could not be written, and writing starts again once
+there is room, which it also says. It stops after ten failed samples in
+a row, or if its history directory or its lock file goes. It exits with
+status 2 for a mistake on the command line and 3 for a history directory
+it refuses or that another recorder is using; the unit does not restart
+it for either, since starting again would meet the same.
+
 History is kept in append-only segment files. SQLite was tried beside
 them and removed: as built and measured it helped neither speed nor
 what survives a power cut
