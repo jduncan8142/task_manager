@@ -1021,22 +1021,29 @@ impl Reader {
     }
 
     /// The last snapshot of a record taken at or before `at_ms`. Only that
-    /// one is read in full; of the others, only when they were taken.
+    /// one is read in full; of the others, only when they were taken. The
+    /// record is read a snapshot at a time, and of its text only the one
+    /// found so far is kept: not the whole of it, which can be 60 MiB.
+    /// Nothing is made of it before the record has been read to its end
+    /// and checksum.
     fn latest_snapshot(payload: &[u8], at_ms: u64) -> io::Result<Option<Snapshot>> {
         #[derive(serde::Deserialize)]
         struct Taken {
             taken_at_ms: u64,
         }
-        let text = codec::decompress(payload, codec::MAX_DECODED_BYTES)?;
-        let mut latest: Option<(u64, &[u8])> = None;
-        for line in codec::lines(&text) {
+        let mut latest: Option<(u64, Vec<u8>)> = None;
+        codec::each_line_owned(payload, codec::MAX_DECODED_BYTES, &mut |line| {
             let Taken { taken_at_ms } = codec::parse(line)?;
-            let later = latest.is_none_or(|(found, _)| taken_at_ms >= found);
+            let later = latest
+                .as_ref()
+                .is_none_or(|(found, _)| taken_at_ms >= *found);
             if taken_at_ms <= at_ms && later {
-                latest = Some((taken_at_ms, line));
+                // Taken, not copied.
+                latest = Some((taken_at_ms, std::mem::take(line)));
             }
-        }
-        latest.map(|(_, line)| codec::parse(line)).transpose()
+            Ok(())
+        })?;
+        latest.map(|(_, line)| codec::parse(&line)).transpose()
     }
 
     /// Events that happened in `from_ms..=to_ms`. A damaged record is left

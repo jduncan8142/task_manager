@@ -142,6 +142,18 @@ choices in it are the author's unless said otherwise.
     for each owner across its segments and remove the oldest of the one
     over its share, which is not cheap; the bound per sample is. It is
     left for later.
+- For decision 4, #16 makes the reading side cheaper before it moves
+  out of the recorder: every JSON answer is written as it is made, with
+  terminal-steering characters escaped as it goes, rather than built
+  whole first, and `query --at` reads a record a snapshot at a time,
+  keeping only the one it answers with rather than the whole text. On
+  one record of two 28 MiB snapshots, measured once in the sandbox, its
+  peak went from 121 to 95 MiB; what is left is mostly the snapshot as
+  text and as read, together while it is read. `tmcore events` still
+  holds the events of its period (up to its 64 MiB budget) to sort
+  them. The lower limit on decompressed snapshots the triage named was
+  not taken: it would refuse records the recorder writes (up to 60 MiB
+  of text).
 - Whether an error at the start is a refusal is said by the store,
   which marks those it makes on purpose. Errors it makes from the
   system's (a failed look for SQLite files, with its path added) are
