@@ -16,8 +16,15 @@ use tm_collect::{HostFacts, LocalFs, Options, Sampler, Source};
 use tm_schema::Mode;
 
 /// Runs `work` until it returns, with four threads starting processes
-/// that exit at once. Returns how many were started.
+/// that exit at once. Returns how many were started. The threads stop
+/// when `work` panics, too: else the failing test would never end.
 fn with_churn(work: impl FnOnce()) -> u64 {
+    struct Stops<'a>(&'a AtomicBool);
+    impl Drop for Stops<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     let stop = AtomicBool::new(false);
     let started = AtomicU64::new(0);
     std::thread::scope(|scope| {
@@ -32,8 +39,8 @@ fn with_churn(work: impl FnOnce()) -> u64 {
                 }
             });
         }
+        let _stops = Stops(&stop);
         work();
-        stop.store(true, Ordering::Relaxed);
     });
     started.into_inner()
 }

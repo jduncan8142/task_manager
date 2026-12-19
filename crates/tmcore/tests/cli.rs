@@ -168,14 +168,62 @@ fn run_streams_one_snapshot_per_line_until_the_reader_leaves() {
     assert!(status.success(), "a closed pipe is a clean exit: {status}");
 }
 
-/// Starts a recorder writing below `state`, sampling every second.
-fn recorder(state: &Path) -> Child {
-    command()
+/// A recorder writing below `state`, sampling every second, not started.
+fn recorder_command(state: &Path) -> Command {
+    let mut recorder = command();
+    recorder
         .args(["run", "--interval", "1", "--state-dir"])
         .arg(state)
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    recorder
+}
+
+/// Starts a recorder writing below `state`, sampling every second, and
+/// waits until it is ready (see [`ready`]).
+fn recorder(state: &Path) -> Child {
+    ready(recorder_command(state))
+}
+
+/// How long a recorder may take to be ready before the test fails.
+const READY_WITHIN: Duration = Duration::from_secs(30);
+
+/// Starts `recorder`, printing its snapshots as well, and returns once
+/// it has printed two: its stop signals are set up by the first, and the
+/// first snapshot has been taken in by its history before the second is
+/// printed. A machine of any speed is ready by then, where a fixed wait
+/// guessed at it. What it prints after that is read and passed over, so
+/// that a full pipe never holds it up.
+fn ready(mut recorder: Command) -> Child {
+    let mut child = recorder
+        .arg("--jsonl")
+        .stdout(Stdio::piped())
         .spawn()
-        .unwrap()
+        .unwrap();
+    let printed = BufReader::new(child.stdout.take().unwrap());
+    let (lines, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in printed.split(b'\n') {
+            if line.is_err() {
+                return;
+            }
+            // Nobody listens once it is ready: reading goes on all the same.
+            let _ = lines.send(());
+        }
+    });
+    let began = std::time::Instant::now();
+    for _ in 0..2 {
+        let left = READY_WITHIN.saturating_sub(began.elapsed());
+        if seen.recv_timeout(left).is_err() {
+            let _ = child.kill();
+            let status = child.wait().unwrap();
+            let mut said = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut said);
+            }
+            panic!("the recorder was not ready within {READY_WITHIN:?} ({status}): {said}");
+        }
+    }
+    child
 }
 
 /// Asks a running tmcore to stop, as `systemctl stop` or Ctrl-C would.
@@ -200,7 +248,6 @@ fn with_state<S: AsRef<OsStr>>(args: &[S], state: &Path) -> Output {
 fn run_records_history_that_survives_a_stop_and_can_be_queried() {
     let state = TempDir::new().unwrap();
     let mut recording = recorder(state.path());
-    std::thread::sleep(Duration::from_millis(2600));
     terminate(&recording);
     let status = recording.wait().unwrap();
     assert!(status.success(), "a stop signal is a clean exit: {status}");
@@ -295,13 +342,12 @@ fn a_recorder_says_when_its_size_limit_removes_history() {
         assert_eq!(store.removed_for_size(), tm_store::Removed::default());
     }
 
-    let recording = command()
+    let mut recording = command();
+    recording
         .args(["run", "--interval", "1", "--max-mb", "64", "--state-dir"])
         .arg(state.path())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(1600));
+        .stderr(Stdio::piped());
+    let recording = ready(recording);
     terminate(&recording);
     let output = recording.wait_with_output().unwrap();
 
@@ -396,7 +442,6 @@ fn a_killed_recorder_keeps_what_it_had_written() {
         // The next recorder makes the summary of what the killed one had
         // written, and says that it did.
         let mut next = recorder(state.path());
-        std::thread::sleep(Duration::from_millis(1500));
         terminate(&next);
         let mut said = String::new();
         next.stderr
@@ -416,7 +461,6 @@ fn a_closed_terminal_or_a_quit_also_writes_out_the_unfinished_minute() {
     for signal in ["-HUP", "-QUIT"] {
         let state = TempDir::new().unwrap();
         let mut recording = recorder(state.path());
-        std::thread::sleep(Duration::from_millis(1600));
         let sent = Command::new("kill")
             .args([signal, &recording.id().to_string()])
             .status()
@@ -436,7 +480,6 @@ fn a_closed_terminal_or_a_quit_also_writes_out_the_unfinished_minute() {
 fn a_recorder_that_cannot_write_out_its_last_minute_does_not_exit_cleanly() {
     let state = TempDir::new().unwrap();
     let mut recording = recorder(state.path());
-    std::thread::sleep(Duration::from_millis(1600));
     // Snapshots can no longer be written. As root that stops nothing, and
     // if a minute happened to end in the meantime the file is open
     // already: in both cases there is nothing to see.
@@ -468,7 +511,6 @@ fn a_recorder_that_cannot_write_out_its_last_minute_does_not_exit_cleanly() {
 fn damaged_event_records_are_reported_after_the_readable_ones() {
     let state = TempDir::new().unwrap();
     let mut recording = recorder(state.path());
-    std::thread::sleep(Duration::from_millis(1600));
     terminate(&recording);
     assert!(recording.wait().unwrap().success());
     // A record that is no record at all: a valid frame around garbage.
@@ -497,9 +539,8 @@ fn damaged_event_records_are_reported_after_the_readable_ones() {
 fn only_one_recorder_may_use_a_state_directory() {
     let state = TempDir::new().unwrap();
     let mut first = recorder(state.path());
-    std::thread::sleep(Duration::from_millis(500));
 
-    let second = recorder(state.path()).wait_with_output().unwrap();
+    let second = recorder_command(state.path()).output().unwrap();
 
     // A status of its own, which the shipped unit does not restart on.
     assert_eq!(second.status.code(), Some(3));
@@ -531,19 +572,9 @@ fn asking_about_history_that_does_not_exist_fails_plainly() {
 
 /// Starts a recorder like [`recorder`], writing every ten seconds.
 fn recorder_writing_every_10(state: &Path) -> Child {
-    command()
-        .args([
-            "run",
-            "--interval",
-            "1",
-            "--write-every",
-            "10",
-            "--state-dir",
-        ])
-        .arg(state)
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+    let mut recorder = recorder_command(state);
+    recorder.args(["--write-every", "10"]);
+    ready(recorder)
 }
 
 fn said(child: &mut Child) -> String {
@@ -561,7 +592,6 @@ fn said(child: &mut Child) -> String {
 fn a_recorder_that_cannot_write_carries_on_and_writes_again_once_it_can() {
     let state = TempDir::new().unwrap();
     let mut recording = recorder_writing_every_10(state.path());
-    std::thread::sleep(Duration::from_millis(1600));
     // As in the test of the last minute above: as root, or with a file
     // open already, there is nothing to see.
     let full = state.path().join("history/full");
@@ -610,7 +640,6 @@ fn a_recorder_that_cannot_write_carries_on_and_writes_again_once_it_can() {
 fn a_recorder_whose_history_directory_goes_stops() {
     let state = TempDir::new().unwrap();
     let mut recording = recorder_writing_every_10(state.path());
-    std::thread::sleep(Duration::from_millis(1600));
     let history = state.path().join("history");
     let untouched = std::fs::read_dir(history.join("full")).unwrap().count() == 0;
     std::fs::remove_dir_all(&history).unwrap();
@@ -647,7 +676,6 @@ fn exit_within(child: &mut Child, limit: Duration) -> Option<std::process::ExitS
 fn a_recorder_whose_lock_is_removed_stops() {
     let state = TempDir::new().unwrap();
     let mut recording = recorder_writing_every_10(state.path());
-    std::thread::sleep(Duration::from_millis(1600));
     std::fs::remove_file(state.path().join("history/lock")).unwrap();
 
     // Seen at the next write, within ten seconds.
