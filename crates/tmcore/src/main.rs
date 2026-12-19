@@ -556,12 +556,7 @@ fn amount(bytes: u64) -> String {
 
 /// Prints a snapshot as one line of JSON.
 fn print_jsonl(snapshot: &Snapshot) -> io::Result<()> {
-    let json = serde_json::to_string(snapshot).map_err(io::Error::other)?;
-    let mut line = terminal_safe(json);
-    line.push('\n');
-    let mut out = io::stdout().lock();
-    out.write_all(line.as_bytes())?;
-    out.flush()
+    print_json(snapshot, false)
 }
 
 fn open_store(args: &StoreArgs) -> io::Result<Store> {
@@ -640,13 +635,93 @@ fn wall_ms() -> u64 {
     })
 }
 
+/// Prints a value as JSON and a newline, written out as it is made: the
+/// whole of it is never held as text, which for a snapshot from history
+/// can be tens of megabytes beside the snapshot itself.
 fn print_json(value: &impl Serialize, pretty: bool) -> io::Result<()> {
-    let json = if pretty {
-        serde_json::to_string_pretty(value)
+    let mut out = TerminalSafe::new(io::BufWriter::new(io::stdout().lock()));
+    let written = if pretty {
+        serde_json::to_writer_pretty(&mut out, value)
     } else {
-        serde_json::to_string(value)
+        serde_json::to_writer(&mut out, value)
     };
-    print_line(&terminal_safe(json.map_err(io::Error::other)?))
+    // A closed pipe is still a closed pipe once serde_json has wrapped it.
+    written.map_err(|error| match error.io_error_kind() {
+        Some(kind) => io::Error::new(kind, error),
+        None => io::Error::other(error),
+    })?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+/// Passes JSON on with what [`terminal_safe`] escapes escaped, as it is
+/// written. A character that a write leaves unfinished waits for the
+/// rest of it.
+struct TerminalSafe<W: Write> {
+    inner: W,
+    pending: Vec<u8>,
+}
+
+impl<W: Write> TerminalSafe<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            pending: Vec::new(),
+        }
+    }
+
+    fn pass(&mut self, text: &str) -> io::Result<()> {
+        if text.contains(steers_terminal) {
+            self.inner
+                .write_all(terminal_safe(text.to_owned()).as_bytes())
+        } else {
+            self.inner.write_all(text.as_bytes())
+        }
+    }
+}
+
+impl<W: Write> Write for TerminalSafe<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.pending.extend_from_slice(buf);
+        let mut pending = std::mem::take(&mut self.pending);
+        let mut from = 0;
+        loop {
+            match std::str::from_utf8(&pending[from..]) {
+                Ok(text) => {
+                    self.pass(text)?;
+                    from = pending.len();
+                    break;
+                }
+                Err(error) => {
+                    let valid = from + error.valid_up_to();
+                    // Checked as valid just now.
+                    self.pass(std::str::from_utf8(&pending[from..valid]).unwrap_or_default())?;
+                    match error.error_len() {
+                        // Not text: serde_json writes none, so this is not
+                        // a character to steer anything; passed as it is.
+                        Some(bad) => {
+                            self.inner.write_all(&pending[valid..valid + bad])?;
+                            from = valid + bad;
+                        }
+                        // Unfinished: kept for the next write.
+                        None => {
+                            from = valid;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        pending.drain(..from);
+        self.pending = pending;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let pending = std::mem::take(&mut self.pending);
+        self.inner.write_all(&pending)?;
+        self.inner.flush()
+    }
 }
 
 fn print_line(text: &str) -> io::Result<()> {
@@ -988,6 +1063,28 @@ mod tests {
             printable("a\u{1b}[31m\u{202e}b\u{e0041}é"),
             "a\\u{1b}[31m\\u{202e}b\\u{e0041}é"
         );
+    }
+
+    #[test]
+    fn json_written_in_pieces_is_escaped_as_a_whole_would_be() {
+        let name = "a\u{9b}b\u{202e}c é 名 😀\u{e0041}";
+        let json = serde_json::to_string(&name).unwrap();
+        let whole = terminal_safe(json.clone());
+        // Every way of cutting it in two, through characters too.
+        for cut in 0..=json.len() {
+            let mut out = TerminalSafe::new(Vec::new());
+            out.write_all(&json.as_bytes()[..cut]).unwrap();
+            out.write_all(&json.as_bytes()[cut..]).unwrap();
+            out.flush().unwrap();
+            assert_eq!(String::from_utf8(out.inner).unwrap(), whole, "cut at {cut}");
+        }
+        // A byte at a time.
+        let mut out = TerminalSafe::new(Vec::new());
+        for byte in json.as_bytes() {
+            out.write_all(std::slice::from_ref(byte)).unwrap();
+        }
+        out.flush().unwrap();
+        assert_eq!(String::from_utf8(out.inner).unwrap(), whole);
     }
 
     #[test]

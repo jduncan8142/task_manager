@@ -95,6 +95,17 @@ pub fn each_line(
     limit: u64,
     each: &mut dyn FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
+    each_line_owned(payload, limit, &mut |line| each(line))
+}
+
+/// [`each_line`], handing each item over in a buffer that `each` may take
+/// for its own (with [`std::mem::take`]), so that an item it keeps is not
+/// copied: of a large one, that would be twice its size held at once.
+pub fn each_line_owned(
+    payload: &[u8],
+    limit: u64,
+    each: &mut dyn FnMut(&mut Vec<u8>) -> io::Result<()>,
+) -> io::Result<()> {
     let mut text = io::BufReader::new(decoder(payload)?.take(limit.saturating_add(1)));
     let (mut line, mut total) = (Vec::new(), 0u64);
     loop {
@@ -107,9 +118,11 @@ pub fn each_line(
         if total > limit {
             return Err(invalid("record is larger than the decoding limit"));
         }
-        let item = line.strip_suffix(b"\n").unwrap_or(&line);
-        if !item.is_empty() {
-            each(item)?;
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if !line.is_empty() {
+            each(&mut line)?;
         }
     }
 }
