@@ -114,6 +114,11 @@ fn what_writing_more_often_costs() {
         };
         source
             .range(Tier::Full, from_ms, to_ms, &mut |record| {
+                // One larger than a record may be comes unread; it has
+                // nothing to replay.
+                if record.payload.is_empty() {
+                    return Ok(true);
+                }
                 let (minute, _) =
                     codec::decode_within::<Snapshot>(&record.payload, codec::MAX_DECODED_BYTES)?;
                 for snapshot in minute {

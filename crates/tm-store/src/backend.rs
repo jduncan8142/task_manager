@@ -89,6 +89,11 @@ pub trait Backend {
     /// Hands `each` the records overlapping `from_ms..=to_ms`, in order of
     /// their start, one at a time, until it returns false. One at a time
     /// because a period can hold far more than fits in memory.
+    ///
+    /// A record larger than its tier allows is handed over with an empty
+    /// payload, which no reader can decode: it is counted as damaged
+    /// where damage is counted, and not left out without a word. Only
+    /// here: [`Backend::latest_at`] still passes over such a record.
     fn range(
         &self,
         tier: Tier,

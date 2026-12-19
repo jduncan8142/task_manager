@@ -278,7 +278,8 @@ ordinary moments, and 70 s at some writes for two started 2 ms before a
 5 s mark; 70 s at 7 s; 120 s at 40 s; 180 s at 90 s.
 
 - **segments** write a record with one call and sync it (`fdatasync`)
-  before going on. They never sync a directory, so the name of a new
+  before going on. They never sync a directory (since #14 they do,
+  when a file is made), so the name of a new
   file (one an hour, one a day, or at 8 MiB) is safe only because ext4
   commits it with the file's first sync, which is more than a filesystem
   has to do.

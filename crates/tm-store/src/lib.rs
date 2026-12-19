@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
-use tm_schema::{CollectorStatus, Event, HistoryPoint, Resolution, Rollup, Snapshot};
+use tm_schema::{Event, HistoryPoint, Resolution, Rollup, Snapshot};
 
 use backend::Backend;
 pub use backend::{Tier, TierStats};
@@ -216,26 +216,43 @@ impl Store {
         private_dir(&config.dir).map_err(refusal)?;
         // Before the lock is made, so that a directory refused for what
         // it holds gets no lock file in it.
-        detect(&config.dir).map_err(refusal)?;
+        // It marks its own refusals; what the system raised it does not.
+        detect(&config.dir)?;
 
         let lock_path = config.dir.join("lock");
+        let not_a_file = || {
+            marked(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", lock_path.display()),
+            )
+        };
+        // Without waiting: a FIFO by its name would otherwise hold the
+        // open until something read it.
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(NOFOLLOW)
+            .custom_flags(NOFOLLOW | rustix::fs::OFlags::NONBLOCK.bits() as i32)
             .open(&lock_path)
             .map_err(|error| {
-                if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                let errno = error.raw_os_error();
+                if errno == Some(rustix::io::Errno::LOOP.raw_os_error()) {
                     marked(
                         io::ErrorKind::InvalidInput,
                         format!("{} is a symbolic link", lock_path.display()),
                     )
+                } else if errno == Some(rustix::io::Errno::ISDIR.raw_os_error())
+                    || errno == Some(rustix::io::Errno::NXIO.raw_os_error())
+                {
+                    not_a_file()
                 } else {
                     error
                 }
             })?;
+        if !lock.metadata()?.is_file() {
+            return Err(not_a_file());
+        }
         ours_alone(&lock.metadata()?, &lock_path).map_err(refusal)?;
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
             |errno| {
@@ -364,6 +381,16 @@ impl Store {
                 let whole =
                     codec::check(&record.payload, codec::MAX_DECODED_BYTES, &mut read_bytes);
                 if let Err(error) = whole {
+                    // A record larger than its tier allows comes unread
+                    // (see Backend::range), which says nothing of damage.
+                    let error = if record.payload.is_empty() {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "a record of snapshots is larger than a record may be",
+                        )
+                    } else {
+                        error
+                    };
                     unread.get_or_insert(error);
                     return Ok(true);
                 }
@@ -450,7 +477,29 @@ impl Store {
     /// collector's status; its summary and events are of the whole of it.
     /// One too large even then is kept as summary and events only. Both
     /// are counted (see [`Store::snapshots_cut`]).
+    ///
+    /// Refused, with [`io::ErrorKind::InvalidInput`] and nothing kept or
+    /// summarized: a snapshot without a `proc` collector, whose status is
+    /// where a cut is said, and one with more collectors than a reader
+    /// accepts. `tmcore`'s sampler makes neither.
     pub fn record(&mut self, mut snapshot: Snapshot) -> io::Result<()> {
+        let collectors = &snapshot.capabilities.collectors;
+        if collectors.len() > tm_schema::limits::MAX_COLLECTORS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a snapshot with {} collectors is more than a reader accepts ({})",
+                    collectors.len(),
+                    tm_schema::limits::MAX_COLLECTORS
+                ),
+            ));
+        }
+        if !collectors.iter().any(|status| status.name == "proc") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a snapshot without a `proc` collector is not recorded",
+            ));
+        }
         let mut json = serde_json::to_vec(&snapshot).map_err(io::Error::other)?;
         let whole = (json.len() as u64) < MAX_CHUNK_BYTES;
         if !whole {
@@ -567,9 +616,12 @@ impl Store {
 
     /// Counts a write out as gone through if every part of it did, and
     /// says the first failure if not.
+    /// The last of `results` is that of applying the limits, which writes
+    /// nothing; with no record before it, nothing was written.
     fn count_written(&mut self, results: Vec<io::Result<()>>) -> io::Result<()> {
+        let appended = results.len() > 1;
         let result: io::Result<()> = results.into_iter().collect();
-        if result.is_ok() {
+        if result.is_ok() && appended {
             self.written += 1;
         }
         result
@@ -794,14 +846,17 @@ pub struct Cut {
 const TEXT_LEFT_OUT: &str = "incomplete: this snapshot was too large to store whole, and is \
     stored without command lines and without the cgroup names of processes";
 
+/// How much of the reason the `proc` collector gave before a cut is
+/// repeated after it.
+const EARLIER_REASON_AT_MOST_CHARS: usize = 512;
+
 /// What [`Text::take`] took out of a snapshot, to be put back.
 struct Text {
     /// Each process's command line and cgroup name, in the snapshot's
     /// order.
     processes: Vec<(Vec<String>, Option<String>)>,
-    /// The reason the `proc` collector gave before, or `None` if it had no
-    /// status and one was added at the end.
-    proc_reason: Option<Option<String>>,
+    /// The reason the `proc` collector gave before.
+    proc_reason: Option<String>,
 }
 
 impl Text {
@@ -818,25 +873,28 @@ impl Text {
             (cmdline, process.cgroup.take())
         });
         let processes = processes.collect();
-        let collectors = &mut snapshot.capabilities.collectors;
-        let proc_reason = match collectors.iter_mut().find(|status| status.name == "proc") {
-            Some(status) => {
-                let earlier = status.reason.take();
-                status.reason = Some(match &earlier {
-                    Some(earlier) => format!("{TEXT_LEFT_OUT}; before that, {earlier}"),
-                    None => TEXT_LEFT_OUT.to_owned(),
-                });
-                Some(earlier)
+        // There is one: Store::record refuses a snapshot without it.
+        let status = snapshot
+            .capabilities
+            .collectors
+            .iter_mut()
+            .find(|status| status.name == "proc")
+            .expect("a snapshot that is recorded has a proc collector");
+        let earlier = status.reason.take();
+        status.reason = Some(match &earlier {
+            Some(earlier) => {
+                // Repeated at most this long: what was said before is
+                // anyone's text, and a status is kept with every snapshot.
+                let mut before = earlier.clone();
+                if let Some((cut, _)) = before.char_indices().nth(EARLIER_REASON_AT_MOST_CHARS) {
+                    before.truncate(cut);
+                    before.push('\u{2026}');
+                }
+                format!("{TEXT_LEFT_OUT}; before that, {before}")
             }
-            None => {
-                collectors.push(CollectorStatus {
-                    name: "proc".to_owned(),
-                    available: true,
-                    reason: Some(TEXT_LEFT_OUT.to_owned()),
-                });
-                None
-            }
-        };
+            None => TEXT_LEFT_OUT.to_owned(),
+        });
+        let proc_reason = earlier;
         Self {
             processes,
             proc_reason,
@@ -849,16 +907,13 @@ impl Text {
             process.cmdline = cmdline;
             process.cgroup = cgroup;
         }
-        let collectors = &mut snapshot.capabilities.collectors;
-        match self.proc_reason {
-            Some(earlier) => {
-                if let Some(status) = collectors.iter_mut().find(|status| status.name == "proc") {
-                    status.reason = earlier;
-                }
-            }
-            None => {
-                collectors.pop();
-            }
+        if let Some(status) = snapshot
+            .capabilities
+            .collectors
+            .iter_mut()
+            .find(|status| status.name == "proc")
+        {
+            status.reason = self.proc_reason;
         }
     }
 }
@@ -1223,6 +1278,7 @@ fn detect(dir: &Path) -> io::Result<bool> {
             {
                 continue;
             }
+            // Not marked as a refusal: the system raised it.
             Err(error) => {
                 return Err(io::Error::new(
                     error.kind(),
@@ -1271,7 +1327,7 @@ fn detect(dir: &Path) -> io::Result<bool> {
                 path.display()
             )
         };
-        return Err(io::Error::new(io::ErrorKind::Unsupported, what));
+        return Err(marked(io::ErrorKind::Unsupported, what));
     }
     Ok(segments::Segments::exists_in(dir))
 }
