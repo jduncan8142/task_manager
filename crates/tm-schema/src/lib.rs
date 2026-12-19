@@ -1097,15 +1097,18 @@ mod tests {
         snapshot["processes"][0]["cmdline"] = json!(vec![""; limits::MAX_ARGS + 2]);
         assert!(!schema().is_valid(&snapshot));
 
+        let most = limits::MAX_ROLLUP_ENTRIES;
         for list in ["cgroups", "processes"] {
             let mut rollup = serde_json::to_value(rollup()).unwrap();
-            rollup[list] = json!(vec![rollup[list][0].clone(); 64]);
+            rollup[list] = json!(vec![rollup[list][0].clone(); most]);
             let read = serde_json::from_value::<Rollup>(rollup.clone());
             assert!(read.is_ok(), "{list}");
-            rollup[list] = json!(vec![rollup[list][0].clone(); 65]);
+            rollup[list] = json!(vec![rollup[list][0].clone(); most + 1]);
             let error = serde_json::from_value::<Rollup>(rollup).unwrap_err();
             assert!(
-                error.to_string().contains("more than 64 entries"),
+                error
+                    .to_string()
+                    .contains(&format!("more than {most} entries")),
                 "{list}: {error}"
             );
         }
@@ -1113,14 +1116,17 @@ mod tests {
         // The collectors a store refuses more of are refused by a reader.
         let mut snapshot = serde_json::to_value(full()).unwrap();
         let collector = snapshot["capabilities"]["collectors"][0].clone();
-        snapshot["capabilities"]["collectors"] = json!(vec![collector.clone(); 64]);
+        let most = limits::MAX_COLLECTORS;
+        snapshot["capabilities"]["collectors"] = json!(vec![collector.clone(); most]);
         assert!(serde_json::from_value::<Snapshot>(snapshot.clone()).is_ok());
         assert!(schema().is_valid(&snapshot));
-        snapshot["capabilities"]["collectors"] = json!(vec![collector; 65]);
+        snapshot["capabilities"]["collectors"] = json!(vec![collector; most + 1]);
         assert!(!schema().is_valid(&snapshot));
         let error = serde_json::from_value::<Snapshot>(snapshot).unwrap_err();
         assert!(
-            error.to_string().contains("more than 64 collectors"),
+            error
+                .to_string()
+                .contains(&format!("more than {most} collectors")),
             "{error}"
         );
 
@@ -1161,6 +1167,68 @@ mod tests {
             args: limits::MAX_ARGS + 1, "arguments";
             rollup_entries: limits::MAX_ROLLUP_ENTRIES, "entries";
         }
+    }
+
+    /// Every list in the model is read through its `bounded` reader, and
+    /// the published schema gives the same limit. This reads the source,
+    /// as [`every_float_field_is_checked_for_finiteness`] does: a list
+    /// that forgot its attribute would be read to any length, and nothing
+    /// in the type system would say so.
+    #[test]
+    fn every_list_field_is_bounded_and_published_with_its_limit() {
+        let lib = include_str!("lib.rs");
+        // The limit of each reader, as `lists!` gives it.
+        let start = lib.find("    lists! {\n").unwrap();
+        let end = start + lib[start..].find("    }\n").unwrap();
+        let limit_of: std::collections::HashMap<&str, &str> = lib[start..end]
+            .lines()
+            .filter_map(|line| {
+                let (name, rest) = line.trim().split_once(": ")?;
+                Some((name, rest.split_once(',')?.0))
+            })
+            .collect();
+        assert_eq!(limit_of.len(), 7, "{limit_of:?}");
+        // (lists, unbounded) in a source, before its tests.
+        let lists = |source: &str| {
+            let source = source.split("#[cfg(test)]").next().unwrap();
+            let lines: Vec<&str> = source.lines().collect();
+            let (mut count, mut unbounded) = (0, Vec::new());
+            for (at, line) in lines.iter().enumerate() {
+                let Some((field, _)) = line
+                    .trim()
+                    .strip_prefix("pub ")
+                    .and_then(|field| field.split_once(": Vec<"))
+                else {
+                    continue;
+                };
+                count += 1;
+                // The attributes and comments right above the field.
+                let attributes: String = lines[..at]
+                    .iter()
+                    .rev()
+                    .take_while(|above| {
+                        let above = above.trim();
+                        above.starts_with("#[") || above.starts_with("///")
+                    })
+                    .copied()
+                    .collect();
+                let reader = attributes
+                    .split_once("deserialize_with = \"bounded::")
+                    .and_then(|(_, rest)| rest.split_once('"'))
+                    .map(|(reader, _)| reader);
+                let published = attributes
+                    .split_once("length(max = ")
+                    .and_then(|(_, rest)| rest.split_once("))"))
+                    .map(|(max, _)| max);
+                match (reader.and_then(|reader| limit_of.get(reader)), published) {
+                    (Some(limit), Some(max)) if *limit == max => {}
+                    _ => unbounded.push(field.to_owned()),
+                }
+            }
+            (count, unbounded)
+        };
+        assert_eq!(lists(lib), (6, vec![]));
+        assert_eq!(lists(include_str!("history.rs")), (3, vec![]));
     }
 
     #[test]

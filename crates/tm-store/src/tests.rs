@@ -1022,7 +1022,7 @@ fn a_clock_that_stands_still_does_not_grow_one_segment_without_bound() {
 }
 
 #[test]
-fn records_with_the_same_start_are_read_in_the_order_written() {
+fn records_are_read_by_start_and_those_with_the_same_start_in_the_order_written() {
     let dir = TempDir::new().unwrap();
     let mut backend = open_backend(dir.path(), true).unwrap();
     // Enough of them, 3 MiB each, to fill more than one segment.
@@ -3563,6 +3563,30 @@ fn text_taken_out_of_a_snapshot_is_put_back_as_it_was() {
         Some(TEXT_LEFT_OUT)
     );
 
+    text.put_back(&mut snapshot);
+    assert_eq!(snapshot, before);
+
+    // With a reason the proc collector gave already, long enough to be
+    // cut where it is repeated, and another collector beside it.
+    snapshot.capabilities.collectors[0].reason = Some("r".repeat(EARLIER_REASON_AT_MOST_CHARS * 2));
+    snapshot
+        .capabilities
+        .collectors
+        .push(tm_schema::CollectorStatus {
+            name: "other".into(),
+            available: false,
+            reason: Some("its own".into()),
+        });
+    let before = snapshot.clone();
+    let text = Text::take(&mut snapshot);
+    assert_eq!(
+        snapshot.capabilities.collectors[1],
+        before.capabilities.collectors[1]
+    );
+    assert_ne!(
+        snapshot.capabilities.collectors[0],
+        before.capabilities.collectors[0]
+    );
     text.put_back(&mut snapshot);
     assert_eq!(snapshot, before);
 }
