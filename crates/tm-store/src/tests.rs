@@ -1022,6 +1022,29 @@ fn a_clock_that_stands_still_does_not_grow_one_segment_without_bound() {
 }
 
 #[test]
+fn records_with_the_same_start_are_read_in_the_order_written() {
+    let dir = TempDir::new().unwrap();
+    let mut backend = open_backend(dir.path(), true).unwrap();
+    // Enough of them, 3 MiB each, to fill more than one segment.
+    for nth in 0..8u8 {
+        backend
+            .append(Tier::Full, T0 + SECOND, T0 + SECOND, &vec![nth; 3 << 20])
+            .unwrap();
+    }
+    // And one written last that starts before them all.
+    backend
+        .append(Tier::Full, T0, T0 + SECOND, &[0xEE; 16])
+        .unwrap();
+    let segments = fs::read_dir(dir.path().join("full")).unwrap().count();
+    assert!(segments >= 2, "{segments} segment(s)");
+
+    let read = backend.range_all(Tier::Full, T0, T0 + SECOND).unwrap();
+
+    let order: Vec<u8> = read.iter().map(|record| record.payload[0]).collect();
+    assert_eq!(order, [0xEE, 0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[test]
 fn a_restart_into_a_full_segment_starts_a_new_one() {
     let dir = TempDir::new().unwrap();
     for round in 0..3u64 {
@@ -3513,6 +3536,35 @@ fn the_reason_repeated_when_a_snapshot_is_cut_is_bounded() {
         snapshot.capabilities.collectors[0].reason,
         Some("é".repeat(10_000))
     );
+}
+
+#[test]
+fn text_taken_out_of_a_snapshot_is_put_back_as_it_was() {
+    let mut snapshot = snapshot(T0);
+    // A kernel thread: no command line, and none made up for it.
+    let mut kernel_thread = process(2, None, 0);
+    kernel_thread.cmdline.clear();
+    kernel_thread.cgroup = None;
+    snapshot.processes.push(kernel_thread);
+    assert!(snapshot.processes.iter().any(|p| p.cgroup.is_some()));
+    let before = snapshot.clone();
+
+    let text = Text::take(&mut snapshot);
+    for process in &snapshot.processes {
+        assert!(process.cgroup.is_none());
+        assert!(process.cmdline.is_empty() || process.cmdline == ["\u{2026}"]);
+    }
+    assert_eq!(
+        snapshot.processes.last().unwrap().cmdline,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        snapshot.capabilities.collectors[0].reason.as_deref(),
+        Some(TEXT_LEFT_OUT)
+    );
+
+    text.put_back(&mut snapshot);
+    assert_eq!(snapshot, before);
 }
 
 #[test]

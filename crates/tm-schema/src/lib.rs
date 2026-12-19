@@ -1097,11 +1097,30 @@ mod tests {
         snapshot["processes"][0]["cmdline"] = json!(vec![""; limits::MAX_ARGS + 2]);
         assert!(!schema().is_valid(&snapshot));
 
-        let mut rollup = serde_json::to_value(rollup()).unwrap();
-        rollup["cgroups"] = json!(vec![rollup["cgroups"][0].clone(); 65]);
-        let error = serde_json::from_value::<Rollup>(rollup).unwrap_err();
+        for list in ["cgroups", "processes"] {
+            let mut rollup = serde_json::to_value(rollup()).unwrap();
+            rollup[list] = json!(vec![rollup[list][0].clone(); 64]);
+            let read = serde_json::from_value::<Rollup>(rollup.clone());
+            assert!(read.is_ok(), "{list}");
+            rollup[list] = json!(vec![rollup[list][0].clone(); 65]);
+            let error = serde_json::from_value::<Rollup>(rollup).unwrap_err();
+            assert!(
+                error.to_string().contains("more than 64 entries"),
+                "{list}: {error}"
+            );
+        }
+
+        // The collectors a store refuses more of are refused by a reader.
+        let mut snapshot = serde_json::to_value(full()).unwrap();
+        let collector = snapshot["capabilities"]["collectors"][0].clone();
+        snapshot["capabilities"]["collectors"] = json!(vec![collector.clone(); 64]);
+        assert!(serde_json::from_value::<Snapshot>(snapshot.clone()).is_ok());
+        assert!(schema().is_valid(&snapshot));
+        snapshot["capabilities"]["collectors"] = json!(vec![collector; 65]);
+        assert!(!schema().is_valid(&snapshot));
+        let error = serde_json::from_value::<Snapshot>(snapshot).unwrap_err();
         assert!(
-            error.to_string().contains("more than 64 entries"),
+            error.to_string().contains("more than 64 collectors"),
             "{error}"
         );
 
@@ -1111,6 +1130,37 @@ mod tests {
         let text = serde_json::to_string(&snapshot).unwrap();
         let error = serde_json::from_str::<Snapshot>(&text).unwrap_err();
         assert!(error.to_string().contains("more than 8192 CPUs"), "{error}");
+    }
+
+    /// A list of `count` items, as text: its length is not known ahead.
+    fn text(count: usize) -> String {
+        format!("[{}]", vec!["0"; count].join(","))
+    }
+
+    /// Each list takes as many items as its limit says, and refuses
+    /// one more, naming what it holds.
+    #[test]
+    fn every_list_holds_its_limit_and_no_more() {
+        macro_rules! check {
+            ($($read:ident: $most:expr, $what:literal;)*) => {$(
+                let read = |count: usize| -> Result<Vec<u8>, serde_json::Error> {
+                    bounded::$read(&mut serde_json::Deserializer::from_str(&text(count)))
+                };
+                assert_eq!(read($most).unwrap().len(), $most, $what);
+                let error = read($most + 1).unwrap_err().to_string();
+                let said = format!("more than {} {}", $most, $what);
+                assert!(error.contains(&said), "{error}");
+            )*};
+        }
+        check! {
+            processes: limits::MAX_PROCESSES, "processes";
+            cgroups: limits::MAX_CGROUPS, "cgroups";
+            events: limits::MAX_SNAPSHOT_EVENTS, "events";
+            collectors: limits::MAX_COLLECTORS, "collectors";
+            cpus: limits::MAX_CPUS, "CPUs";
+            args: limits::MAX_ARGS + 1, "arguments";
+            rollup_entries: limits::MAX_ROLLUP_ENTRIES, "entries";
+        }
     }
 
     #[test]
