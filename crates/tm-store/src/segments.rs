@@ -267,6 +267,8 @@ impl Segments {
             None => group_end - Self::span_ms(tier),
         };
         let path = self.path(tier, name);
+        // One writer: what is not there now is made by the open below.
+        let new = matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound);
         let file = OpenOptions::new()
             .append(true)
             .create(true)
@@ -274,6 +276,13 @@ impl Segments {
             .custom_flags(crate::NOFOLLOW)
             .open(&path)?;
         crate::ours_alone(&file.metadata()?, &path)?;
+        if new {
+            // The new name is synced with its directory, before any record
+            // in it is said to be written: syncing the file alone keeps
+            // its name only on filesystems that commit the two together,
+            // as ext4 does and others need not.
+            File::open(self.dir.join(tier.name()))?.sync_all()?;
+        }
         // A crash can leave half a frame at the end. Readers stop at it,
         // so anything appended after it would be invisible: cut it off.
         let (_, valid_len) = Self::scan(&path)?;
@@ -395,10 +404,7 @@ impl Backend for Segments {
                 continue;
             }
             for frame in Self::frames(path)? {
-                if frame.end_ms >= from_ms
-                    && frame.start_ms <= to_ms
-                    && frame.payload_len <= tier.max_payload_bytes() as u64
-                {
+                if frame.end_ms >= from_ms && frame.start_ms <= to_ms {
                     found.push((frame.start_ms, index, frame));
                 }
             }
@@ -406,7 +412,17 @@ impl Backend for Segments {
         // By start; records with the same start in the order written.
         found.sort_by_key(|(start_ms, index, frame)| (*start_ms, *index, frame.payload_offset));
         for (_, index, frame) in found {
-            if let Some(record) = Self::read(&segments[index].1, &frame)?
+            let record = if frame.payload_len <= tier.max_payload_bytes() as u64 {
+                Self::read(&segments[index].1, &frame)?
+            } else {
+                // Not read: see Backend::range.
+                Some(Record {
+                    start_ms: frame.start_ms,
+                    end_ms: frame.end_ms,
+                    payload: Vec::new(),
+                })
+            };
+            if let Some(record) = record
                 && !each(record)?
             {
                 break;

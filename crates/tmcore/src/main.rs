@@ -158,15 +158,16 @@ const SAMPLE_FAILURES_AT_MOST: u32 = 10;
 
 /// Samples once per interval, recording and printing as asked, until a
 /// signal says to stop, the reader of the output goes away, or something
-/// fails that will not mend. Whatever ends it, snapshots still buffered
-/// are written out.
+/// fails that will not mend. Snapshots still buffered are written out at
+/// the end, unless the lock was lost: the history may be another
+/// recorder's by then.
 ///
 /// A sample that fails is passed over, and so is a write: a full disk,
 /// or a run out of file descriptors, loses what could not be written
 /// and recording goes on, to write again once it can. Both are said on
-/// standard error, at most once a minute, and so is their mending. What
-/// ends it: as many failed samples in a row as
-/// [`SAMPLE_FAILURES_AT_MOST`], and a history directory that has gone.
+/// standard error (see [`Failing`]), and so is their mending. What ends
+/// it: as many failed samples in a row as [`SAMPLE_FAILURES_AT_MOST`], a
+/// history directory that has gone, and a lock file removed or replaced.
 fn run(args: &RunArgs) -> Result<(), Ended> {
     let mut store = args
         .store
@@ -202,6 +203,7 @@ fn run(args: &RunArgs) -> Result<(), Ended> {
     let mut said_removed = (Removed::default(), None::<Instant>);
     let mut sampling = Failing::new("taking a sample");
     let mut writing = Failing::new("writing history");
+    let mut lock_lost = false;
     let outcome = loop {
         let snapshot = match probe.sample() {
             Ok(snapshot) => {
@@ -240,6 +242,7 @@ fn run(args: &RunArgs) -> Result<(), Ended> {
                         match store.holds_lock() {
                             Ok(true) => {}
                             Ok(false) => {
+                                lock_lost = true;
                                 break Err(io::Error::other(
                                     "the history's lock file was removed or replaced, so \
                                      another recorder could be writing beside this one",
@@ -272,7 +275,10 @@ fn run(args: &RunArgs) -> Result<(), Ended> {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => break Ok(()),
         }
     };
-    let flushed = store.as_mut().map_or(Ok(()), Store::flush);
+    let flushed = match store.as_mut() {
+        Some(store) if !lock_lost => store.flush(),
+        _ => Ok(()),
+    };
     // What was cut since the last report is said before leaving.
     report_cut(store.as_ref(), &mut said, true, &reports);
     report_removed(store.as_ref(), &mut said_removed, true, &reports);
@@ -294,10 +300,11 @@ struct Failing {
     in_a_row: u32,
     /// Failures since the recorder started.
     total: u64,
-    /// When a failure was last said, and of what kind. Kept past its
-    /// mending, so that one that fails and works by turns is said no
-    /// more often than one that keeps failing.
-    said: Option<(Instant, io::ErrorKind)>,
+    /// When a failure of each kind was last said. Kept past its mending,
+    /// so that one that fails and works by turns, or fails in two ways by
+    /// turns, is said no more often than one that keeps failing. There
+    /// are a few dozen kinds of error at most.
+    said: Vec<(io::ErrorKind, Instant)>,
     /// Whether a failure since it last worked was said.
     said_since_worked: bool,
 }
@@ -308,7 +315,7 @@ impl Failing {
             what,
             in_a_row: 0,
             total: 0,
-            said: None,
+            said: Vec::new(),
             said_since_worked: false,
         }
     }
@@ -318,13 +325,16 @@ impl Failing {
         self.total += 1;
         // A failure of another kind than the one last said is news at
         // once: a full disk must not hide a run out of file descriptors.
+        let kind = error.kind();
         let since_said = self
             .said
-            .filter(|(_, kind)| *kind == error.kind())
-            .map(|(at, _)| at.elapsed());
+            .iter()
+            .find(|(said, _)| *said == kind)
+            .map(|(_, at)| at.elapsed());
         if let Some(line) = failed_line(self.what, error, self.total, since_said) {
             reports.say(line);
-            self.said = Some((Instant::now(), error.kind()));
+            self.said.retain(|(said, _)| *said != kind);
+            self.said.push((kind, Instant::now()));
             self.said_since_worked = true;
         }
     }
@@ -897,6 +907,11 @@ mod tests {
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(said[0].contains("(Too many open files)"), "{said:?}");
         assert!(said[1].contains("works again"), "{said:?}");
+        // Two kinds by turns: each is quiet until its own time is up.
+        writing.failed(&full, &reports);
+        writing.failed(&files, &reports);
+        writing.failed(&full, &reports);
+        assert_eq!(waiting.try_iter().count(), 0);
 
         // A failure that was not said has no mending to say.
         let mut sampling = Failing::new("taking a sample");

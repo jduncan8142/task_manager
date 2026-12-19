@@ -28,20 +28,24 @@ choices in it are the author's unless said otherwise.
      kind (sampling or writing, and the kind of error), and otherwise no
      sooner than 50 seconds after the last one of that kind was said,
      with a running count. 50 and not 60, so that a write failing at the
-     end of every minute is said every time. Its mending is said once,
+     end of every minute is said every time. Each kind keeps its own
+     time (#14), so two kinds failing by turns are each limited. Its mending is said once,
      when a write goes through (a snapshot that is only held is not a
      write), or a sample works.
    - What will not mend: a write that finds its history directory gone
      (status 1, so a unit starts it again and the directory is made
      anew), and a lock file that was removed or replaced, checked after
      each write (status 1; the next start meets the other recorder, if
-     there is one, and stops with status 3).
-   - Status 3 for a history refused on purpose: one another user could
-     have tampered with, a link, what is not a directory, history in the
-     SQLite format, a lock that is a link, and one another recorder
-     holds. The maintainer's list was a bad option, a refused directory
-     and a bad `--write-every`; another recorder is the author's
-     addition. An error the system raised is not a refusal, even a
+     there is one, and stops with status 3). A run that ends for its
+     lock writes nothing more, not even what it held (#14).
+   - Status 2, as before, for a mistake on the command line, a bad
+     `--write-every` among them. Status 3 for a history refused on
+     purpose: one another user could have tampered with, a link, what is
+     not a directory, history in the SQLite format, a lock that is a
+     link, a FIFO or a directory (#14), and one another recorder holds.
+     The maintainer's list was a bad option, a refused directory and a
+     bad `--write-every`, all now kept from restarting; another recorder
+     is the author's addition. An error the system raised is not a refusal, even a
      permission denied, so a home directory not mounted yet is still
      tried again. The shipped unit names 3 and the usage status 2 in
      `RestartPreventExitStatus=`.
@@ -70,15 +74,26 @@ choices in it are the author's unless said otherwise.
 
 ## Consequences
 
-- Decision 1 is built in the first hardening change (#13); 2 and 3 in
-  the second; the streaming that 4 needs in the third. The reader
-  process itself comes with the socket work.
+- Decision 1 is built in the first hardening change (#13), 2 in the
+  second (#14), 3 in the third, and the streaming that 4 needs in the
+  fourth. The reader process itself comes with the socket work.
+- Since #14 `Store::record` refuses, with nothing kept or summarized, a
+  snapshot without a `proc` collector or with more than 64 collectors,
+  and repeats at most 512 characters (the author's number) of what the
+  `proc` collector said before a cut. A record larger than its kind
+  allows is handed to readers unread and counted as damaged. A new
+  segment file's directory is synced when the file is made, so its
+  name does not rest on ext4 committing it with the file's data.
 - A full disk no longer restarts the recorder every ten seconds. What is
   lost is what was to be written when a write failed, the snapshot that
   set the write off among it (as ADR 0003 says of a failed write).
 - Still restarted every ten seconds: a full disk at the start, where the
   lock file cannot be made, and a part of the path to the history that
   is not a directory, both status 1.
+- Whether an error at the start is a refusal is said by the store,
+  which marks those it makes on purpose. Errors it makes from the
+  system's (a failed look for SQLite files, with its path added) are
+  not marked.
 - A write into a segment file that is already open still succeeds after
   the history directory is removed, so that is seen only when a new
   file is to be made.

@@ -64,7 +64,12 @@ fn snapshot(at_ms: u64) -> Snapshot {
         },
         capabilities: Capabilities {
             mode: Mode::User,
-            collectors: Vec::new(),
+            // As the sampler makes it: a store refuses a snapshot without.
+            collectors: vec![tm_schema::CollectorStatus {
+                name: "proc".into(),
+                available: true,
+                reason: None,
+            }],
         },
         cpu: CpuStat {
             usage: 0.5,
@@ -623,8 +628,10 @@ fn a_record_larger_than_its_tier_allows_is_neither_written_nor_read() {
 
     let backend = open_backend(dir.path(), false).unwrap();
 
+    // Handed over unread, with no payload, so that a reader counts it.
     let found = backend.range_all(Tier::Events, 0, u64::MAX / 2).unwrap();
-    assert_eq!(payloads(&found), [b"small".as_slice()]);
+    assert_eq!(payloads(&found), [b"small".as_slice(), b"".as_slice()]);
+    assert_eq!(found[1].start_ms, T0 + 1);
     let latest = backend
         .latest_at(Tier::Events, T0 + SECOND)
         .unwrap()
@@ -2319,7 +2326,7 @@ fn a_snapshot_too_large_for_any_record_is_summarized_only() {
     let dir = TempDir::new().unwrap();
     let mut store = store(&dir);
     let mut huge = bulky(T0 + SECOND, 0);
-    huge.capabilities.collectors[0].reason = Some("x".repeat(MAX_CHUNK_BYTES as usize));
+    huge.capabilities.collectors[1].reason = Some("x".repeat(MAX_CHUNK_BYTES as usize));
     huge.events.push(oom_kill(T0 + SECOND));
     store.record(huge).unwrap();
     store.record(snapshot(T0 + 6 * SECOND)).unwrap();
@@ -2344,7 +2351,7 @@ fn a_snapshot_that_is_not_kept_does_not_end_the_record_in_progress() {
     let mut store = store(&dir);
     store.record(snapshot(T0 + SECOND)).unwrap();
     let mut huge = bulky(T0 + 6 * SECOND, 0);
-    huge.capabilities.collectors[0].reason = Some("x".repeat(MAX_CHUNK_BYTES as usize));
+    huge.capabilities.collectors[1].reason = Some("x".repeat(MAX_CHUNK_BYTES as usize));
     store.record(huge).unwrap();
     store.record(snapshot(T0 + 11 * SECOND)).unwrap();
     store.flush().unwrap();
@@ -2383,14 +2390,7 @@ fn a_snapshot_too_large_for_a_record_is_kept_without_its_text_and_says_so() {
         .collect();
     // One of them is a kernel thread, which has no command line.
     large.processes[0].cmdline = Vec::new();
-    large
-        .capabilities
-        .collectors
-        .push(tm_schema::CollectorStatus {
-            name: "proc".into(),
-            available: true,
-            reason: Some("incomplete: earlier reason".into()),
-        });
+    large.capabilities.collectors[0].reason = Some("incomplete: earlier reason".into());
     assert!(serde_json::to_vec(&large).unwrap().len() as u64 > MAX_CHUNK_BYTES);
     store.record(large).unwrap();
     store.flush().unwrap();
@@ -3445,4 +3445,152 @@ fn a_stored_rollup_reads_back_unchanged() {
     let stored = codec::encode(std::slice::from_ref(&rollup)).unwrap();
 
     assert_eq!(codec::decode::<Rollup>(&stored).unwrap(), [rollup]);
+}
+
+#[test]
+fn a_snapshot_the_sampler_could_not_have_made_is_refused_and_nothing_of_it_kept() {
+    let dir = TempDir::new().unwrap();
+    let mut store = store(&dir);
+    let mut without_proc = snapshot(T0 + SECOND);
+    without_proc.capabilities.collectors.clear();
+    let mut too_many = snapshot(T0 + SECOND);
+    too_many
+        .capabilities
+        .collectors
+        .extend(
+            (0..tm_schema::limits::MAX_COLLECTORS).map(|n| tm_schema::CollectorStatus {
+                name: format!("c{n}"),
+                available: true,
+                reason: None,
+            }),
+        );
+
+    for (refused, said) in [
+        (without_proc, "without a `proc` collector"),
+        (too_many, "65 collectors"),
+    ] {
+        let error = store.record(refused).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains(said), "{error}");
+    }
+    store.flush().unwrap();
+
+    // Neither kept nor summarized.
+    let stats = reader(&dir).stats().unwrap();
+    assert_eq!(
+        (stats.full.records, stats.rollup.records),
+        (0, 0),
+        "{stats:?}"
+    );
+    // As many as a reader accepts are fine.
+    let mut most = snapshot(T0 + 2 * SECOND);
+    most.capabilities
+        .collectors
+        .extend(
+            (1..tm_schema::limits::MAX_COLLECTORS).map(|n| tm_schema::CollectorStatus {
+                name: format!("c{n}"),
+                available: true,
+                reason: None,
+            }),
+        );
+    store.record(most).unwrap();
+}
+
+#[test]
+fn the_reason_repeated_when_a_snapshot_is_cut_is_bounded() {
+    let mut snapshot = snapshot(T0);
+    snapshot.capabilities.collectors[0].reason = Some("é".repeat(10_000));
+
+    let text = Text::take(&mut snapshot);
+    let reason = snapshot.capabilities.collectors[0].reason.clone().unwrap();
+    let repeated = reason.split_once("before that, ").unwrap().1;
+    assert_eq!(repeated.chars().count(), EARLIER_REASON_AT_MOST_CHARS + 1);
+    assert!(repeated.ends_with('\u{2026}'));
+
+    // And put back as it was.
+    text.put_back(&mut snapshot);
+    assert_eq!(
+        snapshot.capabilities.collectors[0].reason,
+        Some("é".repeat(10_000))
+    );
+}
+
+#[test]
+fn a_record_of_events_larger_than_its_kind_allows_is_counted_as_damaged() {
+    let dir = TempDir::new().unwrap();
+    let mut store = store(&dir);
+    let mut with_event = snapshot(T0);
+    with_event.events.push(oom_kill(T0));
+    store.record(with_event).unwrap();
+    store.flush().unwrap();
+    drop(store);
+    let events = dir.path().join("history/events");
+    let path = fs::read_dir(&events)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let too_large = Tier::Events.max_payload_bytes() as u64 + 1;
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let mut header = Vec::new();
+    header.extend_from_slice(b"TMS1");
+    header.extend_from_slice(&(T0 + 1).to_le_bytes());
+    header.extend_from_slice(&(T0 + 1).to_le_bytes());
+    header.extend_from_slice(&(too_large as u32).to_le_bytes());
+    file.write_all(&header).unwrap();
+    let len = file.metadata().unwrap().len();
+    file.set_len(len + too_large).unwrap();
+    drop(file);
+
+    let log = reader(&dir).events(0, T0 + HOUR).unwrap();
+
+    assert_eq!(log.events.len(), 1);
+    assert_eq!(log.damaged_records, 1);
+}
+
+#[test]
+fn a_lock_that_is_not_a_regular_file_is_refused_without_waiting() {
+    for make in ["fifo", "dir"] {
+        let dir = TempDir::new().unwrap();
+        let history = dir.path().join("history");
+        fs::create_dir(&history).unwrap();
+        let lock = history.join("lock");
+        match make {
+            "fifo" => rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &lock,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap(),
+            _ => fs::create_dir(&lock).unwrap(),
+        }
+
+        // A FIFO would hold an open that waits until something reads it.
+        let error = Store::open(config(&dir)).err().unwrap();
+
+        assert!(is_refusal(&error), "{make}: {error}");
+        assert!(
+            error.to_string().contains("is not a regular file"),
+            "{make}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_stretch_with_nothing_kept_in_it_is_not_counted_as_written() {
+    let dir = TempDir::new().unwrap();
+    let mut store = store_writing_every(&dir, 10);
+    let mut huge = bulky(T0 + SECOND, 0);
+    huge.capabilities.collectors[1].reason = Some("x".repeat(MAX_CHUNK_BYTES as usize));
+    store.record(huge).unwrap();
+    assert_eq!(store.snapshots_cut().not_kept, 1);
+
+    // Its stretch ends with nothing to write.
+    store.record(snapshot(T0 + 11 * SECOND)).unwrap();
+    assert_eq!(store.written(), 0);
+    store.record(snapshot(T0 + 21 * SECOND)).unwrap();
+    assert_eq!(store.written(), 1);
 }
