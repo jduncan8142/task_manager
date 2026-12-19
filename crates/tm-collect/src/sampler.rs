@@ -344,8 +344,8 @@ impl Sampler {
         if kills_left_out > 0 {
             let said = format!(
                 "incomplete: {kills_left_out} OOM kill(s) in this sample were left out of \
-                 its events (at most {MAX_SAMPLE_KILLS_PER_OWNER} for the cgroups below one \
-                 user's slice, and {MAX_SAMPLE_KILLS} in all)"
+                 its events (at most {MAX_SAMPLE_KILLS_PER_OWNER} for the cgroups of one \
+                 user's slice or of one tree at the top, and {MAX_SAMPLE_KILLS} in all)"
             );
             cgroup.reason = Some(match cgroup.reason.take() {
                 Some(earlier) => format!("{earlier}; {said}"),
@@ -379,62 +379,77 @@ impl Sampler {
     }
 }
 
-/// Most OOM kills kept in one sample for the cgroups of one owner: the
-/// cgroups below one `user-UID.slice`, or all the others together.
+/// Most OOM kills kept in one sample for the cgroups of one owner (see
+/// [`kill_owner`]).
 const MAX_SAMPLE_KILLS_PER_OWNER: usize = 8;
 /// Most OOM kills kept in one sample.
 const MAX_SAMPLE_KILLS: usize = 64;
 
-/// Who a cgroup's kills count against: the user whose slice it is below,
-/// or the system. A user can make cgroups only below their own slice, so
-/// one user's flood of kills is bounded by their own share.
-fn kill_owner(cgroup: &str) -> Option<&str> {
-    cgroup.split('/').find_map(|part| {
-        part.strip_prefix("user-")
-            .and_then(|rest| rest.strip_suffix(".slice"))
-            .filter(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()))
-    })
+/// Whose a cgroup's kills count against.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum KillOwner {
+    /// What is not below a user's slice, by the cgroup at the top of the
+    /// tree it is in (`system.slice`, `machine.slice`, a container's
+    /// own; empty for the root itself).
+    Top(String),
+    /// A user, by the uid in `/user.slice/user-UID.slice`.
+    User(String),
+}
+
+/// Whose a cgroup's kills count against: the user whose slice it is in,
+/// matched only at `/user.slice/user-UID.slice`, or else the cgroup at
+/// the top of its tree. Under systemd a user's own cgroups (their user
+/// manager's, and what it delegates) are all below their slice; that is
+/// an assumption about the layout systemd makes, and on a host without
+/// it every cgroup is under some top. A `user-UID.slice` anywhere else,
+/// which whoever has a cgroup tree delegated to them can name, is no one
+/// in particular, and its kills count against its top.
+fn kill_owner(cgroup: &str) -> KillOwner {
+    let mut parts = cgroup.trim_start_matches('/').split('/');
+    let top = parts.next().unwrap_or_default();
+    let uid = parts
+        .next()
+        .filter(|_| top == "user.slice")
+        .and_then(|slice| slice.strip_prefix("user-"))
+        .and_then(|rest| rest.strip_suffix(".slice"))
+        .filter(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()));
+    match uid {
+        Some(uid) => KillOwner::User(uid.to_owned()),
+        None => KillOwner::Top(top.to_owned()),
+    }
 }
 
 /// The events of a sample, and how many OOM kills were left out of it.
 /// Pressure crossings (at most four, for the whole system) are always
-/// kept; of the kills, at most [`MAX_SAMPLE_KILLS_PER_OWNER`] for each
+/// kept. Of the kills, at most [`MAX_SAMPLE_KILLS_PER_OWNER`] for each
 /// owner (see [`kill_owner`]), the shallowest cgroups first, and at most
-/// [`MAX_SAMPLE_KILLS`] in all, the system's first. A cgroup with long
-/// names and a kill in it costs whoever records it; one user making
-/// thousands of them a sample must not take every other kill out of the
-/// record with them.
-fn events(at_ms: u64, mut killed: Vec<String>, crossed: Vec<EventKind>) -> (Vec<Event>, usize) {
+/// [`MAX_SAMPLE_KILLS`] in all, those not below a user's slice first. A
+/// cgroup with a long name and a kill in it costs whoever records it;
+/// one user making thousands of them a sample must not take every other
+/// kill out of the record with them.
+fn events(at_ms: u64, killed: Vec<String>, crossed: Vec<EventKind>) -> (Vec<Event>, usize) {
     let found = killed.len();
-    // The system's, then by owner, shallowest first within each.
-    killed.sort_by(|a, b| {
-        let key = |path: &String| {
-            let owner = kill_owner(path);
-            (
-                owner.is_some(),
-                owner.map(str::to_owned),
-                path.matches('/').count(),
-            )
-        };
-        key(a).cmp(&key(b))
-    });
-    let mut per_owner: HashMap<Option<String>, usize> = HashMap::new();
-    killed.retain(|cgroup| {
-        let count = per_owner
-            .entry(kill_owner(cgroup).map(str::to_owned))
-            .or_default();
-        *count += 1;
-        *count <= MAX_SAMPLE_KILLS_PER_OWNER
-    });
-    killed.truncate(MAX_SAMPLE_KILLS);
-    let left_out = found - killed.len();
+    let mut killed: Vec<(KillOwner, usize, String)> = killed
+        .into_iter()
+        .map(|path| (kill_owner(&path), path.matches('/').count(), path))
+        .collect();
+    // By owner, then shallowest first; the same depth by path, so that
+    // what is kept does not depend on the order found.
+    killed.sort_unstable();
+    let mut kept = Vec::new();
+    let mut run = 0;
+    for (index, (owner, _, path)) in killed.iter().enumerate() {
+        let same = index > 0 && killed[index - 1].0 == *owner;
+        run = if same { run + 1 } else { 1 };
+        if run <= MAX_SAMPLE_KILLS_PER_OWNER {
+            kept.push(path.clone());
+        }
+    }
+    kept.truncate(MAX_SAMPLE_KILLS);
+    let left_out = found - kept.len();
     let events = crossed
         .into_iter()
-        .chain(
-            killed
-                .into_iter()
-                .map(|cgroup| EventKind::OomKill { cgroup }),
-        )
+        .chain(kept.into_iter().map(|cgroup| EventKind::OomKill { cgroup }))
         .map(|kind| Event { at_ms, kind })
         .collect();
     (events, left_out)
@@ -1857,21 +1872,47 @@ mod tests {
 
     #[test]
     fn whose_kills_a_cgroup_counts_against() {
+        let user = |uid: &str| KillOwner::User(uid.into());
+        let top = |name: &str| KillOwner::Top(name.into());
         assert_eq!(
             kill_owner("/user.slice/user-1000.slice/app.slice/x"),
-            Some("1000")
+            user("1000")
         );
-        assert_eq!(kill_owner("/user.slice/user-0.slice"), Some("0"));
-        for system in [
-            "/",
-            "/system.slice/a.service",
+        assert_eq!(kill_owner("/user.slice/user-0.slice"), user("0"));
+        // A slice named for another user inside one's own is still one's own.
+        assert_eq!(
+            kill_owner("/user.slice/user-1001.slice/user@1001.service/user-5.slice/x"),
+            user("1001")
+        );
+        // Only at /user.slice/user-UID.slice: a container's, or a delegated
+        // service's, counts against its top.
+        assert_eq!(
+            kill_owner("/lxc.payload.c1/user.slice/user-1000.slice/x"),
+            top("lxc.payload.c1")
+        );
+        assert_eq!(
+            kill_owner("/lxc.payload.c1/user-0.slice"),
+            top("lxc.payload.c1")
+        );
+        assert_eq!(kill_owner("/system.slice/a.service"), top("system.slice"));
+        assert_eq!(kill_owner("/"), top(""));
+        for not_a_user in [
             "/user.slice",
-            "/user-.slice",
-            "/user-1x.slice",
-            "/x/user-12.slicey",
+            "/user.slice/user-.slice",
+            "/user.slice/user-1x.slice",
         ] {
-            assert_eq!(kill_owner(system), None, "{system}");
+            assert_eq!(kill_owner(not_a_user), top("user.slice"), "{not_a_user}");
         }
+    }
+
+    fn kills(events: &[Event]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::OomKill { cgroup } => Some(cgroup.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -1888,24 +1929,64 @@ mod tests {
 
         let (events, left_out) = super::events(7, killed, crossed);
 
-        // Pressure always; then the system's eight, the other user's
-        // three and the flood's eight: nineteen kills of 5,103.
+        // Pressure always, first; then the system's eight, the other
+        // user's three and the flood's eight: nineteen kills of 5,103.
         assert!(matches!(events[0].kind, EventKind::PressureHigh { .. }));
-        let kills: Vec<&str> = events[1..]
-            .iter()
-            .map(|event| match &event.kind {
-                EventKind::OomKill { cgroup } => cgroup.as_str(),
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(kills.len(), 19);
+        let kept = kills(&events);
+        assert_eq!(kept.len(), 19);
         assert_eq!(left_out, 5103 - 19);
-        assert!(kills[..8].iter().all(|k| k.starts_with("/system.slice/")));
-        assert_eq!(kills.iter().filter(|k| k.contains("user-1000")).count(), 3);
-        assert_eq!(kills.iter().filter(|k| k.contains("user-1001")).count(), 8);
+        assert!(kept[..8].iter().all(|k| k.starts_with("/system.slice/")));
+        assert_eq!(kept.iter().filter(|k| k.contains("user-1000")).count(), 3);
+        assert_eq!(kept.iter().filter(|k| k.contains("user-1001")).count(), 8);
         assert!(events.iter().all(|event| event.at_ms == 7));
+    }
 
-        // Many owners: at most sixty-four in all, the system's first.
+    #[test]
+    fn a_tenant_with_a_tree_of_its_own_cannot_take_others_kills_out() {
+        // A container's tree, with slices named for users and for root.
+        let tenant = (0..8)
+            .flat_map(|uid| (0..8).map(move |n| format!("/lxc.payload.c1/user-{uid}.slice/{n}")));
+        let tenant = tenant.chain((0..8).map(|n| format!("/lxc.payload.c1/{n}")));
+        let real = [
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/a/b",
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/c/d",
+            "/user.slice/user-1001.slice/session-1.scope",
+            "/system.slice/sshd.service",
+        ];
+        let killed: Vec<String> = tenant.chain(real.map(String::from)).collect();
+
+        let (events, left_out) = super::events(7, killed, Vec::new());
+
+        // The tenant gets eight, as one owner; every real kill is kept.
+        let kept = kills(&events);
+        for real in real {
+            assert!(kept.contains(&real), "{real}: {kept:?}");
+        }
+        assert_eq!(kept.iter().filter(|k| k.starts_with("/lxc")).count(), 8);
+        assert_eq!(left_out, 72 - 8);
+    }
+
+    #[test]
+    fn of_one_owners_kills_the_shallowest_are_kept_whatever_the_order_found() {
+        let deep = (0..8).map(|n| format!("/user.slice/user-1000.slice/a/b/c/{n}"));
+        let shallow = [
+            "/user.slice/user-1000.slice/x",
+            "/user.slice/user-1000.slice/y",
+        ];
+        let killed: Vec<String> = deep.chain(shallow.map(String::from)).collect();
+        let mut reversed = killed.clone();
+        reversed.reverse();
+
+        for killed in [killed, reversed] {
+            let (events, left_out) = super::events(7, killed, Vec::new());
+            let kept = kills(&events);
+            assert_eq!((kept.len(), left_out), (8, 2));
+            assert_eq!(&kept[..2], &shallow);
+        }
+    }
+
+    #[test]
+    fn at_most_sixty_four_kills_are_kept_those_outside_users_slices_first() {
         let many: Vec<String> = (0..20)
             .flat_map(|uid| (0..8).map(move |n| format!("/user.slice/user-{uid}.slice/{n}")))
             .chain(std::iter::once("/".to_owned()))

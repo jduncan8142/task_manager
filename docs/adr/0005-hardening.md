@@ -97,22 +97,43 @@ choices in it are the author's unless said otherwise.
   lock file cannot be made, and a part of the path to the history that
   is not a directory, both status 1.
 - Decision 3, as built in #15: a sample keeps at most 8 OOM kills for
-  the cgroups below one `user-UID.slice`, and 8 for all other cgroups
-  together, the shallowest first, and at most 64 kills in all, the
-  system's first; pressure crossings (at most four, for the whole
-  system) are always kept. The kills left out are counted in the
-  `cgroup` collector's status of that snapshot. The numbers are the
-  author's. A user can make cgroups only below their own slice, so a
-  flood of kills by one user takes 8 events a sample: by arithmetic
-  from ADR 0003's sizes (paths of up to 4,096 characters), about 33 KiB
-  a sample, against 2.4 MiB before, so the events' share of the
-  default cap fills in hours of a kept-up flood rather than in about 26
-  samples. The other ways ADR 0003 lists are as they were: cgroups with
-  long names in full snapshots (their text was already bounded, 4 MiB of
-  paths a sample), and rollups made large. A share of the events' tier
-  for each user, which the recommendation named, is not built: an event
-  says which cgroup, not whose, and the share would need that in the
-  schema; it is left for the protocol work.
+  each owner and at most 64 in all; pressure crossings (at most four,
+  for the whole system) are always kept. An owner is a user, by
+  `/user.slice/user-UID.slice` and matched only there, or else the
+  cgroup at the top of the tree (`system.slice`, `machine.slice`, a
+  container's own); of each owner's kills the shallowest go first, and
+  of the 64 those outside users' slices. The numbers are the author's.
+  - That one user's flood takes 8 events a sample rests on an
+    assumption about the layout systemd makes: a user's own cgroups,
+    their user manager's and what it delegates, are all below their
+    slice. On a host without it every cgroup is under some top, and a
+    flood takes the 8 of its top. A tree delegated elsewhere (a
+    container, a service with `Delegate=`) is one owner, whatever slices
+    it names inside.
+  - What that costs the history, by arithmetic and not measured: 8 kills
+    with paths of 4,096 characters are 33 KiB a sample at one byte a
+    character, and up to about 190 KiB at the six bytes a character a
+    path may take when stored escaped. Against the default cap's events'
+    share (64 MiB) that is from about 340 to about 2,000 samples of a
+    kept-up flood, half an hour to three hours at 5 s, and less below 60
+    seconds of `--write-every` (ADR 0003 has the multiplier). Before, it
+    was about 26 samples. Compression, which such names may defeat, is
+    left out.
+  - The count of what was left out is said in the `cgroup` collector's
+    status of the snapshot, so it lasts as long as the full snapshot (a
+    day by default, minutes under the floods ADR 0003 describes), not as
+    long as the events; `tmcore events` does not show it.
+  - The other ways in ADR 0003 are as they were: cgroups with long names
+    in full snapshots (their text was already bounded, 4 MiB of paths a
+    sample), and rollups made large. A flood of one user's kills alone no
+    longer reaches the size at which a record of events ends early, so
+    the rollup a sample that took is from the kills of many owners now.
+  - A share of the events' tier for each owner, which the recommendation
+    named, is not built. The owner can be told from an OOM kill's cgroup
+    (pressure crossings have none), but the store would have to account
+    for each owner across its segments and remove the oldest of the one
+    over its share, which is not cheap; the bound per sample is. It is
+    left for later.
 - Whether an error at the start is a refusal is said by the store,
   which marks those it makes on purpose. Errors it makes from the
   system's (a failed look for SQLite files, with its path added) are

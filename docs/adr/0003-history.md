@@ -531,9 +531,12 @@ on-disk format to a spike.
   the store, with what the sampler's limits allow; only the first is
   new with the share, and the figures for the default cap, and the
   counts of samples, are arithmetic from the sizes measured.
-  - (Since #15 a sample keeps at most eight kills for one user's
-    cgroups and 64 in all, which bounds the floods below that rest on
-    kills; ADR [0005](0005-hardening.md).)
+  - (Since #15 a sample keeps at most eight kills for each owner, one
+    user or one tree at the top, and 64 in all, which bounds the floods
+    below that rest on kills; ADR [0005](0005-hardening.md) has the
+    arithmetic. The figures below are from before it. The bullets on
+    cgroups with long names in full snapshots and on rollups made large
+    stand as they are.)
   - The machine's own week of events is cheaper to push out than it
     was: an eighth of the cap in events does it, where it took the
     whole cap. One sample's events at the limit on paths made a record
