@@ -183,7 +183,10 @@ pub struct Store {
     removed: Removed,
     rebuilt: Rebuilt,
     /// Held for as long as the store lives; the lock goes when it closes.
-    _lock: File,
+    lock: File,
+    lock_path: PathBuf,
+    /// Writes that went through, of any tier (see [`Store::written`]).
+    written: u64,
 }
 
 impl Store {
@@ -206,23 +209,38 @@ impl Store {
         }
         // One of six, so it fits and is not zero.
         let write_every_ms = config.write_every.as_millis() as u64;
-        private_dir(&config.dir)?;
+        // What is refused here is refused on purpose, and starting again
+        // meets the same until someone changes it: such an error is
+        // marked (see [`is_refusal`]). An error the system raised, as a
+        // home directory not yet mounted can, is not.
+        private_dir(&config.dir).map_err(refusal)?;
         // Before the lock is made, so that a directory refused for what
-        // it holds is left as it was found.
-        detect(&config.dir)?;
+        // it holds gets no lock file in it.
+        detect(&config.dir).map_err(refusal)?;
 
+        let lock_path = config.dir.join("lock");
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .custom_flags(NOFOLLOW)
-            .open(config.dir.join("lock"))?;
-        ours_alone(&lock.metadata()?, &config.dir.join("lock"))?;
+            .open(&lock_path)
+            .map_err(|error| {
+                if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                    marked(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} is a symbolic link", lock_path.display()),
+                    )
+                } else {
+                    error
+                }
+            })?;
+        ours_alone(&lock.metadata()?, &lock_path).map_err(refusal)?;
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
             |errno| {
                 if errno == rustix::io::Errno::WOULDBLOCK {
-                    io::Error::new(
+                    marked(
                         io::ErrorKind::WouldBlock,
                         format!(
                             "another recorder is already writing to {}",
@@ -234,9 +252,12 @@ impl Store {
                 }
             },
         )?;
+        let backend = open_backend(&config.dir, true).map_err(refusal)?;
 
         let mut store = Self {
-            backend: open_backend(&config.dir, true)?,
+            backend,
+            lock_path,
+            written: 0,
             config,
             write_every_ms,
             minute: None,
@@ -244,7 +265,7 @@ impl Store {
             cut: Cut::default(),
             removed: Removed::default(),
             rebuilt: Rebuilt::default(),
-            _lock: lock,
+            lock,
         };
         // What an unclean stop left without its rollup or its events is
         // made again from the snapshots that were written. A history that
@@ -541,7 +562,37 @@ impl Store {
             results.push(self.append(Tier::Rollup, (rollup.start_ms, rollup.end_ms, payload)));
         }
         results.push(self.enforce_limits(now_ms));
-        results.into_iter().collect()
+        self.count_written(results)
+    }
+
+    /// Counts a write out as gone through if every part of it did, and
+    /// says the first failure if not.
+    fn count_written(&mut self, results: Vec<io::Result<()>>) -> io::Result<()> {
+        let result: io::Result<()> = results.into_iter().collect();
+        if result.is_ok() {
+            self.written += 1;
+        }
+        result
+    }
+
+    /// How many times this store has written out what it held, in a
+    /// flush or at the end of a stretch, with nothing failing. A
+    /// [`Store::record`] that returns `Ok` most often writes nothing:
+    /// this is how to tell that writing works.
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// Whether the lock file this store holds is still the one at its
+    /// name. If it was removed or replaced, another recorder can take a
+    /// lock of its own and write beside this one.
+    pub fn holds_lock(&self) -> io::Result<bool> {
+        let held = self.lock.metadata()?;
+        match fs::symlink_metadata(&self.lock_path) {
+            Ok(named) => Ok(named.dev() == held.dev() && named.ino() == held.ino()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Writes out the snapshots and the events in progress, and applies
@@ -557,7 +608,7 @@ impl Store {
         results.extend(snapshots.map(|record| self.append(Tier::Full, record)));
         results.extend(events.map(|record| self.append(Tier::Events, record)));
         results.push(self.enforce_limits(now_ms));
-        results.into_iter().collect()
+        self.count_written(results)
     }
 
     fn append(&mut self, tier: Tier, record: Pending) -> io::Result<()> {
@@ -1092,8 +1143,50 @@ fn private_dir(dir: &Path) -> io::Result<()> {
             ),
         ));
     }
-    // A directory that already existed keeps the mode it had.
+    // Ours alone, whatever mode it had.
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+}
+
+/// What marks an error as a refusal: see [`is_refusal`].
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn marked(kind: io::ErrorKind, why: String) -> io::Error {
+    io::Error::new(kind, Refused(why))
+}
+
+/// Marks an error this crate made to refuse something; leaves one that
+/// the system raised as it is.
+fn refusal(error: io::Error) -> io::Error {
+    let deliberate = error.raw_os_error().is_none()
+        && matches!(
+            error.kind(),
+            io::ErrorKind::PermissionDenied
+                | io::ErrorKind::InvalidInput
+                | io::ErrorKind::Unsupported
+        );
+    if deliberate {
+        marked(error.kind(), error.to_string())
+    } else {
+        error
+    }
+}
+
+/// Whether [`Store::open`] refused the directory on purpose: one that
+/// another user could have tampered with, a link, what is not a
+/// directory, history in the SQLite format, or another recorder at work
+/// there. Starting again meets the same until someone changes it. An
+/// error the system raised is not a refusal, even a permission denied.
+pub fn is_refusal(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Refused>())
 }
 
 /// Refuses what another user made. Nothing of the kind can appear inside a

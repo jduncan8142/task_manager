@@ -568,8 +568,9 @@ fn a_recorder_that_cannot_write_carries_on_and_writes_again_once_it_can() {
     let untouched = std::fs::read_dir(&full).unwrap().count() == 0;
     std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o500)).unwrap();
     let blocked = std::fs::File::create(full.join("probe")).is_err();
-    // At least one stretch ends while it cannot be written.
-    std::thread::sleep(Duration::from_secs(12));
+    // At least two stretches end while it cannot be written: the
+    // snapshots held between them must not pass for writing that works.
+    std::thread::sleep(Duration::from_secs(25));
     let running_while_blocked = recording.try_wait().unwrap().is_none();
     std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o700)).unwrap();
     // And at least one after.
@@ -584,7 +585,21 @@ fn a_recorder_that_cannot_write_carries_on_and_writes_again_once_it_can() {
     if blocked && untouched {
         assert!(said.contains("writing history failed"), "{said}");
         assert!(said.contains("recording goes on"), "{said}");
-        assert!(said.contains("writing history works again"), "{said}");
+        // Mended once, when a write went through after it was unblocked,
+        // and not after each snapshot that was only held.
+        assert_eq!(said.matches("works again").count(), 1, "{said}");
+        // Of the two or three stretches that failed in a row.
+        assert!(
+            ["after 2 failure(s)", "after 3 failure(s)"]
+                .iter()
+                .any(|count| said.contains(count)),
+            "{said}"
+        );
+        let mended = said.find("works again").unwrap();
+        assert!(
+            said.rfind("writing history failed").unwrap() < mended,
+            "{said}"
+        );
         let report = with_state(&["history"], state.path());
         let report: serde_json::Value = serde_json::from_str(&stdout(&report)).unwrap();
         assert!(report["full"]["records"].as_u64().unwrap() >= 1, "{said}");
@@ -601,25 +616,47 @@ fn a_recorder_whose_history_directory_goes_stops() {
     std::fs::remove_dir_all(&history).unwrap();
 
     // A stretch ends within ten seconds; its write finds nothing there.
-    let mut status = None;
-    for _ in 0..150 {
-        status = recording.try_wait().unwrap();
-        if status.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    if status.is_none() {
-        terminate(&recording);
-    }
-    let status = status.unwrap_or_else(|| recording.wait().unwrap());
+    let status = exit_within(&mut recording, Duration::from_secs(15));
     let said = said(&mut recording);
 
     if untouched {
-        // Not refused: a unit starts it again, to make the directory anew.
+        // On its own, and not refused: a unit starts it again, to make
+        // the directory anew.
+        let status = status.expect("it stops on its own");
         assert_eq!(status.code(), Some(1), "{said}");
         assert!(!history.exists(), "it is not made again by this recorder");
     }
+}
+
+/// Waits for a child to exit on its own, for `limit` at most; stops it
+/// if it has not, and says `None`.
+fn exit_within(child: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    let started = std::time::Instant::now();
+    while started.elapsed() < limit {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    terminate(child);
+    child.wait().unwrap();
+    None
+}
+
+#[test]
+fn a_recorder_whose_lock_is_removed_stops() {
+    let state = TempDir::new().unwrap();
+    let mut recording = recorder_writing_every_10(state.path());
+    std::thread::sleep(Duration::from_millis(1600));
+    std::fs::remove_file(state.path().join("history/lock")).unwrap();
+
+    // Seen at the next write, within ten seconds.
+    let status = exit_within(&mut recording, Duration::from_secs(15));
+    let said = said(&mut recording);
+
+    let status = status.expect("it stops on its own");
+    assert_eq!(status.code(), Some(1), "{said}");
+    assert!(said.contains("lock file was removed or replaced"), "{said}");
 }
 
 #[test]

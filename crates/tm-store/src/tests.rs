@@ -2946,7 +2946,7 @@ fn a_sqlite_history_is_refused_and_not_ignored() {
         let reading = Reader::open(&history).err().unwrap();
         let writing = Store::open(config(&dir)).err().unwrap();
 
-        for error in [reading, writing] {
+        for error in [&reading, &writing] {
             assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{left:?}");
             let said = error.to_string();
             assert!(said.contains("SQLite"), "{said}");
@@ -2970,6 +2970,7 @@ fn a_sqlite_history_is_refused_and_not_ignored() {
             assert!(!said.contains("another user"), "{said}");
             assert!(said.contains("is yours to delete"), "{said}");
         }
+        assert!(is_refusal(&writing), "{left:?}");
         // Nothing was started beside it, not even the lock.
         assert!(!history.join("full").exists(), "{left:?}");
         assert!(!history.join("lock").exists(), "{left:?}");
@@ -2992,6 +2993,72 @@ fn a_history_that_is_a_file_is_refused_by_name_and_left_as_it_was() {
     assert!(said.contains(&history.display().to_string()), "{said}");
     let mode = fs::metadata(&history).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o644);
+    assert!(is_refusal(&error));
+}
+
+#[test]
+fn what_is_refused_on_purpose_is_told_from_what_the_system_raised() {
+    // A link where the history should be, and a lock held by another
+    // recorder, are refusals.
+    let dir = TempDir::new().unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dir.path().join("history")).unwrap();
+    assert!(is_refusal(&Store::open(config(&dir)).err().unwrap()));
+
+    let dir = TempDir::new().unwrap();
+    let _first = Store::open(config(&dir)).unwrap();
+    let busy = Store::open(config(&dir)).err().unwrap();
+    assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+    assert!(is_refusal(&busy));
+
+    // A lock file that is a link is refused, not followed.
+    let dir = TempDir::new().unwrap();
+    let history = dir.path().join("history");
+    fs::create_dir(&history).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("target"), history.join("lock")).unwrap();
+    let linked = Store::open(config(&dir)).err().unwrap();
+    assert!(is_refusal(&linked), "{linked}");
+    assert!(
+        linked.to_string().contains("is a symbolic link"),
+        "{linked}"
+    );
+    assert!(!dir.path().join("target").exists());
+
+    // What the system raised is not, even a permission denied.
+    assert!(!is_refusal(&io::Error::from_raw_os_error(13)));
+    assert!(!is_refusal(&refusal(io::Error::from_raw_os_error(13))));
+    assert!(is_refusal(&refusal(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "belongs to another user"
+    ))));
+}
+
+#[test]
+fn a_store_says_when_it_has_written_and_whether_its_lock_is_still_its_own() {
+    let dir = TempDir::new().unwrap();
+    let mut store = store_writing_every(&dir, 10);
+    assert_eq!(store.written(), 0);
+
+    // Held, not written, until the stretch ends.
+    store.record(snapshot(T0)).unwrap();
+    store.record(snapshot(T0 + 5 * SECOND)).unwrap();
+    assert_eq!(store.written(), 0);
+    store.record(snapshot(T0 + 10 * SECOND)).unwrap();
+    assert_eq!(store.written(), 1);
+    store.flush().unwrap();
+    assert_eq!(store.written(), 2);
+    // A flush with nothing in it writes nothing.
+    store.flush().unwrap();
+    assert_eq!(store.written(), 2);
+
+    let lock = dir.path().join("history/lock");
+    assert!(store.holds_lock().unwrap());
+    fs::remove_file(&lock).unwrap();
+    assert!(!store.holds_lock().unwrap());
+    // Another file by its name is not the lock held.
+    fs::write(&lock, b"").unwrap();
+    assert!(!store.holds_lock().unwrap());
 }
 
 #[test]
