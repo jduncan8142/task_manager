@@ -118,7 +118,15 @@ choices in it are the author's unless said otherwise.
     kept-up flood, half an hour to three hours at 5 s, and less below 60
     seconds of `--write-every` (ADR 0003 has the multiplier). Before, it
     was about 26 samples. Compression, which such names may defeat, is
-    left out.
+    left out. Several owners flooding at once reach the 64: about 264 KiB
+    to 1.5 MiB a sample, some 45 to 250 samples of the share.
+  - The 64 are filled from the trees outside users' slices first, in
+    order of their names. A host with eight or more such trees with
+    kills in the same sample (eight containers, say, each with its own
+    top-level cgroup) leaves out every kill in `system.slice` and in
+    users' slices that sample; it is counted. Making such trees takes
+    root on the host, so no one gains by it who could not stop the
+    recorder; taking one kill from each owner in turn would spread it.
   - The count of what was left out is said in the `cgroup` collector's
     status of the snapshot, so it lasts as long as the full snapshot (a
     day by default, minutes under the floods ADR 0003 describes), not as
