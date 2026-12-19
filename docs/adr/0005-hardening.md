@@ -96,6 +96,23 @@ choices in it are the author's unless said otherwise.
 - Still restarted every ten seconds: a full disk at the start, where the
   lock file cannot be made, and a part of the path to the history that
   is not a directory, both status 1.
+- Decision 3, as built in #15: a sample keeps at most 8 OOM kills for
+  the cgroups below one `user-UID.slice`, and 8 for all other cgroups
+  together, the shallowest first, and at most 64 kills in all, the
+  system's first; pressure crossings (at most four, for the whole
+  system) are always kept. The kills left out are counted in the
+  `cgroup` collector's status of that snapshot. The numbers are the
+  author's. A user can make cgroups only below their own slice, so a
+  flood of kills by one user takes 8 events a sample: by arithmetic
+  from ADR 0003's sizes (paths of up to 4,096 characters), about 33 KiB
+  a sample, against 2.4 MiB before, so the events' share of the
+  default cap fills in hours of a kept-up flood rather than in about 26
+  samples. The other ways ADR 0003 lists are as they were: cgroups with
+  long names in full snapshots (their text was already bounded, 4 MiB of
+  paths a sample), and rollups made large. A share of the events' tier
+  for each user, which the recommendation named, is not built: an event
+  says which cgroup, not whose, and the share would need that in the
+  schema; it is left for the protocol work.
 - Whether an error at the start is a refusal is said by the store,
   which marks those it makes on purpose. Errors it makes from the
   system's (a failed look for SQLite files, with its path added) are

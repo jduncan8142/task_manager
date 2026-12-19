@@ -258,6 +258,7 @@ impl Sampler {
             None => Default::default(),
         };
 
+        let (events, kills_left_out) = events(wall_ms, killed, crossed);
         let snapshot = baseline.map(|baseline| Snapshot {
             schema_version: SCHEMA_VERSION,
             taken_at_ms: wall_ms,
@@ -268,6 +269,7 @@ impl Sampler {
                 cgroup_v2,
                 cgroups_cut,
                 pressure.is_some(),
+                kills_left_out,
             ),
             cpu: CpuStat {
                 usage: usage(baseline.reading.cpu.total, cpu.total),
@@ -277,7 +279,7 @@ impl Sampler {
                 load15,
             },
             memory,
-            events: events(wall_ms, killed, crossed),
+            events,
             pressure,
             processes,
             cgroups,
@@ -319,6 +321,7 @@ impl Sampler {
         cgroup_v2: bool,
         cgroups_cut: bool,
         psi: bool,
+        kills_left_out: usize,
     ) -> Capabilities {
         let status = |name: &str, available: bool, reason: &str| CollectorStatus {
             name: name.to_owned(),
@@ -337,6 +340,17 @@ impl Sampler {
                  or could not be listed, and the rest was not read",
                 self.options.max_cgroups
             ));
+        }
+        if kills_left_out > 0 {
+            let said = format!(
+                "incomplete: {kills_left_out} OOM kill(s) in this sample were left out of \
+                 its events (at most {MAX_SAMPLE_KILLS_PER_OWNER} for the cgroups below one \
+                 user's slice, and {MAX_SAMPLE_KILLS} in all)"
+            );
+            cgroup.reason = Some(match cgroup.reason.take() {
+                Some(earlier) => format!("{earlier}; {said}"),
+                None => said,
+            });
         }
         let mut proc = status("proc", true, "");
         if cmdlines_cut {
@@ -365,13 +379,65 @@ impl Sampler {
     }
 }
 
-fn events(at_ms: u64, killed: Vec<String>, crossed: Vec<EventKind>) -> Vec<Event> {
-    killed
+/// Most OOM kills kept in one sample for the cgroups of one owner: the
+/// cgroups below one `user-UID.slice`, or all the others together.
+const MAX_SAMPLE_KILLS_PER_OWNER: usize = 8;
+/// Most OOM kills kept in one sample.
+const MAX_SAMPLE_KILLS: usize = 64;
+
+/// Who a cgroup's kills count against: the user whose slice it is below,
+/// or the system. A user can make cgroups only below their own slice, so
+/// one user's flood of kills is bounded by their own share.
+fn kill_owner(cgroup: &str) -> Option<&str> {
+    cgroup.split('/').find_map(|part| {
+        part.strip_prefix("user-")
+            .and_then(|rest| rest.strip_suffix(".slice"))
+            .filter(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// The events of a sample, and how many OOM kills were left out of it.
+/// Pressure crossings (at most four, for the whole system) are always
+/// kept; of the kills, at most [`MAX_SAMPLE_KILLS_PER_OWNER`] for each
+/// owner (see [`kill_owner`]), the shallowest cgroups first, and at most
+/// [`MAX_SAMPLE_KILLS`] in all, the system's first. A cgroup with long
+/// names and a kill in it costs whoever records it; one user making
+/// thousands of them a sample must not take every other kill out of the
+/// record with them.
+fn events(at_ms: u64, mut killed: Vec<String>, crossed: Vec<EventKind>) -> (Vec<Event>, usize) {
+    let found = killed.len();
+    // The system's, then by owner, shallowest first within each.
+    killed.sort_by(|a, b| {
+        let key = |path: &String| {
+            let owner = kill_owner(path);
+            (
+                owner.is_some(),
+                owner.map(str::to_owned),
+                path.matches('/').count(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    let mut per_owner: HashMap<Option<String>, usize> = HashMap::new();
+    killed.retain(|cgroup| {
+        let count = per_owner
+            .entry(kill_owner(cgroup).map(str::to_owned))
+            .or_default();
+        *count += 1;
+        *count <= MAX_SAMPLE_KILLS_PER_OWNER
+    });
+    killed.truncate(MAX_SAMPLE_KILLS);
+    let left_out = found - killed.len();
+    let events = crossed
         .into_iter()
-        .map(|cgroup| EventKind::OomKill { cgroup })
-        .chain(crossed)
+        .chain(
+            killed
+                .into_iter()
+                .map(|cgroup| EventKind::OomKill { cgroup }),
+        )
         .map(|kind| Event { at_ms, kind })
-        .collect()
+        .collect();
+    (events, left_out)
 }
 
 /// The cgroups in which a process was OOM-killed since `before`, and what
@@ -1759,6 +1825,100 @@ mod tests {
         assert_eq!(snapshot.capabilities.mode, Mode::User);
         let cpu = snapshot.pressure.unwrap().cpu.unwrap();
         assert_eq!(cpu.some.unwrap().avg10, 0.01);
+    }
+
+    #[test]
+    fn kills_left_out_are_counted_in_the_cgroup_collectors_status() {
+        let sampler = Sampler::new(facts(), Options::default());
+        let status = |cut, left_out| {
+            let capabilities = sampler.capabilities(false, true, cut, true, left_out);
+            let cgroup = capabilities
+                .collectors
+                .into_iter()
+                .find(|c| c.name == "cgroup");
+            cgroup.unwrap()
+        };
+
+        assert_eq!(status(false, 0).reason, None);
+        let said = status(false, 5084);
+        assert!(said.available);
+        let reason = said.reason.unwrap();
+        assert!(
+            reason.starts_with("incomplete: 5084 OOM kill(s)"),
+            "{reason}"
+        );
+        // After what else it says.
+        let reason = status(true, 1).reason.unwrap();
+        assert!(
+            reason.contains("the rest was not read; incomplete: 1 OOM kill(s)"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn whose_kills_a_cgroup_counts_against() {
+        assert_eq!(
+            kill_owner("/user.slice/user-1000.slice/app.slice/x"),
+            Some("1000")
+        );
+        assert_eq!(kill_owner("/user.slice/user-0.slice"), Some("0"));
+        for system in [
+            "/",
+            "/system.slice/a.service",
+            "/user.slice",
+            "/user-.slice",
+            "/user-1x.slice",
+            "/x/user-12.slicey",
+        ] {
+            assert_eq!(kill_owner(system), None, "{system}");
+        }
+    }
+
+    #[test]
+    fn one_users_flood_of_kills_leaves_room_for_everyone_elses() {
+        let flood = (0..5000).map(|n| format!("/user.slice/user-1001.slice/f/{n}"));
+        let other = (0..3).map(|n| format!("/user.slice/user-1000.slice/app-{n}.scope"));
+        let system = (0..100).map(|n| format!("/system.slice/s{n}.service"));
+        let killed: Vec<String> = flood.chain(other).chain(system).collect();
+        let crossed = vec![EventKind::PressureHigh {
+            resource: Resource::Memory,
+            cgroup: None,
+            avg10: 0.5,
+        }];
+
+        let (events, left_out) = super::events(7, killed, crossed);
+
+        // Pressure always; then the system's eight, the other user's
+        // three and the flood's eight: nineteen kills of 5,103.
+        assert!(matches!(events[0].kind, EventKind::PressureHigh { .. }));
+        let kills: Vec<&str> = events[1..]
+            .iter()
+            .map(|event| match &event.kind {
+                EventKind::OomKill { cgroup } => cgroup.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(kills.len(), 19);
+        assert_eq!(left_out, 5103 - 19);
+        assert!(kills[..8].iter().all(|k| k.starts_with("/system.slice/")));
+        assert_eq!(kills.iter().filter(|k| k.contains("user-1000")).count(), 3);
+        assert_eq!(kills.iter().filter(|k| k.contains("user-1001")).count(), 8);
+        assert!(events.iter().all(|event| event.at_ms == 7));
+
+        // Many owners: at most sixty-four in all, the system's first.
+        let many: Vec<String> = (0..20)
+            .flat_map(|uid| (0..8).map(move |n| format!("/user.slice/user-{uid}.slice/{n}")))
+            .chain(std::iter::once("/".to_owned()))
+            .collect();
+        let (events, left_out) = super::events(7, many, Vec::new());
+        assert_eq!(
+            (events.len(), left_out),
+            (MAX_SAMPLE_KILLS, 161 - MAX_SAMPLE_KILLS)
+        );
+        assert!(matches!(&events[0].kind, EventKind::OomKill { cgroup } if cgroup == "/"));
+        // Few: all kept, nothing said.
+        let (events, left_out) = super::events(7, vec!["/a".into(), "/a/b".into()], Vec::new());
+        assert_eq!((events.len(), left_out), (2, 0));
     }
 
     #[test]
