@@ -153,7 +153,9 @@ choices in it are the author's unless said otherwise.
   holds the events of its period (up to its 64 MiB budget) to sort
   them. The lower limit on decompressed snapshots the triage named was
   not taken: it would refuse records the recorder writes (up to 60 MiB
-  of text).
+  of text). Lowering the writer's limit with it would keep fewer large
+  snapshots whole, without their text instead; that is the
+  maintainer's to decide, and was not put to him.
 - Whether an error at the start is a refusal is said by the store,
   which marks those it makes on purpose. Errors it makes from the
   system's (a failed look for SQLite files, with its path added) are
