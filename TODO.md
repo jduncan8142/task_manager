@@ -116,9 +116,10 @@ Then:
 - [x] Subscribe/stream (`subscribe`, and `live.*` with `after`/`wait_ms`)
 - [x] `tm-client`: local, SSH, host registry from `~/.ssh/config` (ADR 0010; `examples/query.rs`)
   - [ ] Reconnect and multi-host fan-out (with the front ends, phase 4); the project's own host list
-- [ ] Agentless probe script + parsing
+- [x] Agentless probe script + parsing (ADR 0011: `tm_client::probe`, a POSIX script read by `sh -s` over ssh, parsed into the collectors)
+  - [ ] Tier 2, a static binary copied to the host's cache directory (PLAN.md section 5)
 - [ ] musl + aarch64 builds
-- [ ] Fuzz targets for parsers
+- [ ] Fuzz targets for parsers (a mutation test of the probe's output runs with the tests, ADR 0011; targets for cargo-fuzz still to come)
 - [ ] What a one-minute summary keeps for each app, before the protocol fixes it. The maintainer's rule, 2026-12-05: the ten that lead by CPU, by memory, by disk, by network and by GPU, and the apps a user pins in the configuration, whatever they use. He named the five measures and the pins; that the ten are apps, and that the place is the one-minute summary, is how the author reads it. A pin matches name patterns against the unit or cgroup and against the command name: proposed by the author and agreed by the maintainer the same day. One app's history over time is read by going through the summaries: those of the dev workstation, about 6.4 days of them (9,287 records, 26.7 MiB as stored), were read and decoded in 0.35 s, and a day's in 0.06 s, each timed once. That finds an app only in the minutes where it led or was pinned. A summary today keeps the machine's totals and up to twenty processes and up to twenty cgroups: of each, the ten that lead by CPU together with the ten that lead by memory
   - What each measure needs. Disk per process is collected already. Network per process needs the optional privileged eBPF helper (phase 6), so on an install without it the list by network stays empty. GPU per process comes with its collector (phase 6). What an app is, beyond a process or a cgroup, comes with the systemd collector
   - Still to weigh, size: up to fifty leaders of each kind and the pins, where a summary has up to twenty

@@ -95,3 +95,34 @@ fn a_host_is_reached_through_ssh() {
     };
     assert!(error.to_string().contains("ssh said: refused"), "{error}");
 }
+
+#[test]
+fn a_host_with_nothing_installed_is_read_by_the_probe() {
+    let dir = TempDir::new().unwrap();
+    // Stands in for ssh to a host without tmcore: runs the shell it is
+    // asked for, here.
+    let ssh = dir.path().join("ssh");
+    std::fs::write(
+        &ssh,
+        "#!/bin/sh\n\
+         case \"$*\" in *' -o BatchMode=yes '*' -- bare-host sh -s') ;; *) exit 9 ;; esac\n\
+         exec sh -s\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let snapshot = tm_client::probe::snapshot("bare-host", &ssh).unwrap();
+    // The same machine as tmcore sees it.
+    let ours: tm_schema::Snapshot = serde_json::from_slice(
+        &Command::new(TMCORE)
+            .args(["query", "--interval-ms", "200"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(snapshot.host.hostname, ours.host.hostname);
+    assert_eq!(snapshot.host.cpus, ours.host.cpus);
+    assert_eq!(snapshot.memory.total, ours.memory.total);
+    assert!(snapshot.processes.iter().any(|p| p.pid == 1));
+    assert!(tm_client::probe::snapshot("-oProxyCommand=x", &ssh).is_err());
+}

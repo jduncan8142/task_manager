@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The agentless probe: a snapshot of a host with nothing installed.
+//! A fixed shell script ([`SCRIPT`], `probe.sh`) is given to `sh -s`
+//! over ssh; it reads the files tm samples from, twice a second apart,
+//! and writes them out as hex, and nothing to the host. The files are
+//! read here into [`MemSource`]s and sampled with the collectors of
+//! `tm-collect`, as the files of this machine are.
+//!
+//! What the script sends is not trusted: the whole is read up to
+//! [`MAX_PROBE_BYTES`], each file up to what `tm-collect` reads of one,
+//! paths are checked, and a file whose text is not what `od` writes is
+//! passed over.
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use tm_collect::{HostFacts, MAX_FILE_BYTES, MemSource, Options, Sampler};
+use tm_schema::{Mode, Snapshot};
+
+use crate::{Error, SSH_OPTIONS, Target, check, keep_the_end, quoted};
+
+/// The script, as `sh -s` on the host reads it.
+pub const SCRIPT: &str = include_str!("probe.sh");
+/// Most the script's output may be: about three bytes of hex for one of
+/// a file, for two captures of up to 20,000 processes and 2,000 cgroups.
+pub const MAX_PROBE_BYTES: usize = 256 << 20;
+/// Most files in one capture.
+pub const MAX_FILES: usize = 200_000;
+/// Longest path taken.
+const MAX_PATH_BYTES: usize = 4096;
+
+/// What the script sent, read.
+#[derive(Debug)]
+pub struct Probed {
+    pub facts: HostFacts,
+    /// Each capture's files and its time, in Unix milliseconds.
+    pub captures: Vec<(u64, MemSource)>,
+}
+
+/// A snapshot of `host`, through `ssh` (see [`crate::Client::connect_via`]
+/// for how it is run), by the probe.
+pub fn snapshot(host: &str, ssh: &Path) -> Result<Snapshot, Error> {
+    let Target::Ssh(host) = Target::ssh(host)? else {
+        return Err(Error::Invalid("not a host".into()));
+    };
+    let mut child = Command::new(ssh)
+        .args(SSH_OPTIONS)
+        .arg("--")
+        .arg(&host)
+        .args(["sh", "-s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let (Some(mut stdin), Some(stdout), Some(stderr)) = pipes else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Error::Io(io::Error::other("ssh started without pipes")));
+    };
+    let said = keep_the_end(stderr);
+    // Small enough for the pipe's buffer, so it is written whole before
+    // anything is read.
+    let written = stdin.write_all(SCRIPT.as_bytes());
+    drop(stdin);
+    let mut output = Vec::new();
+    let read = stdout
+        .take(MAX_PROBE_BYTES as u64 + 1)
+        .read_to_end(&mut output);
+    let _ = child.kill();
+    let status = child.wait()?;
+    let said = || {
+        let kept = said.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        quoted(String::from_utf8_lossy(&kept).trim())
+    };
+    if let Err(error) = written.and(read.map(|_| ())) {
+        return Err(Error::Io(io::Error::new(
+            error.kind(),
+            format!("{error}; ssh said: {}", said()),
+        )));
+    }
+    if output.len() > MAX_PROBE_BYTES {
+        return Err(Error::Protocol(format!(
+            "the probe wrote more than {MAX_PROBE_BYTES} bytes"
+        )));
+    }
+    if !output.ends_with(b"X\n") {
+        return Err(Error::Protocol(format!(
+            "the probe did not finish ({status}); ssh said: {}",
+            said()
+        )));
+    }
+    snapshot_from(&output)
+}
+
+/// A snapshot from what the script wrote.
+pub fn snapshot_from(output: &[u8]) -> Result<Snapshot, Error> {
+    let Probed { facts, captures } = parse(output)?;
+    let [(_, first), (wall_ms, second)] = <[_; 2]>::try_from(captures)
+        .map_err(|_| Error::Protocol("the probe did not send two captures".into()))?;
+    let uptime = |source: &MemSource| {
+        use tm_collect::Source;
+        let text = source.read_text("proc/uptime").ok()?;
+        let seconds: f64 = text.split_whitespace().next()?.parse().ok()?;
+        (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
+    };
+    let (Some(before), Some(after)) = (uptime(&first), uptime(&second)) else {
+        return Err(Error::Protocol("the probe sent no uptime".into()));
+    };
+    let options = Options {
+        // Two readings: each process's owner and command line at both.
+        identity_refresh: 1,
+        ..Options::default()
+    };
+    let mut sampler = Sampler::new(facts, options);
+    let sampled = |error: tm_collect::Error| Error::Invalid(format!("the probe: {error}"));
+    sampler
+        .sample(&first, wall_ms.saturating_sub(1000), before)
+        .map_err(sampled)?;
+    let snapshot = sampler
+        .sample(&second, wall_ms, after)
+        .map_err(sampled)?
+        .ok_or_else(|| Error::Invalid("the probe: no snapshot from two readings".into()))?;
+    check::snapshot(&snapshot)?;
+    Ok(snapshot)
+}
+
+/// Reads what the script wrote (see `probe.sh` for its form).
+pub fn parse(output: &[u8]) -> Result<Probed, Error> {
+    let bad = |why: &str| Error::Protocol(format!("the probe: {why}"));
+    let mut lines = output.split(|&byte| byte == b'\n');
+    let header = lines.next().unwrap_or_default();
+    let header = std::str::from_utf8(header).map_err(|_| bad("a header that is not text"))?;
+    let mut fields = header.split(' ');
+    let (Some("H"), Some(ticks), Some(page), Some(arch), Some(uid), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err(bad("no header"));
+    };
+    let number = |text: &str| text.parse::<u64>().ok().filter(|n| *n > 0);
+    let (Some(clock_ticks_per_s), Some(page_size)) = (number(ticks), number(page)) else {
+        return Err(bad("clock ticks or page size that are not numbers"));
+    };
+    let arch = arch.trim();
+    if arch.is_empty() || arch.len() > 64 || !arch.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(bad("an architecture that is not a name"));
+    }
+    let facts = HostFacts {
+        clock_ticks_per_s,
+        page_size,
+        arch: arch.to_owned(),
+        mode: if uid == "0" { Mode::System } else { Mode::User },
+    };
+
+    let mut captures: Vec<(u64, MemSource)> = Vec::new();
+    // The file being read, if it is still whole: its path and bytes.
+    let mut file: Option<(String, Vec<u8>)> = None;
+    let mut files = 0;
+    let mut ended = false;
+    for line in lines {
+        let kept = |file: &mut Option<(String, Vec<u8>)>, captures: &mut Vec<(u64, MemSource)>| {
+            if let (Some((path, bytes)), Some((_, source))) = (file.take(), captures.last_mut()) {
+                source.insert(&path, bytes);
+            }
+        };
+        if let Some(rest) = line.strip_prefix(b"F ") {
+            kept(&mut file, &mut captures);
+            files += 1;
+            if files > MAX_FILES {
+                return Err(bad("too many files"));
+            }
+            file = std::str::from_utf8(rest)
+                .ok()
+                .filter(|path| path_taken(path))
+                .map(|path| (path.to_owned(), Vec::new()));
+        } else if let Some(rest) = line.strip_prefix(b"C ") {
+            kept(&mut file, &mut captures);
+            if captures.len() == 2 {
+                return Err(bad("more than two captures"));
+            }
+            let seconds = std::str::from_utf8(rest)
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .ok_or_else(|| bad("a capture without its time"))?;
+            captures.push((seconds.saturating_mul(1000), MemSource::new()));
+            files = 0;
+        } else if line == b"X" {
+            kept(&mut file, &mut captures);
+            ended = true;
+            break;
+        } else if let Some((_, bytes)) = &mut file
+            && !hex_line(line, bytes)
+        {
+            // Not what od writes: a path with a line break in it, or
+            // worse. The file is passed over.
+            file = None;
+        }
+    }
+    if !ended {
+        return Err(bad("no end"));
+    }
+    Ok(Probed { facts, captures })
+}
+
+/// A path the collectors may read: relative, without `.` or `..` or
+/// empty parts, and no control characters.
+fn path_taken(path: &str) -> bool {
+    path.len() <= MAX_PATH_BYTES
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// Adds the bytes of one line of `od -An -v -tx1` to `bytes`, up to what
+/// a collector reads of a file. False if it is not such a line.
+fn hex_line(line: &[u8], bytes: &mut Vec<u8>) -> bool {
+    let digit = |byte: u8| (byte as char).to_digit(16);
+    for word in line
+        .split(|&byte| byte == b' ')
+        .filter(|word| !word.is_empty())
+    {
+        let [high, low] = word else {
+            return false;
+        };
+        let (Some(high), Some(low)) = (digit(*high), digit(*low)) else {
+            return false;
+        };
+        if bytes.len() < MAX_FILE_BYTES {
+            bytes.push((high * 16 + low) as u8);
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use tm_collect::Source;
+
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes
+            .chunks(16)
+            .map(|chunk| {
+                let words: String = chunk.iter().map(|byte| format!(" {byte:02x}")).collect();
+                format!("{words}\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn files_are_read_back_from_hex() {
+        let output = format!(
+            "H 100 4096 x86_64 1000\nC 1700000000\nF proc/1/cmdline\n{}F proc/../etc/shadow\n{}F a\nnot hex\nX\n",
+            hex(b"sh\0-c\0echo hi\0"),
+            hex(b"secret"),
+        );
+        let probed = parse(output.as_bytes()).unwrap();
+        assert_eq!(probed.facts.clock_ticks_per_s, 100);
+        assert_eq!(probed.facts.mode, Mode::User);
+        let (wall_ms, source) = &probed.captures[0];
+        assert_eq!(*wall_ms, 1_700_000_000_000);
+        assert_eq!(source.read("proc/1/cmdline").unwrap(), b"sh\0-c\0echo hi\0");
+        assert!(source.read("proc/../etc/shadow").is_err());
+        assert!(source.read("a").is_err());
+    }
+
+    #[test]
+    fn what_is_not_the_probes_is_refused() {
+        for output in [
+            "",
+            "H 0 4096 x86_64 0\nX\n",
+            "H 100 4096 x86_64 0\nC 1\nC 2\nC 3\nX\n",
+            "H 100 4096 x86_64 0\nC 1\n",
+        ] {
+            assert!(parse(output.as_bytes()).is_err(), "{output:?}");
+        }
+    }
+
+    /// Mutations of what the script sent from this machine: whatever
+    /// they make of it, reading never panics. A cheap stand-in for a
+    /// fuzzer that runs with the tests on stable Rust; each case runs the
+    /// collectors' parsers on altered kernel text.
+    #[test]
+    fn altered_output_is_refused_or_read_without_panicking() {
+        let output = run_here();
+        // xorshift: the same cases every run.
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..100 {
+            let mut altered = output.clone();
+            for _ in 0..(next() % 64 + 1) {
+                let at = (next() % altered.len() as u64) as usize;
+                match next() % 4 {
+                    0 => altered[at] = next() as u8,
+                    1 => altered[at] = b"0123456789abcdef \n"[(next() % 18) as usize],
+                    2 => {
+                        altered.remove(at);
+                    }
+                    _ => altered.insert(at, b"F proc/1/stat\n"[(next() % 14) as usize]),
+                }
+            }
+            let _ = snapshot_from(&altered);
+        }
+    }
+
+    fn run_here() -> Vec<u8> {
+        let mut child = Command::new("sh")
+            .arg("-s")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(SCRIPT.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap().stdout
+    }
+
+    /// The script, run here: what it sends makes a snapshot of this
+    /// machine.
+    #[test]
+    fn the_script_makes_a_snapshot_of_this_machine() {
+        let snapshot = snapshot_from(&run_here()).unwrap();
+        assert!(!snapshot.processes.is_empty());
+        let me = std::process::id();
+        assert!(snapshot.processes.iter().any(|process| process.pid == me));
+        assert!(snapshot.interval_ms >= 900, "{}", snapshot.interval_ms);
+    }
+}
