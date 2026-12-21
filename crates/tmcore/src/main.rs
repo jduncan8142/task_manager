@@ -75,8 +75,8 @@ fn main() -> ExitCode {
         },
         // A recorder that is running answers the session, with its
         // history; otherwise this process samples for it.
-        Command::Stdio(args) => match paths::socket_path(|name| std::env::var_os(name))
-            .and_then(|path| socket::relay(&path))
+        Command::Stdio(args) => match paths::client_socket_path(|name| std::env::var_os(name))
+            .and_then(|path| socket::relay(&path, args.redact))
         {
             Some(relayed) => relayed,
             None => match run(&args, true) {
@@ -269,6 +269,7 @@ fn run(args: &RunArgs, stdio: bool) -> Result<(), Ended> {
         // answer from.
         (stdio || store.is_some()) && state_dir.is_some() && history.is_ok_and(|dir| dir.is_dir()),
         probe.mode(),
+        args.redact,
         args.host_interval,
         args.interval,
     );

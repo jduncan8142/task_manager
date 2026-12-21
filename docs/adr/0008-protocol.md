@@ -46,7 +46,8 @@ Builds on [0005](0005-hardening.md), item 4, and
   can be tens of megabytes.
 - A snapshot is serialized once for each client that asks for it or
   subscribes; it is not kept as text. With few clients that costs less
-  than holding the text.
+  than holding the text. (Changed by [0009](0009-socket.md): the newest
+  is serialized once and shared.)
 - A failed reader that had begun its answer ends the session.
   `history.events` cannot say that its answer was cut short.
 - `history.at` is answered to the second, as `query --at @<seconds>` is.
@@ -61,7 +62,9 @@ Builds on [0005](0005-hardening.md), item 4, and
   write goes through or fails. With `stdio` the process still ends when
   its input does.
 - Over ssh, each session is a process of its own with its own sampler:
-  someone holding a key can start as many as sshd allows.
+  someone holding a key can start as many as sshd allows. (Changed by
+  [0009](0009-socket.md): with a recorder running, a session is passed
+  on to it, and costs a relay process.)
 - Before the socket (security review of this change; done in
   [0009](0009-socket.md), filtering by serving the recorder's own user
   and root alone): a bound on

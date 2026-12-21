@@ -53,6 +53,8 @@ pub struct Context {
     /// Whether a history directory exists to ask.
     pub history: bool,
     pub mode: Mode,
+    /// Whether live answers have secret-looking arguments masked.
+    pub redacted: bool,
     pub host_interval: Duration,
     pub interval: Duration,
     /// Reader processes running now, for all connections.
@@ -71,6 +73,7 @@ impl Context {
         state_dir: Option<PathBuf>,
         history: bool,
         mode: Mode,
+        redacted: bool,
         host_interval: Duration,
         interval: Duration,
     ) -> Self {
@@ -79,6 +82,7 @@ impl Context {
             state_dir,
             history,
             mode,
+            redacted,
             host_interval,
             interval,
             readers: AtomicUsize::new(0),
@@ -127,14 +131,16 @@ type Output<W> = Mutex<Out<W>>;
 /// writing to it fails. Notifications are written by a thread of the
 /// connection's own; each message is written whole under one lock.
 ///
-/// `input_ended` is called as soon as no more requests will be read,
-/// before waiting for the thread of notifications, which may be held
-/// up by a client that does not read.
+/// `hang_up` is called as soon as no more requests will be read, before
+/// waiting for the thread of notifications, which may be held up by a
+/// client that does not read; and when a notice cannot be written, so
+/// that the requests are not waited for either. It is to end the
+/// connection: once, or more than once.
 pub fn serve(
     context: &Context,
     input: impl Read,
     output: impl Write + Send,
-    input_ended: impl FnOnce(),
+    hang_up: impl Fn() + Sync,
 ) -> io::Result<()> {
     let output = Mutex::new(Out {
         writer: output,
@@ -143,10 +149,14 @@ pub fn serve(
     let subscription = Mutex::new(Subscription::default());
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
-        scope.spawn(|| notify(context, &subscription, &output, &done));
+        scope.spawn(|| {
+            if notify(context, &subscription, &output, &done).is_err() {
+                hang_up();
+            }
+        });
         let served = requests(context, input, &output, &subscription);
         done.store(true, Ordering::Relaxed);
-        input_ended();
+        hang_up();
         served
     })
 }
@@ -380,6 +390,7 @@ fn hello_result(context: &Context) -> Hello {
             live: true,
             subscribe: true,
             history: context.history,
+            redacted: context.redacted,
             actions: false,
         },
         intervals: Intervals {
@@ -515,26 +526,35 @@ fn write_message(output: &Output<impl Write>, message: &impl Serialize) -> io::R
             "an answer was cut short; nothing more is written",
         ));
     }
-    let mut buffered = io::BufWriter::with_capacity(64 << 10, &mut output.writer);
-    serde_json::to_writer(&mut buffered, message).map_err(|error| match error.io_error_kind() {
-        Some(kind) => io::Error::new(kind, error),
-        None => io::Error::other(error),
-    })?;
-    buffered.write_all(b"\n")?;
-    buffered.flush()?;
-    drop(buffered);
-    output.writer.flush()
+    let written = (|| {
+        let mut buffered = io::BufWriter::with_capacity(64 << 10, &mut output.writer);
+        serde_json::to_writer(&mut buffered, message).map_err(|error| {
+            match error.io_error_kind() {
+                Some(kind) => io::Error::new(kind, error),
+                None => io::Error::other(error),
+            }
+        })?;
+        buffered.write_all(b"\n")?;
+        buffered.flush()?;
+        drop(buffered);
+        output.writer.flush()
+    })();
+    // Part of the message may have gone: whatever came after it would
+    // not be read as it was meant.
+    if written.is_err() {
+        output.broken = true;
+    }
+    written
 }
 
-/// Sends a subscriber what is new, until the connection is done. A
-/// failed write ends the connection's notices; the requests loop finds
-/// the same failure on its next write.
+/// Sends a subscriber what is new, until the connection is done or a
+/// write fails.
 fn notify(
     context: &Context,
     subscription: &Mutex<Subscription>,
     output: &Output<impl Write>,
     done: &AtomicBool,
-) {
+) -> io::Result<()> {
     #[derive(Serialize)]
     struct HostNotice {
         number: u64,
@@ -588,10 +608,9 @@ fn notify(
                 current.snapshots = Some(number);
             }
         }
-        if sent.is_err() {
-            return;
-        }
+        sent?;
     }
+    Ok(())
 }
 
 /// The first argument of a reader process: what `main` knows it by.

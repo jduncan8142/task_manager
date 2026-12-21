@@ -5,13 +5,13 @@
 //! The socket is in a directory only its owner may enter, and is itself
 //! the owner's only; each client's credentials are checked as well, so
 //! that only the recorder's own user (or root) is served. In system
-//! mode, where the recorder sees every user's processes, that means
-//! root alone until answers are filtered for each caller (PLAN.md,
-//! section 8; phase 6).
+//! mode, where the recorder sees every user's processes, that means the
+//! service's user and root until answers are filtered for each caller
+//! (PLAN.md, section 8; phase 6).
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +34,8 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A socket being listened on, removed when dropped.
 pub struct Listening {
     path: PathBuf,
+    /// Held while the socket is: whoever holds it owns the path.
+    _lock: File,
 }
 
 impl Drop for Listening {
@@ -44,23 +46,39 @@ impl Drop for Listening {
 
 /// Makes the socket at `path` and serves it from a thread of its own.
 /// Refuses a directory that others may enter or that is not the
-/// owner's, and a socket that another process is listening on.
+/// owner's, and a socket that another recorder holds.
+///
+/// The recorder that holds `tmcore.lock` beside it owns the path, so a
+/// socket found there by the holder is stale. The socket is bound under
+/// another name, made the owner's only, and then renamed into place: it
+/// appears listening, with its mode already set.
 pub fn listen(path: &Path, context: Arc<Context>) -> io::Result<Listening> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("the socket's path has no directory"))?;
-    private_dir(dir)?;
+    private_dir(dir, true)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(dir.join("tmcore.lock"))?;
+    if let Err(error) =
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+    {
+        return Err(if error == rustix::io::Errno::WOULDBLOCK {
+            io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("another recorder listens on {}", path.display()),
+            )
+        } else {
+            error.into()
+        });
+    }
     match fs::symlink_metadata(path) {
-        Ok(found) if found.file_type().is_socket() => {
-            // One that answers belongs to a recorder that is running.
-            if UnixStream::connect(path).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!("another recorder listens on {}", path.display()),
-                ));
-            }
-            fs::remove_file(path)?;
-        }
+        Ok(found) if found.file_type().is_socket() => fs::remove_file(path)?,
         Ok(_) => {
             return Err(io::Error::other(format!(
                 "{} is there and is not a socket; it is left as it is",
@@ -70,22 +88,32 @@ pub fn listen(path: &Path, context: Arc<Context>) -> io::Result<Listening> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let listener = UnixListener::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    let binding = dir.join(format!("tmcore.sock.{}", std::process::id()));
+    let _ = fs::remove_file(&binding);
+    let listener = UnixListener::bind(&binding)?;
+    let placed = fs::set_permissions(&binding, fs::Permissions::from_mode(0o600))
+        .and_then(|()| fs::rename(&binding, path));
+    if let Err(error) = placed {
+        let _ = fs::remove_file(&binding);
+        return Err(error);
+    }
     let listening = Listening {
         path: path.to_owned(),
+        _lock: lock,
     };
     thread::spawn(move || accept(&listener, &context));
     Ok(listening)
 }
 
-/// Makes `dir` if it is not there, the owner's only, and refuses one
-/// that is a link, not the owner's, or open to others.
-fn private_dir(dir: &Path) -> io::Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
+/// Refuses `dir` if it is a link, not the owner's, or open to others;
+/// with `make`, makes it the owner's only first if it is not there.
+fn private_dir(dir: &Path, make: bool) -> io::Result<()> {
+    if make {
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
     }
     let found = fs::symlink_metadata(dir)?;
     let euid = rustix::process::geteuid().as_raw();
@@ -169,22 +197,73 @@ fn serve(context: &Context, stream: UnixStream) -> io::Result<()> {
     })
 }
 
+/// The id of the `hello` a relay sends before passing a session on.
+const RELAY_HELLO_ID: &str = "tmcore-stdio";
+/// How long a relay waits for the recorder's `hello`, which waits up to
+/// three seconds for a first snapshot.
+const RELAY_HELLO_WAIT: Duration = Duration::from_secs(5);
+/// Longest `hello` answer a relay reads.
+const RELAY_HELLO_BYTES: usize = 1 << 20;
+
 /// Passes a session between standard input and output and the socket at
 /// `path`, until either end closes. `None` if there is no recorder there
-/// to pass it to.
+/// to pass it to, or none that will do: one that is full, or that does
+/// not mask command lines when `redacted` is asked for (a forced
+/// `tmcore stdio` cannot turn masking off, PLAN.md section 8). Then
+/// `stdio` samples for itself.
 ///
-/// A socket served by another user (other than root) is not trusted
-/// with the session: answering is refused rather than falling back, so
-/// that the mistake is seen.
-pub fn relay(path: &Path) -> Option<io::Result<()>> {
-    let stream = UnixStream::connect(path).ok()?;
+/// The directory is checked as the recorder checks it. A socket served
+/// by another user (other than root) is not trusted with the session:
+/// answering is refused rather than falling back, so that the mistake is
+/// seen.
+pub fn relay(path: &Path, redacted: bool) -> Option<io::Result<()>> {
+    private_dir(path.parent()?, false).ok()?;
+    let mut stream = UnixStream::connect(path).ok()?;
     if !allowed(&stream) {
         return Some(Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{} is served by another user", path.display()),
         )));
     }
-    Some(relay_on(stream))
+    let hello = relay_hello(&mut stream).ok()?;
+    let usable = hello.get("id").and_then(serde_json::Value::as_str) == Some(RELAY_HELLO_ID)
+        && hello
+            .pointer("/result/features/redacted")
+            .and_then(serde_json::Value::as_bool)
+            .is_some_and(|masked| masked || !redacted);
+    if !usable {
+        return None;
+    }
+    stream.set_read_timeout(None).ok()?;
+    Some(relay_on(stream).or_else(|error| match error.kind() {
+        // The client went; that is how a session ends.
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => Ok(()),
+        _ => Err(error),
+    }))
+}
+
+/// Says `hello` for the relay and returns the answer: the line before
+/// any the client asks for, read a byte at a time so that nothing of
+/// what follows is taken.
+fn relay_hello(stream: &mut UnixStream) -> io::Result<serde_json::Value> {
+    stream.set_read_timeout(Some(RELAY_HELLO_WAIT))?;
+    let hello = serde_json::json!({
+        "jsonrpc": "2.0", "id": RELAY_HELLO_ID, "method": "hello",
+        "params": {"versions": [tm_schema::protocol::PROTOCOL_VERSION], "client": "tmcore stdio"}
+    });
+    writeln!(stream, "{hello}")?;
+    let mut line = Vec::new();
+    let mut byte = [0];
+    while line.len() < RELAY_HELLO_BYTES {
+        if stream.read(&mut byte)? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if byte[0] == b'\n' {
+            return serde_json::from_slice(&line).map_err(io::Error::other);
+        }
+        line.push(byte[0]);
+    }
+    Err(io::Error::other("the recorder's hello is too long"))
 }
 
 fn relay_on(stream: UnixStream) -> io::Result<()> {
@@ -223,15 +302,16 @@ mod tests {
     fn the_directory_must_be_the_owners_alone() {
         let root = tempfile::TempDir::new().unwrap();
         let made = root.path().join("made");
-        private_dir(&made).unwrap();
+        private_dir(&made, true).unwrap();
         assert_eq!(fs::metadata(&made).unwrap().mode() & 0o777, 0o700);
         let open = root.path().join("open");
         fs::create_dir(&open).unwrap();
         fs::set_permissions(&open, fs::Permissions::from_mode(0o750)).unwrap();
-        assert!(private_dir(&open).is_err());
+        assert!(private_dir(&open, true).is_err());
         let link = root.path().join("link");
         std::os::unix::fs::symlink(&made, &link).unwrap();
-        assert!(private_dir(&link).is_err());
+        assert!(private_dir(&link, true).is_err());
+        assert!(private_dir(&root.path().join("missing"), false).is_err());
     }
 
     #[test]

@@ -378,9 +378,9 @@ struct Recorder {
 
 impl Recorder {
     /// With no `state`, records nothing.
-    fn start(runtime: &TempDir, state: Option<&TempDir>) -> Self {
+    fn start(runtime: &TempDir, state: Option<&TempDir>, extra: &[&str]) -> Self {
         let mut command = command(Some(runtime.path()));
-        command.args(["run", "--interval", "2"]);
+        command.args(["run", "--interval", "2"]).args(extra);
         match state {
             Some(state) => command.arg("--state-dir").arg(state.path()),
             None => command.args(["--no-store", "--jsonl"]),
@@ -433,7 +433,7 @@ impl Drop for Recorder {
 #[test]
 fn a_recorder_serves_its_socket_and_stdio_passes_sessions_to_it() {
     let (runtime, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-    let recorder = Recorder::start(&runtime, Some(&state));
+    let recorder = Recorder::start(&runtime, Some(&state), &[]);
     let dir = runtime.path().join("tm");
     assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
     let found = std::fs::symlink_metadata(&recorder.socket).unwrap();
@@ -467,7 +467,7 @@ fn a_recorder_serves_its_socket_and_stdio_passes_sessions_to_it() {
 #[test]
 fn a_recorder_serves_so_many_clients_at_once() {
     let runtime = TempDir::new().unwrap();
-    let recorder = Recorder::start(&runtime, None);
+    let recorder = Recorder::start(&runtime, None, &[]);
     let mut sessions: Vec<Session> = (0..16)
         .map(|_| {
             let mut session = Session::socket(&recorder.socket);
@@ -478,6 +478,10 @@ fn a_recorder_serves_so_many_clients_at_once() {
     let mut refused = Session::socket(&recorder.socket);
     let answer = refused.line();
     assert_eq!(answer["error"]["code"], -32004, "{answer}");
+    // stdio, finding the recorder full, samples for itself (every 5 s).
+    let mut standalone = Session::stdio(command(Some(runtime.path())).arg("stdio"));
+    assert_eq!(standalone.hello().intervals.snapshot_ms, 5000);
+    standalone.end();
     // One leaving makes room for another.
     sessions.pop().unwrap().end();
     let started = Instant::now();
@@ -503,7 +507,7 @@ fn a_recorder_serves_so_many_clients_at_once() {
 fn a_second_recorder_leaves_the_first_ones_socket_alone() {
     let runtime = TempDir::new().unwrap();
     let (first_state, second_state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-    let first = Recorder::start(&runtime, Some(&first_state));
+    let first = Recorder::start(&runtime, Some(&first_state), &[]);
     let mut second = command(Some(runtime.path()))
         .args(["run", "--interval", "1", "--state-dir"])
         .arg(second_state.path())
@@ -545,4 +549,25 @@ fn a_runtime_directory_others_may_enter_is_not_used() {
     assert!(!dir.join("tmcore.sock").exists());
     let _ = recorder.kill();
     let _ = recorder.wait();
+}
+
+#[test]
+fn stdio_masking_command_lines_is_not_passed_to_a_recorder_that_does_not() {
+    let runtime = TempDir::new().unwrap();
+    let recorder = Recorder::start(&runtime, None, &["--no-redact"]);
+    let mut session = Session::socket(&recorder.socket);
+    assert!(!session.hello().features.redacted);
+    session.end();
+    let mut masked = Session::stdio(command(Some(runtime.path())).arg("stdio"));
+    let hello = masked.hello();
+    assert!(hello.features.redacted);
+    assert_eq!(
+        hello.intervals.snapshot_ms, 5000,
+        "stdio samples for itself"
+    );
+    masked.end();
+    let mut unmasked = Session::stdio(command(Some(runtime.path())).args(["stdio", "--no-redact"]));
+    assert_eq!(unmasked.hello().intervals.snapshot_ms, 2000);
+    unmasked.end();
+    recorder.stop();
 }

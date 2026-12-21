@@ -112,7 +112,7 @@ Then:
 - [x] Protocol spec (JSON-RPC over NDJSON), versioning, capability handshake (docs/protocol.md, ADR 0008; types in `tm-schema`, `tmcore schema --protocol`)
 - [x] Unix socket server with peer-cred check; `tmcore stdio` mode (ADR 0008, ADR 0009: the recorder's own user and root are served, 16 clients and 2 reader processes at once, 10 s write timeout; `stdio` passes a session on to a running recorder, else samples in its own process, with history from a reader process with a 1 GiB limit, D4)
   - [ ] Per-caller filtering, so that a system-mode recorder can serve other users (PLAN.md section 8, phase 6)
-  - [ ] Tests of a client of another user being refused, and of the write timeout
+  - [ ] Tests of a client of another user being refused, of the write timeout, and of the cap of two reader processes
 - [x] Subscribe/stream (`subscribe`, and `live.*` with `after`/`wait_ms`)
 - [ ] `tm-client`: local, SSH, host registry from `~/.ssh/config`
 - [ ] Agentless probe script + parsing
