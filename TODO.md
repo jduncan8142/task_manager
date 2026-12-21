@@ -103,7 +103,7 @@ Hardening first, ahead of the socket work (the maintainer, 2026-12-05). These ar
 Then:
 - [x] RAM ring buffer for live queries and subscribers (ADR 0006): 300 host samples and 3 snapshots, numbered, bounded by count and size; nothing reads it until the socket server
 - [x] Sampling tiers (host faster than processes), with a window per tier in the schema (ADR 0006): `HostSample` every `--host-interval` (default 1 s) with its own `interval_ms`; snapshots every `--interval`; the slow tier (identities, host names) about once a minute, or at every snapshot above a minute
-- [ ] Self-footprint budget and back-off under pressure
+- [x] Self-footprint budget and back-off (ADR 0007): `--cpu-budget` (default 1% of a core, checked each minute); over it both intervals double, up to eight times, snapshots at most a minute apart; under half, one doubling undone. Back-off on system pressure not built (asked the maintainer 2026-12-21, recommended not)
 - [ ] Bring CPU at the 5s default under 0.5% of one core (carried from phase 1, which closed at 0.6 to 0.8%; 0.85 to 0.87% over the day of T1's run; options in the T2 write-up, tiers among them)
 - [ ] Footprint of `below` for comparison (carried from phase 1; not installed on the dev machine)
 - [ ] Protocol spec (JSON-RPC over NDJSON), versioning, capability handshake

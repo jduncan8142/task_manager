@@ -36,6 +36,12 @@ Options for run:
                             figures (CPU, memory, load, pressure), kept
                             in memory for live readers and not recorded
                             (1 to --interval, default 1)
+  --cpu-budget <PERCENT>    Share of one CPU the recorder may use,
+                            averaged over a minute (0-100, default 1; 0
+                            for none). Past it, both intervals are
+                            doubled, up to eight times and snapshots at
+                            most a minute apart, and shortened again
+                            once it uses under half
   --jsonl                   Also print one snapshot per line
   --no-store                Do not record history (needs --jsonl)
   --no-redact               Do not mask secret-looking command-line
@@ -108,6 +114,8 @@ pub struct RunArgs {
     pub interval: Duration,
     /// The fast tier: how often the host's own figures are sampled.
     pub host_interval: Duration,
+    /// Share of one CPU the recorder may use, in percent; 0 for none.
+    pub cpu_budget_percent: u64,
     pub redact: bool,
     pub jsonl: bool,
     /// `None` with `--no-store`.
@@ -212,6 +220,7 @@ fn query(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
 fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     let mut interval = Duration::from_secs(5);
     let mut host_interval = None;
+    let mut cpu_budget_percent = 1;
     let (mut redact, mut jsonl, mut no_store) = (true, false, false);
     let mut store = StoreArgs::default();
     let mut store_option = None;
@@ -235,6 +244,9 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
                     1,
                     300,
                 )?));
+            }
+            Long("cpu-budget") => {
+                cpu_budget_percent = number(&mut parser, "--cpu-budget", 0, 100)?;
             }
             Long("jsonl") => jsonl = true,
             Long("no-store") => no_store = true,
@@ -281,6 +293,7 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     Ok(Command::Run(RunArgs {
         interval,
         host_interval,
+        cpu_budget_percent,
         redact,
         jsonl,
         store,
@@ -431,6 +444,7 @@ mod tests {
             RunArgs {
                 interval: Duration::from_secs(5),
                 host_interval: Duration::from_secs(1),
+                cpu_budget_percent: 1,
                 redact: true,
                 jsonl: false,
                 store: Some(StoreArgs::default()),
@@ -458,7 +472,10 @@ mod tests {
             "15",
             "--host-interval",
             "2",
+            "--cpu-budget",
+            "0",
         ]);
+        assert_eq!(args.cpu_budget_percent, 0);
 
         assert_eq!(args.interval, Duration::from_secs(2));
         assert_eq!(args.host_interval, Duration::from_secs(2));
