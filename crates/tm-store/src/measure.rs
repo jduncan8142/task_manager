@@ -126,7 +126,7 @@ fn what_writing_more_often_costs() {
                     last_ms = last_ms.max(snapshot.taken_at_ms);
                     snapshots += 1;
                     let mut snapshot = Some(snapshot);
-                    timed(&mut || store.record(snapshot.take().unwrap()).unwrap());
+                    timed(&mut || store.record(&mut snapshot.take().unwrap()).unwrap());
                 }
                 Ok(true)
             })

@@ -13,3 +13,4 @@ Each record states the context, the decision, and what follows from it.
 | [0003](0003-history.md) | How history is kept | Accepted; segment files (T1, decided 2026-12-05); how often history is written is adjustable; the size of the events' share (item 7) is the author's choice; what a failed write does amended by 0005 |
 | [0004](0004-collection-limits.md) | Limits on what one sample may cost | Accepted |
 | [0005](0005-hardening.md) | Hardening before the socket | Accepted (2026-12-19) |
+| [0006](0006-tiers-and-ring.md) | Sampling tiers and the live ring | Accepted (2026-12-21) |

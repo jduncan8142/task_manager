@@ -101,8 +101,9 @@ Hardening first, ahead of the socket work (the maintainer, 2026-12-05). These ar
     - The measurement's figures are of a quiet disk. At `--write-every 10` there are 3.5 times as many syncs, each in line with sampling; what a sync costs under another user's I/O load was not measured
 
 Then:
-- [ ] RAM ring buffer for live queries and subscribers
-- [ ] Sampling tiers (host faster than processes), with a window per tier in the schema; self-footprint budget and back-off
+- [x] RAM ring buffer for live queries and subscribers (ADR 0006): 300 host samples and 3 snapshots, numbered, bounded by count and size; nothing reads it until the socket server
+- [x] Sampling tiers (host faster than processes), with a window per tier in the schema (ADR 0006): `HostSample` every `--host-interval` (default 1 s) with its own `interval_ms`; snapshots every `--interval`; the slow tier (identities, host names) about once a minute at any interval
+- [ ] Self-footprint budget and back-off under pressure
 - [ ] Bring CPU at the 5s default under 0.5% of one core (carried from phase 1, which closed at 0.6 to 0.8%; 0.85 to 0.87% over the day of T1's run; options in the T2 write-up, tiers among them)
 - [ ] Footprint of `below` for comparison (carried from phase 1; not installed on the dev machine)
 - [ ] Protocol spec (JSON-RPC over NDJSON), versioning, capability handshake

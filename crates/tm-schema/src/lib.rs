@@ -144,6 +144,27 @@ pub struct Snapshot {
     pub events: Vec<Event>,
 }
 
+/// The host's own figures at one moment, without its processes and
+/// cgroups: what the fast tier of a live collector samples, every second
+/// by default, between full [`Snapshot`]s. Not kept in history.
+///
+/// It has a window of its own: rates in it describe the
+/// [`HostSample::interval_ms`] since the writer's previous host sample,
+/// not since its previous snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HostSample {
+    pub schema_version: u32,
+    pub taken_at_ms: u64,
+    /// Length of the window that the CPU figures cover: the time since
+    /// the writer's previous host sample.
+    pub interval_ms: u64,
+    pub cpu: CpuStat,
+    pub memory: MemStat,
+    /// System-wide pressure stall information.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<Pressure>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HostInfo {
     pub hostname: String,
@@ -1445,6 +1466,33 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn host_samples_round_trip_and_match_their_schema() {
+        let snapshot = full();
+        let sample = HostSample {
+            schema_version: SCHEMA_VERSION,
+            taken_at_ms: snapshot.taken_at_ms,
+            interval_ms: 1000,
+            cpu: snapshot.cpu,
+            memory: snapshot.memory,
+            pressure: snapshot.pressure,
+        };
+        let text = serde_json::to_string(&sample).unwrap();
+        assert_eq!(serde_json::from_str::<HostSample>(&text).unwrap(), sample);
+        let schema = serde_json::to_value(schemars::schema_for!(HostSample)).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let json: Value = serde_json::from_str(&text).unwrap();
+        assert!(validator.is_valid(&json));
+        // No pressure on the host: the field is left out, not null.
+        let bare = HostSample {
+            pressure: None,
+            ..sample
+        };
+        let json = serde_json::to_value(&bare).unwrap();
+        assert!(json.get("pressure").is_none());
+        assert!(validator.is_valid(&json));
     }
 
     #[test]

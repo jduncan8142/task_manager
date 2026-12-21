@@ -187,14 +187,14 @@ fn measure(label: &str, machine: Made) {
         machine.sample.store(sample, Ordering::Relaxed);
         let wall_ms = 1_700_000_100_000 + sample * 5000;
         let mono = Duration::from_secs(sample * 5);
-        if let Some(snapshot) = sampler.sample(&machine, wall_ms, mono).unwrap() {
+        if let Some(mut snapshot) = sampler.sample(&machine, wall_ms, mono).unwrap() {
             incomplete |= snapshot
                 .capabilities
                 .collectors
                 .iter()
                 .filter_map(|collector| collector.reason.as_deref())
                 .any(|reason| reason.starts_with("incomplete"));
-            store.record(snapshot).unwrap();
+            store.record(&mut snapshot).unwrap();
         }
     }
     store.flush().unwrap();
