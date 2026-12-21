@@ -66,7 +66,8 @@ the limits and checks are the author's). Builds on
 - `examples/query.rs` prints a snapshot from the local recorder, from a
   host (`--host`), or from history (`--at`): the query of phase 3's exit
   criterion until `tm` exists.
-- A host with nothing installed is reached by the agentless probe, next.
+- A host with nothing installed is reached by the agentless probe
+  ([0011](0011-agentless-probe.md)).
 - A server that sends a line of 128 MiB costs the client up to twice
   that while it is read, and its decoding; a front end that watches many
   hosts may want a lower cap. How many events `history.events` answers

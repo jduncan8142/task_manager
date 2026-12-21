@@ -1,23 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Prints one snapshot as JSON, from the local recorder or from a host:
 //!
-//!   cargo run -p tm-client --example query -- [--host HOST] [--at SECONDS]
+//!   cargo run -p tm-client --example query -- [--host HOST [--agentless]] [--at SECONDS]
 //!   cargo run -p tm-client --example query -- --hosts
 //!
-//! Without `--host`, asks the recorder on this machine. With `--at`, asks
-//! its history about that time (seconds since the Unix epoch). `--hosts`
-//! lists the hosts in `~/.ssh/config`.
+//! Without `--host`, asks the recorder on this machine. With `--host`,
+//! asks `tmcore stdio` on the host, and if that cannot be reached (tmcore
+//! is not installed there), the agentless probe; `--agentless` goes to the
+//! probe at once. With `--at`, asks the history about that time (seconds
+//! since the Unix epoch). `--hosts` lists the hosts in `~/.ssh/config`.
 
 use std::io::Write;
 use std::process::ExitCode;
 
-use tm_client::{Client, Target, ssh_config};
+use std::path::Path;
+
+use tm_client::{Client, Target, probe, ssh_config};
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
-    let (mut host, mut at) = (None, None);
+    let (mut host, mut at, mut agentless) = (None, None, false);
     let usage = || {
-        eprintln!("usage: query [--host HOST] [--at SECONDS] | --hosts");
+        eprintln!("usage: query [--host HOST [--agentless]] [--at SECONDS] | --hosts");
         ExitCode::from(2)
     };
     while let Some(arg) = args.next() {
@@ -30,6 +34,7 @@ fn main() -> ExitCode {
                 Some(seconds) => at = Some(seconds),
                 None => return usage(),
             },
+            "--agentless" => agentless = true,
             "--hosts" => {
                 return match ssh_config::user_hosts() {
                     Ok(hosts) => {
@@ -41,6 +46,26 @@ fn main() -> ExitCode {
             }
             _ => return usage(),
         }
+    }
+    if agentless || (host.is_some() && at.is_none()) {
+        // Live, from a host: tmcore there first, then the probe.
+        let host = match host {
+            Some(host) if at.is_none() => host,
+            _ => return usage(),
+        };
+        let snapshot = if agentless {
+            probe::snapshot(&host, Path::new("ssh"))
+        } else {
+            probe::live_snapshot(&host, Path::new("ssh"))
+        };
+        return match snapshot.and_then(|snapshot| {
+            let json = serde_json::to_string(&snapshot).map_err(std::io::Error::other)?;
+            writeln!(std::io::stdout(), "{json}")?;
+            Ok(())
+        }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => fail(&error),
+        };
     }
     let target = match host {
         Some(host) => Target::ssh(&host),
