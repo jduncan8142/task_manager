@@ -9,6 +9,7 @@ mod cli;
 mod live;
 mod paths;
 mod server;
+mod socket;
 mod when;
 
 use std::io::{self, Write};
@@ -72,10 +73,17 @@ fn main() -> ExitCode {
             Err(Ended::Refused(error)) => return refused(&error),
             Err(Ended::Failed(error)) => Err(error),
         },
-        Command::Stdio(args) => match run(&args, true) {
-            Ok(()) => Ok(()),
-            Err(Ended::Refused(error)) => return refused(&error),
-            Err(Ended::Failed(error)) => Err(error),
+        // A recorder that is running answers the session, with its
+        // history; otherwise this process samples for it.
+        Command::Stdio(args) => match paths::socket_path(|name| std::env::var_os(name))
+            .and_then(|path| socket::relay(&path))
+        {
+            Some(relayed) => relayed,
+            None => match run(&args, true) {
+                Ok(()) => Ok(()),
+                Err(Ended::Refused(error)) => return refused(&error),
+                Err(Ended::Failed(error)) => Err(error),
+            },
         },
         Command::Events(args) => {
             let now_ms = wall_ms();
@@ -242,27 +250,46 @@ fn run(args: &RunArgs, stdio: bool) -> Result<(), Ended> {
     let mut every = args.interval;
     // What live readers are served from.
     let live = Arc::new(live::Live::default());
-    if stdio {
-        // Worked out once, here: a reader process is given it and no
-        // environment to work it out from.
-        let history = history_dir(
-            args.store
-                .as_ref()
-                .and_then(|store| store.state_dir.as_deref()),
-        );
-        let state_dir = history
+    // Worked out once, here: a reader process is given it and no
+    // environment to work it out from.
+    let history = history_dir(
+        args.store
             .as_ref()
-            .ok()
-            .and_then(|dir| dir.parent())
-            .map(Path::to_path_buf);
-        let context = server::Context {
-            live: Arc::clone(&live),
-            history: state_dir.is_some() && history.is_ok_and(|dir| dir.is_dir()),
-            state_dir,
-            mode: probe.mode(),
-            host_interval: args.host_interval,
-            interval: args.interval,
-        };
+            .and_then(|store| store.state_dir.as_deref()),
+    );
+    let state_dir = history
+        .as_ref()
+        .ok()
+        .and_then(|dir| dir.parent())
+        .map(Path::to_path_buf);
+    let context = server::Context::new(
+        Arc::clone(&live),
+        state_dir.clone(),
+        // A recorder told not to record has no history of its own to
+        // answer from.
+        (stdio || store.is_some()) && state_dir.is_some() && history.is_ok_and(|dir| dir.is_dir()),
+        probe.mode(),
+        args.host_interval,
+        args.interval,
+    );
+    // Removes the socket when the recorder ends.
+    let mut _listening = None;
+    if !stdio && args.socket {
+        match paths::socket_path(|name| std::env::var_os(name)) {
+            Some(path) => match socket::listen(&path, Arc::new(context)) {
+                Ok(listening) => _listening = Some(listening),
+                Err(error) => reports.say(format!(
+                    "tmcore: not serving local clients ({}); recording goes on",
+                    printable(&error.to_string())
+                )),
+            },
+            None => reports.say(
+                "tmcore: not serving local clients: neither $RUNTIME_DIRECTORY nor \
+                 $XDG_RUNTIME_DIR is set; recording goes on"
+                    .to_owned(),
+            ),
+        }
+    } else if stdio {
         // The session ends when the client's end of standard input does,
         // or when writing to it fails.
         let stopper = stopper.clone();

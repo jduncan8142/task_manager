@@ -62,7 +62,9 @@ Builds on [0005](0005-hardening.md), item 4, and
   its input does.
 - Over ssh, each session is a process of its own with its own sampler:
   someone holding a key can start as many as sshd allows.
-- Before the socket (security review of this change): a bound on
+- Before the socket (security review of this change; done in
+  [0009](0009-socket.md), filtering by serving the recorder's own user
+  and root alone): a bound on
   connections and on reader processes at once; write timeouts, and a
   subscriber that falls behind skipping to the newest; a snapshot
   serialized once for every client that asks for it; filtering by the

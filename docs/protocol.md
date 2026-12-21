@@ -9,13 +9,19 @@ Schema. Decisions behind it: [ADR 0008](adr/0008-protocol.md).
 JSON-RPC 2.0, one message per line (newline-delimited JSON), UTF-8. The
 same on every transport:
 
+- The recorder's Unix socket: `$RUNTIME_DIRECTORY/tmcore.sock`, else
+  `$XDG_RUNTIME_DIR/tm/tmcore.sock`, in a directory only its user may
+  enter, mode 0600. Only the recorder's own user and root are served.
+  At most 16 clients at once; one more is sent error `-32004` and
+  closed. A client that does not read what it is sent for 10 seconds
+  loses its session. ([ADR 0009](adr/0009-socket.md))
 - `tmcore stdio`: standard input and output. Over ssh this is
-  `ssh host tmcore stdio`. It samples in its own process for as long as
-  the session lasts and answers history questions from the history
-  directory if there is one. Its first snapshot comes a second after it
-  starts, and `hello` waits up to three seconds for it. (Once the recorder serves a socket, `stdio`
-  will pass the session on to it.)
-- The recorder's Unix socket (next change).
+  `ssh host tmcore stdio`. If a recorder serves the socket, the session
+  is passed on to it, with its history. Otherwise `stdio` samples in its
+  own process for as long as the session lasts and answers history
+  questions from the history directory if there is one; its first
+  snapshot comes a second after it starts, and `hello` waits up to three
+  seconds for it.
 
 A request line is at most 64 KiB, newline included; a longer one is
 answered with error `-32003` and the session is ended. Responses and

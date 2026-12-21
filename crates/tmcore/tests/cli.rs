@@ -13,8 +13,14 @@ use tempfile::TempDir;
 use tm_schema::{CollectorStatus, HistoryPoint, Resolution, Snapshot};
 use tm_store::{Config, Store};
 
+/// tmcore, with no runtime directory: a recorder a test starts is not to
+/// make its socket outside the test's own directories.
 fn command() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tmcore"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tmcore"));
+    command
+        .env_remove("RUNTIME_DIRECTORY")
+        .env_remove("XDG_RUNTIME_DIR");
+    command
 }
 
 fn tmcore<S: AsRef<OsStr>>(args: &[S]) -> Output {

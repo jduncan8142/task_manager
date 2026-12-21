@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Speaks the protocol to `tmcore stdio` (docs/protocol.md).
 
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -11,37 +14,76 @@ use tm_schema::protocol::{Hello, HostNotice, HostSamples, NumberedSnapshot, Snap
 use tm_schema::{Event, HistoryPoint, Snapshot};
 use tm_store::{Config, Store};
 
+/// tmcore, with no runtime directory unless one is given: a recorder
+/// running on the machine is not to answer a test's session, and a test
+/// is not to make a socket outside its own directories.
+fn command(runtime: Option<&Path>) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tmcore"));
+    command
+        .env_remove("RUNTIME_DIRECTORY")
+        .env_remove("XDG_RUNTIME_DIR");
+    if let Some(runtime) = runtime {
+        command.env("XDG_RUNTIME_DIR", runtime);
+    }
+    command
+}
+
 struct Session {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+    child: Option<Child>,
+    input: Option<Box<dyn Write>>,
+    output: BufReader<Box<dyn Read>>,
+    /// On a socket: dropping a copy of it closes nothing.
+    socket: Option<UnixStream>,
     next_id: u64,
 }
 
 impl Session {
     fn start(state: &TempDir) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tmcore"))
-            .args(["stdio", "--interval", "1", "--state-dir"])
-            .arg(state.path())
+        Self::stdio(
+            command(None)
+                .args(["stdio", "--interval", "1", "--state-dir"])
+                .arg(state.path()),
+        )
+    }
+
+    fn stdio(command: &mut Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
         let input = child.stdin.take().unwrap();
-        let output = BufReader::new(child.stdout.take().unwrap());
+        let output = BufReader::new(Box::new(child.stdout.take().unwrap()) as Box<dyn Read>);
         Self {
-            child,
-            input,
+            child: Some(child),
+            input: Some(Box::new(input)),
             output,
+            socket: None,
+            next_id: 1,
+        }
+    }
+
+    /// A session straight on a recorder's socket.
+    fn socket(path: &Path) -> Self {
+        let stream = UnixStream::connect(path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        Self {
+            child: None,
+            input: Some(Box::new(stream.try_clone().unwrap())),
+            output: BufReader::new(Box::new(stream.try_clone().unwrap())),
+            socket: Some(stream),
             next_id: 1,
         }
     }
 
     fn send(&mut self, line: &str) {
-        self.input.write_all(line.as_bytes()).unwrap();
-        self.input.write_all(b"\n").unwrap();
-        self.input.flush().unwrap();
+        let input = self.input.as_mut().unwrap();
+        input.write_all(line.as_bytes()).unwrap();
+        input.write_all(b"\n").unwrap();
+        input.flush().unwrap();
     }
 
     fn line(&mut self) -> Value {
@@ -86,10 +128,19 @@ impl Session {
 
     /// Ends the session as a client does, by closing its input.
     fn end(mut self) {
-        drop(self.input);
+        drop(self.input.take());
+        if let Some(socket) = &self.socket {
+            socket.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        let Some(mut child) = self.child.take() else {
+            // On a socket the recorder ends the session in turn.
+            let mut rest = Vec::new();
+            self.output.read_to_end(&mut rest).unwrap();
+            return;
+        };
         let started = Instant::now();
         loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
+            if let Some(status) = child.try_wait().unwrap() {
                 assert!(status.success(), "{status}");
                 return;
             }
@@ -104,7 +155,7 @@ impl Session {
 
 /// A snapshot of this machine, from `tmcore query`.
 fn snapshot() -> Snapshot {
-    let output = Command::new(env!("CARGO_BIN_EXE_tmcore"))
+    let output = command(None)
         .args(["query", "--interval-ms", "100"])
         .output()
         .unwrap();
@@ -287,13 +338,13 @@ fn a_request_of_the_longest_length_is_read() {
 
 #[test]
 fn a_reader_is_only_for_history() {
-    let output = Command::new(env!("CARGO_BIN_EXE_tmcore"))
+    let output = command(None)
         .args(["--as-reader", "query"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     let state = TempDir::new().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_tmcore"))
+    let output = command(None)
         .args(["--as-reader", "query", "--at", "@1000", "--state-dir"])
         .arg(state.path())
         .output()
@@ -316,4 +367,182 @@ fn a_request_too_long_ends_the_session() {
     let mut rest = String::new();
     assert_eq!(session.output.read_line(&mut rest).unwrap(), 0);
     session.end();
+}
+
+/// A recorder started with its runtime directory in `runtime`, stopped
+/// and waited for when dropped.
+struct Recorder {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Recorder {
+    /// With no `state`, records nothing.
+    fn start(runtime: &TempDir, state: Option<&TempDir>) -> Self {
+        let mut command = command(Some(runtime.path()));
+        command.args(["run", "--interval", "2"]);
+        match state {
+            Some(state) => command.arg("--state-dir").arg(state.path()),
+            None => command.args(["--no-store", "--jsonl"]),
+        };
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let socket = runtime.path().join("tm").join("tmcore.sock");
+        let started = Instant::now();
+        while !socket.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "no socket at {}",
+                socket.display()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Self { child, socket }
+    }
+
+    /// Stops the recorder and returns what it said on standard error.
+    fn stop(mut self) -> String {
+        let status = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut said = String::new();
+        self.child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut said)
+            .unwrap();
+        assert!(self.child.wait().unwrap().success(), "{said}");
+        said
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn a_recorder_serves_its_socket_and_stdio_passes_sessions_to_it() {
+    let (runtime, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let recorder = Recorder::start(&runtime, Some(&state));
+    let dir = runtime.path().join("tm");
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    let found = std::fs::symlink_metadata(&recorder.socket).unwrap();
+    assert!(found.file_type().is_socket());
+    assert_eq!(found.permissions().mode() & 0o777, 0o600);
+
+    let mut session = Session::socket(&recorder.socket);
+    let hello = session.hello();
+    assert_eq!(hello.intervals.snapshot_ms, 2000);
+    assert!(hello.features.history);
+    let latest: NumberedSnapshot =
+        session.result("live.snapshot", json!({"after": 0, "wait_ms": 10000}));
+    assert!(latest.number >= 1);
+    session.end();
+
+    // stdio, with the recorder's runtime directory, is answered by the
+    // recorder: its interval, not the 5 s stdio would sample at.
+    let mut relayed = Session::stdio(command(Some(runtime.path())).arg("stdio"));
+    assert_eq!(relayed.hello().intervals.snapshot_ms, 2000);
+    let _: NumberedSnapshot = relayed.result("live.snapshot", json!({}));
+    relayed.end();
+
+    let socket = recorder.socket.clone();
+    recorder.stop();
+    assert!(
+        !socket.exists(),
+        "the socket is removed when the recorder ends"
+    );
+}
+
+#[test]
+fn a_recorder_serves_so_many_clients_at_once() {
+    let runtime = TempDir::new().unwrap();
+    let recorder = Recorder::start(&runtime, None);
+    let mut sessions: Vec<Session> = (0..16)
+        .map(|_| {
+            let mut session = Session::socket(&recorder.socket);
+            session.hello();
+            session
+        })
+        .collect();
+    let mut refused = Session::socket(&recorder.socket);
+    let answer = refused.line();
+    assert_eq!(answer["error"]["code"], -32004, "{answer}");
+    // One leaving makes room for another.
+    sessions.pop().unwrap().end();
+    let started = Instant::now();
+    loop {
+        // A refusal may come as a reset: the request it was sent went
+        // unread.
+        let mut next = UnixStream::connect(&recorder.socket).unwrap();
+        let mut answer = String::new();
+        let _ = next
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"versions\":[0]}}\n")
+            .and_then(|()| BufReader::new(&next).read_line(&mut answer));
+        if answer.contains("\"result\"") {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{answer}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(sessions);
+    recorder.stop();
+}
+
+#[test]
+fn a_second_recorder_leaves_the_first_ones_socket_alone() {
+    let runtime = TempDir::new().unwrap();
+    let (first_state, second_state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let first = Recorder::start(&runtime, Some(&first_state));
+    let mut second = command(Some(runtime.path()))
+        .args(["run", "--interval", "1", "--state-dir"])
+        .arg(second_state.path())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(second.stderr.take().unwrap());
+    let mut line = String::new();
+    said.read_line(&mut line).unwrap();
+    assert!(line.contains("another recorder listens"), "{line}");
+    // It records on regardless.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(second.try_wait().unwrap().is_none());
+    let _ = second.kill();
+    let _ = second.wait();
+    let mut session = Session::socket(&first.socket);
+    assert_eq!(session.hello().intervals.snapshot_ms, 2000);
+    session.end();
+    first.stop();
+}
+
+#[test]
+fn a_runtime_directory_others_may_enter_is_not_used() {
+    let runtime = TempDir::new().unwrap();
+    let dir = runtime.path().join("tm");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut recorder = command(Some(runtime.path()))
+        .args(["run", "--interval", "1", "--no-store", "--jsonl"])
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(recorder.stderr.take().unwrap());
+    let mut line = String::new();
+    said.read_line(&mut line).unwrap();
+    assert!(line.contains("nobody else may enter"), "{line}");
+    assert!(!dir.join("tmcore.sock").exists());
+    let _ = recorder.kill();
+    let _ = recorder.wait();
 }
