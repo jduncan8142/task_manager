@@ -17,3 +17,4 @@ Each record states the context, the decision, and what follows from it.
 | [0007](0007-footprint-budget.md) | The recorder's CPU budget | Accepted in part (2026-12-21; decision 3 awaits the maintainer) |
 | [0008](0008-protocol.md) | The protocol and `tmcore stdio` | Accepted (2026-12-21) |
 | [0009](0009-socket.md) | The recorder's socket | Accepted (2026-12-21) |
+| [0010](0010-client.md) | `tm-client` | Accepted (2026-12-21) |
