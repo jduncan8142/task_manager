@@ -320,7 +320,7 @@ impl Client {
                     let _ = child.wait();
                     return Err(Error::Io(io::Error::other("ssh started without pipes")));
                 };
-                let said = keep_the_end(stderr);
+                let (said, _) = keep_the_end(stderr);
                 let mut conn = Conn::new(Box::new(input), Box::new(output), Some(child));
                 conn.stderr = Some(said);
                 Self::begin(conn)
@@ -456,10 +456,13 @@ impl Client {
 
 /// Reads what ssh writes on its standard error, from a thread, keeping
 /// the last [`SSH_STDERR_BYTES`] of it.
-pub(crate) fn keep_the_end(mut stderr: ChildStderr) -> Arc<Mutex<Vec<u8>>> {
+/// The thread's handle, if it started, ends with ssh's standard error.
+pub(crate) fn keep_the_end(
+    mut stderr: ChildStderr,
+) -> (Arc<Mutex<Vec<u8>>>, Option<thread::JoinHandle<()>>) {
     let kept = Arc::new(Mutex::new(Vec::new()));
     let filling = Arc::clone(&kept);
-    let _ = thread::Builder::new().spawn(move || {
+    let reading = thread::Builder::new().spawn(move || {
         let mut buffer = [0; 1024];
         while let Ok(read) = stderr.read(&mut buffer) {
             if read == 0 {
@@ -473,7 +476,7 @@ pub(crate) fn keep_the_end(mut stderr: ChildStderr) -> Arc<Mutex<Vec<u8>>> {
             kept.drain(..over);
         }
     });
-    kept
+    (kept, reading.ok())
 }
 
 impl Conn {

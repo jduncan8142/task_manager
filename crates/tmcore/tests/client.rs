@@ -105,12 +105,23 @@ fn a_host_with_nothing_installed_is_read_by_the_probe() {
     std::fs::write(
         &ssh,
         "#!/bin/sh\n\
-         case \"$*\" in *' -o BatchMode=yes '*' -- bare-host sh -s') ;; *) exit 9 ;; esac\n\
-         exec sh -s\n",
+         case \"$*\" in\n\
+         *' -o BatchMode=yes '*' -- bare-host sh -s') exec sh -s ;;\n\
+         *' -- bare-host tmcore stdio') echo 'sh: 1: tmcore: not found' >&2; exit 127 ;;\n\
+         *' -- locked-host '*) echo 'Permission denied (publickey).' >&2; exit 255 ;;\n\
+         esac\n\
+         exit 9\n",
     )
     .unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let snapshot = tm_client::probe::snapshot("bare-host", &ssh).unwrap();
+    // tmcore is not found there: the probe answers.
+    let snapshot = tm_client::probe::live_snapshot("bare-host", &ssh).unwrap();
+    // A host that refuses the key is not probed: that is the answer.
+    let refused = tm_client::probe::live_snapshot("locked-host", &ssh).unwrap_err();
+    assert!(
+        refused.to_string().contains("Permission denied"),
+        "{refused}"
+    );
     // The same machine as tmcore sees it.
     let ours: tm_schema::Snapshot = serde_json::from_slice(
         &Command::new(TMCORE)

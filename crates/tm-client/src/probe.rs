@@ -14,6 +14,8 @@
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use tm_collect::{HostFacts, MAX_FILE_BYTES, MemSource, Options, Sampler};
@@ -24,23 +26,57 @@ use crate::{Error, SSH_OPTIONS, Target, check, keep_the_end, quoted};
 /// The script, as `sh -s` on the host reads it.
 pub const SCRIPT: &str = include_str!("probe.sh");
 /// Most the script's output may be: about three bytes of hex for one of
-/// a file, for two captures of up to 20,000 processes and 2,000 cgroups.
-pub const MAX_PROBE_BYTES: usize = 256 << 20;
+/// a file, for two captures of up to 4,000 processes and 2,000 cgroups.
+pub const MAX_PROBE_BYTES: usize = 64 << 20;
 /// Most files in one capture.
-pub const MAX_FILES: usize = 200_000;
+pub const MAX_FILES: usize = 50_000;
 /// Longest path taken.
 const MAX_PATH_BYTES: usize = 4096;
+/// How long a probe may take, from starting ssh to its last byte.
+pub const PROBE_TIME: Duration = Duration::from_secs(120);
+/// The first word after `H`: this form of the probe's output.
+const FORM: &str = "tmprobe1";
 
 /// What the script sent, read.
 #[derive(Debug)]
 pub struct Probed {
     pub facts: HostFacts,
-    /// Each capture's files and its time, in Unix milliseconds.
+    /// Each capture's time, in Unix milliseconds, and its files.
     pub captures: Vec<(u64, MemSource)>,
+    /// The script stopped reading processes at its limit.
+    pub processes_cut: bool,
+    /// The script stopped reading cgroups at its limit.
+    pub cgroups_cut: bool,
+}
+
+/// A live snapshot of `host`, through `ssh` (see
+/// [`crate::Client::connect_via`] for how it is run): from `tmcore stdio`
+/// if the host has tmcore, otherwise by the probe. Only a host where
+/// tmcore is not found is probed; any other failure is the answer.
+pub fn live_snapshot(host: &str, ssh: &Path) -> Result<Snapshot, Error> {
+    let target = Target::ssh(host)?;
+    let from_tmcore = crate::Client::connect_via(&target, ssh).and_then(|mut client| {
+        let wait = client.hello().limits.max_wait_ms.min(10_000);
+        client
+            .live_snapshot(0, wait)?
+            .map(|numbered| numbered.snapshot)
+            .ok_or_else(|| Error::Invalid("no snapshot yet".into()))
+    });
+    match from_tmcore {
+        Err(Error::Io(error)) if tmcore_missing(&error.to_string()) => snapshot(host, ssh),
+        answered => answered,
+    }
+}
+
+/// Whether the shell on the host said it has no `tmcore`.
+fn tmcore_missing(said: &str) -> bool {
+    said.contains("ssh said:")
+        && said.contains("tmcore")
+        && (said.contains("not found") || said.contains("No such file"))
 }
 
 /// A snapshot of `host`, through `ssh` (see [`crate::Client::connect_via`]
-/// for how it is run), by the probe.
+/// for how it is run), by the probe. Given up after [`PROBE_TIME`].
 pub fn snapshot(host: &str, ssh: &Path) -> Result<Snapshot, Error> {
     let Target::Ssh(host) = Target::ssh(host)? else {
         return Err(Error::Invalid("not a host".into()));
@@ -60,27 +96,47 @@ pub fn snapshot(host: &str, ssh: &Path) -> Result<Snapshot, Error> {
         let _ = child.wait();
         return Err(Error::Io(io::Error::other("ssh started without pipes")));
     };
-    let said = keep_the_end(stderr);
+    let (said, saying) = keep_the_end(stderr);
     // Small enough for the pipe's buffer, so it is written whole before
     // anything is read.
     let written = stdin.write_all(SCRIPT.as_bytes());
     drop(stdin);
-    let mut output = Vec::new();
-    let read = stdout
-        .take(MAX_PROBE_BYTES as u64 + 1)
-        .read_to_end(&mut output);
+    let (sender, receiver) = mpsc::channel();
+    let reading = thread::Builder::new().spawn(move || {
+        let mut output = Vec::new();
+        let read = stdout
+            .take(MAX_PROBE_BYTES as u64 + 1)
+            .read_to_end(&mut output)
+            .map(|_| output);
+        let _ = sender.send(read);
+    });
+    let read = match reading {
+        Ok(_) => receiver.recv_timeout(PROBE_TIME).ok(),
+        Err(error) => Some(Err(error)),
+    };
+    // Killed before it is waited for: never a pid gone to another
+    // process. Ends the reading thread too, if it still reads.
     let _ = child.kill();
     let status = child.wait()?;
-    let said = || {
+    if let Some(saying) = saying {
+        let _ = saying.join();
+    }
+    let said = {
         let kept = said.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         quoted(String::from_utf8_lossy(&kept).trim())
     };
-    if let Err(error) = written.and(read.map(|_| ())) {
+    let Some(read) = read else {
         return Err(Error::Io(io::Error::new(
-            error.kind(),
-            format!("{error}; ssh said: {}", said()),
+            io::ErrorKind::TimedOut,
+            format!("the probe took longer than {} s", PROBE_TIME.as_secs()),
         )));
-    }
+    };
+    let output = written.and(read).map_err(|error| {
+        Error::Io(io::Error::new(
+            error.kind(),
+            format!("{error}; ssh said: {said}"),
+        ))
+    })?;
     if output.len() > MAX_PROBE_BYTES {
         return Err(Error::Protocol(format!(
             "the probe wrote more than {MAX_PROBE_BYTES} bytes"
@@ -88,8 +144,7 @@ pub fn snapshot(host: &str, ssh: &Path) -> Result<Snapshot, Error> {
     }
     if !output.ends_with(b"X\n") {
         return Err(Error::Protocol(format!(
-            "the probe did not finish ({status}); ssh said: {}",
-            said()
+            "the probe did not finish ({status}); ssh said: {said}"
         )));
     }
     snapshot_from(&output)
@@ -97,14 +152,19 @@ pub fn snapshot(host: &str, ssh: &Path) -> Result<Snapshot, Error> {
 
 /// A snapshot from what the script wrote.
 pub fn snapshot_from(output: &[u8]) -> Result<Snapshot, Error> {
-    let Probed { facts, captures } = parse(output)?;
-    let [(_, first), (wall_ms, second)] = <[_; 2]>::try_from(captures)
+    let Probed {
+        facts,
+        captures,
+        processes_cut,
+        cgroups_cut,
+    } = parse(output)?;
+    let [(first_ms, first), (second_ms, second)] = <[_; 2]>::try_from(captures)
         .map_err(|_| Error::Protocol("the probe did not send two captures".into()))?;
     let uptime = |source: &MemSource| {
         use tm_collect::Source;
         let text = source.read_text("proc/uptime").ok()?;
         let seconds: f64 = text.split_whitespace().next()?.parse().ok()?;
-        (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds))
+        Duration::try_from_secs_f64(seconds).ok()
     };
     let (Some(before), Some(after)) = (uptime(&first), uptime(&second)) else {
         return Err(Error::Protocol("the probe sent no uptime".into()));
@@ -116,13 +176,32 @@ pub fn snapshot_from(output: &[u8]) -> Result<Snapshot, Error> {
     };
     let mut sampler = Sampler::new(facts, options);
     let sampled = |error: tm_collect::Error| Error::Invalid(format!("the probe: {error}"));
-    sampler
-        .sample(&first, wall_ms.saturating_sub(1000), before)
-        .map_err(sampled)?;
-    let snapshot = sampler
-        .sample(&second, wall_ms, after)
+    sampler.sample(&first, first_ms, before).map_err(sampled)?;
+    let mut snapshot = sampler
+        .sample(&second, second_ms, after)
         .map_err(sampled)?
         .ok_or_else(|| Error::Invalid("the probe: no snapshot from two readings".into()))?;
+    // What the script left out, said as the collectors say what they cut.
+    for (cut, name, what) in [
+        (processes_cut, "proc", "processes"),
+        (cgroups_cut, "cgroup", "cgroups"),
+    ] {
+        if !cut {
+            continue;
+        }
+        let note = format!("the agentless probe read only its limit of {what}");
+        if let Some(collector) = snapshot
+            .capabilities
+            .collectors
+            .iter_mut()
+            .find(|collector| collector.name == name)
+        {
+            collector.reason = Some(match collector.reason.take() {
+                Some(reason) => format!("{reason}; {note}"),
+                None => note,
+            });
+        }
+    }
     check::snapshot(&snapshot)?;
     Ok(snapshot)
 }
@@ -131,10 +210,15 @@ pub fn snapshot_from(output: &[u8]) -> Result<Snapshot, Error> {
 pub fn parse(output: &[u8]) -> Result<Probed, Error> {
     let bad = |why: &str| Error::Protocol(format!("the probe: {why}"));
     let mut lines = output.split(|&byte| byte == b'\n');
-    let header = lines.next().unwrap_or_default();
+    // What a login script printed before the probe began is passed over.
+    let header = lines
+        .by_ref()
+        .find(|line| line.starts_with(format!("H {FORM} ").as_bytes()))
+        .ok_or_else(|| bad("no header"))?;
     let header = std::str::from_utf8(header).map_err(|_| bad("a header that is not text"))?;
     let mut fields = header.split(' ');
-    let (Some("H"), Some(ticks), Some(page), Some(arch), Some(uid), None) = (
+    let (Some("H"), Some(FORM), Some(ticks), Some(page), Some(arch), Some(uid), None) = (
+        fields.next(),
         fields.next(),
         fields.next(),
         fields.next(),
@@ -164,6 +248,7 @@ pub fn parse(output: &[u8]) -> Result<Probed, Error> {
     let mut file: Option<(String, Vec<u8>)> = None;
     let mut files = 0;
     let mut ended = false;
+    let (mut processes_cut, mut cgroups_cut) = (false, false);
     for line in lines {
         let kept = |file: &mut Option<(String, Vec<u8>)>, captures: &mut Vec<(u64, MemSource)>| {
             if let (Some((path, bytes)), Some((_, source))) = (file.take(), captures.last_mut()) {
@@ -191,6 +276,12 @@ pub fn parse(output: &[u8]) -> Result<Probed, Error> {
                 .ok_or_else(|| bad("a capture without its time"))?;
             captures.push((seconds.saturating_mul(1000), MemSource::new()));
             files = 0;
+        } else if line == b"T processes" {
+            kept(&mut file, &mut captures);
+            processes_cut = true;
+        } else if line == b"T cgroups" {
+            kept(&mut file, &mut captures);
+            cgroups_cut = true;
         } else if line == b"X" {
             kept(&mut file, &mut captures);
             ended = true;
@@ -206,7 +297,12 @@ pub fn parse(output: &[u8]) -> Result<Probed, Error> {
     if !ended {
         return Err(bad("no end"));
     }
-    Ok(Probed { facts, captures })
+    Ok(Probed {
+        facts,
+        captures,
+        processes_cut,
+        cgroups_cut,
+    })
 }
 
 /// A path the collectors may read: relative, without `.` or `..` or
@@ -259,9 +355,11 @@ mod tests {
     #[test]
     fn files_are_read_back_from_hex() {
         let output = format!(
-            "H 100 4096 x86_64 1000\nC 1700000000\nF proc/1/cmdline\n{}F proc/../etc/shadow\n{}F a\nnot hex\nX\n",
+            "Welcome!\nH tmprobe1 100 4096 x86_64 1000\nC 1700000000\nF proc/1/cmdline\n{}F proc/../etc/shadow\n{}F /etc/shadow\n{}F a\x1bb\n{}F a\nnot hex\nT cgroups\nX\n",
             hex(b"sh\0-c\0echo hi\0"),
             hex(b"secret"),
+            hex(b"secret"),
+            hex(b"x"),
         );
         let probed = parse(output.as_bytes()).unwrap();
         assert_eq!(probed.facts.clock_ticks_per_s, 100);
@@ -271,15 +369,56 @@ mod tests {
         assert_eq!(source.read("proc/1/cmdline").unwrap(), b"sh\0-c\0echo hi\0");
         assert!(source.read("proc/../etc/shadow").is_err());
         assert!(source.read("a").is_err());
+        assert!(source.read("/etc/shadow").is_err());
+        assert!(source.read("a\x1bb").is_err());
+        assert!(probed.cgroups_cut && !probed.processes_cut);
+        // A file is read up to what a collector reads of one.
+        let mut bytes = Vec::new();
+        for _ in 0..(MAX_FILE_BYTES / 16 + 2) {
+            assert!(hex_line(
+                b" 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f",
+                &mut bytes
+            ));
+        }
+        assert_eq!(bytes.len(), MAX_FILE_BYTES);
+    }
+
+    #[test]
+    fn an_uptime_too_large_for_a_duration_is_refused() {
+        let capture = |uptime: &str| format!("C 1\nF proc/uptime\n{}", hex(uptime.as_bytes()));
+        let output = format!(
+            "H tmprobe1 100 4096 x86_64 0\n{}{}X\n",
+            capture("1e20 0\n"),
+            capture("1e20 0\n")
+        );
+        assert!(matches!(
+            snapshot_from(output.as_bytes()),
+            Err(Error::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn only_a_missing_tmcore_sends_a_host_to_the_probe() {
+        assert!(tmcore_missing(
+            "the session ended; ssh said: bash: line 1: tmcore: command not found"
+        ));
+        assert!(tmcore_missing(
+            "the session ended; ssh said: sh: tmcore: not found"
+        ));
+        assert!(!tmcore_missing(
+            "the session ended; ssh said: Permission denied (publickey)."
+        ));
     }
 
     #[test]
     fn what_is_not_the_probes_is_refused() {
         for output in [
             "",
-            "H 0 4096 x86_64 0\nX\n",
-            "H 100 4096 x86_64 0\nC 1\nC 2\nC 3\nX\n",
-            "H 100 4096 x86_64 0\nC 1\n",
+            "H tmprobe1 0 4096 x86_64 0\nX\n",
+            "H tmprobe1 100 4096 x86_64 0\nC 1\nC 2\nC 3\nX\n",
+            "H tmprobe1 100 4096 x86_64 0\nC 1\n",
+            "H tmprobe2 100 4096 x86_64 0\nX\n",
+            "H 100 4096 x86_64 0\nX\n",
         ] {
             assert!(parse(output.as_bytes()).is_err(), "{output:?}");
         }
@@ -288,7 +427,8 @@ mod tests {
     /// Mutations of what the script sent from this machine: whatever
     /// they make of it, reading never panics. A cheap stand-in for a
     /// fuzzer that runs with the tests on stable Rust; each case runs the
-    /// collectors' parsers on altered kernel text.
+    /// collectors' parsers on altered kernel text. The mutations are the
+    /// same every run; what they alter is this machine's /proc as it is.
     #[test]
     fn altered_output_is_refused_or_read_without_panicking() {
         let output = run_here();

@@ -56,10 +56,7 @@ fn main() -> ExitCode {
         let snapshot = if agentless {
             probe::snapshot(&host, Path::new("ssh"))
         } else {
-            live(&Target::Ssh(host.clone())).or_else(|error| {
-                eprintln!("query: tmcore on {host}: {error}; trying the agentless probe");
-                probe::snapshot(&host, Path::new("ssh"))
-            })
+            probe::live_snapshot(&host, Path::new("ssh"))
         };
         return match snapshot.and_then(|snapshot| {
             let json = serde_json::to_string(&snapshot).map_err(std::io::Error::other)?;
@@ -105,15 +102,4 @@ fn main() -> ExitCode {
 fn fail(error: &dyn std::fmt::Display) -> ExitCode {
     eprintln!("query: {error}");
     ExitCode::FAILURE
-}
-
-/// The newest snapshot from tmcore at `target`, waiting for the first if
-/// it has only just started.
-fn live(target: &Target) -> Result<tm_schema::Snapshot, tm_client::Error> {
-    let mut client = Client::connect(target)?;
-    let wait = client.hello().limits.max_wait_ms.min(10_000);
-    match client.live_snapshot(0, wait)? {
-        Some(numbered) => Ok(numbered.snapshot),
-        None => Err(tm_client::Error::Invalid("no snapshot yet".into())),
-    }
 }
