@@ -114,7 +114,8 @@ Then:
   - [ ] Per-caller filtering, so that a system-mode recorder can serve other users (PLAN.md section 8, phase 6)
   - [ ] Tests of a client of another user being refused, of the write timeout, and of the cap of two reader processes
 - [x] Subscribe/stream (`subscribe`, and `live.*` with `after`/`wait_ms`)
-- [ ] `tm-client`: local, SSH, host registry from `~/.ssh/config`
+- [x] `tm-client`: local, SSH, host registry from `~/.ssh/config` (ADR 0010; `examples/query.rs`)
+  - [ ] Reconnect and multi-host fan-out (with the front ends, phase 4); the project's own host list
 - [ ] Agentless probe script + parsing
 - [ ] musl + aarch64 builds
 - [ ] Fuzz targets for parsers
@@ -124,7 +125,9 @@ Then:
   - Still to weigh, what it keeps about the user. A process in a summary carries its command line, so more command lines are kept for seven days where they were kept for one. A pinned app that is recorded whatever it uses is a record, minute by minute for a week, of when it ran. Network per app for a week is a kind of data the history has not held. The list of pins says what its user watches, so the mode of the configuration file matters
   - Still to weigh, what another user can do with it. A pin matches names that any user of the machine can give a process or a unit, so how many things one pin can match has to be bounded, or they have to be summed into one entry; otherwise it is one more way to make rollups large (the box in the hardening step above). A process that any user names like a pinned app is recorded as that app: a false record of when it ran, and if matches are summed, its usage added to the real app's. Whether a pin matches other users' processes at all is to be decided. The patterns should be globs, or something else with a bounded cost, since they are tried against every process at every sample
   - The GUI mockups, which are not in the repository, assume totals per app (CPU, memory, threads, disk, network), and figures per device as well, for any minute of the week
-- [ ] Bound and validate snapshots read from another host (sizes, counts, `schema_version`, control characters); size the frame cap for in-memory expansion
+- [x] Bound and validate snapshots read from another host (sizes, counts, `schema_version`, 128 MiB line cap): `tm_client::check`, ADR 0010
+  - [ ] Control characters: passed on as they come, as in local snapshots, for front ends to escape when they show them (the author's reading; not yet put to the maintainer)
+  - [ ] Events read through a map in `tm-schema`: a large unknown field costs a reader more than its bytes (ADR 0010)
 - [ ] Every sink re-applies redaction to data it did not collect
 
 ## Phase 4 — CLI/TUI

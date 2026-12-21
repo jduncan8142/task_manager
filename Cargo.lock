@@ -767,6 +767,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tm-client"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tm-schema",
+]
+
+[[package]]
 name = "tm-collect"
 version = "0.0.0"
 dependencies = [
@@ -806,6 +817,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "tempfile",
+ "tm-client",
  "tm-collect",
  "tm-schema",
  "tm-store",

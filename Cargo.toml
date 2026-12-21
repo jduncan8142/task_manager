@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/tm-collect", "crates/tm-schema", "crates/tm-store", "crates/tmcore"]
+members = ["crates/tm-client", "crates/tm-collect", "crates/tm-schema", "crates/tm-store", "crates/tmcore"]
 
 [workspace.package]
 version = "0.0.0"
