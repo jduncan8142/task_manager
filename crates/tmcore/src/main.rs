@@ -5,12 +5,18 @@
 //! about the past. The socket API arrives in a later phase (see PLAN.md).
 
 mod cli;
+#[expect(
+    dead_code,
+    reason = "what reads the rings, the socket server, is the next step of phase 3"
+)]
+mod live;
 mod paths;
 mod when;
 
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -73,7 +79,7 @@ fn main() -> ExitCode {
 
 /// Takes the two readings a snapshot needs and prints it.
 fn query(args: &QueryArgs) -> io::Result<()> {
-    let mut probe = Probe::new(args.redact);
+    let mut probe = Probe::new(args.redact, args.interval);
     probe.sample()?;
     thread::sleep(args.interval);
     let snapshot = probe
@@ -156,7 +162,10 @@ enum Ended {
 /// is better left to whoever reads why it stopped.
 const SAMPLE_FAILURES_AT_MOST: u32 = 10;
 
-/// Samples once per interval, recording and printing as asked, until a
+/// Takes a snapshot once per interval, recording and printing as asked,
+/// and between snapshots samples the host's own figures every
+/// `--host-interval` into the live ring (whose failures are said but do
+/// not count toward giving up), until a
 /// signal says to stop, the reader of the output goes away, or something
 /// fails that will not mend. Snapshots still buffered are written out at
 /// the end, unless the lock was lost: the history may be another
@@ -195,16 +204,42 @@ fn run(args: &RunArgs) -> Result<(), Ended> {
             return Err(Ended::Failed(error));
         }
     };
-    let mut probe = Probe::new(args.redact);
+    let mut probe = Probe::new(args.redact, args.interval);
+    // What live readers will be served from (the socket comes next).
+    let live = live::Live::default();
     let mut due = Instant::now();
+    // The fast tier: the host's own figures, more often than snapshots.
+    let mut host_due = due;
     // Snapshots too large to keep whole, as last reported, and when.
     let mut said = (Cut::default(), None::<Instant>);
     // History removed for its size, as last reported, and when.
     let mut said_removed = (Removed::default(), None::<Instant>);
     let mut sampling = Failing::new("taking a sample");
+    let mut sampling_host = Failing::new("taking a host sample");
     let mut writing = Failing::new("writing history");
     let mut lock_lost = false;
     let outcome = loop {
+        let now = Instant::now();
+        if now >= host_due {
+            match probe.sample_host() {
+                Ok(sample) => {
+                    sampling_host.worked(&reports);
+                    if let Some(sample) = sample {
+                        live.publish_host(sample);
+                    }
+                }
+                // Not counted toward giving up: a machine whose host
+                // files cannot be read fails its snapshots too.
+                Err(error) => sampling_host.failed(&error, &reports),
+            }
+            host_due = next_due(host_due, args.host_interval);
+        }
+        if Instant::now() < due {
+            match stop.recv_timeout(wait_for(due.min(host_due))) {
+                Err(RecvTimeoutError::Timeout) => continue,
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => break Ok(()),
+            }
+        }
         let snapshot = match probe.sample() {
             Ok(snapshot) => {
                 sampling.worked(&reports);
@@ -223,15 +258,18 @@ fn run(args: &RunArgs) -> Result<(), Ended> {
                 None
             }
         };
-        if let Some(snapshot) = snapshot {
+        if let Some(mut snapshot) = snapshot {
             if args.jsonl
                 && let Err(error) = print_jsonl(&snapshot)
             {
                 break Err(error);
             }
-            if let Some(store) = store.as_mut() {
+            let written_out = 'store: {
+                let Some(store) = store.as_mut() else {
+                    break 'store Ok(());
+                };
                 let written = store.written();
-                match store.record(snapshot) {
+                match store.record(&mut snapshot) {
                     // Most snapshots are only held until their stretch
                     // ends: writing works when something was written.
                     Ok(()) if store.written() == written => {}
@@ -243,34 +281,34 @@ fn run(args: &RunArgs) -> Result<(), Ended> {
                             Ok(true) => {}
                             Ok(false) => {
                                 lock_lost = true;
-                                break Err(io::Error::other(
+                                break 'store Err(io::Error::other(
                                     "the history's lock file was removed or replaced, so \
                                      another recorder could be writing beside this one",
                                 ));
                             }
-                            Err(error) => break Err(error),
+                            Err(error) => break 'store Err(error),
                         }
                     }
                     // The directory has gone: nothing will be written
                     // until someone makes it again, and a recorder that
                     // makes it again would be one that kept no lock.
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => break Err(error),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        break 'store Err(error);
+                    }
                     Err(error) => writing.failed(&error, &reports),
                 }
+                Ok(())
+            };
+            // Shared, not copied: the store left it as it was.
+            live.publish_snapshot(Arc::new(snapshot));
+            if let Err(error) = written_out {
+                break Err(error);
             }
         }
         report_cut(store.as_ref(), &mut said, false, &reports);
         report_removed(store.as_ref(), &mut said_removed, false, &reports);
-        due += args.interval;
-        let wait = due
-            .checked_duration_since(Instant::now())
-            .unwrap_or_else(|| {
-                // Sampling overran the interval: carry on from now rather
-                // than firing a burst to catch up.
-                due = Instant::now();
-                Duration::ZERO
-            });
-        match stop.recv_timeout(wait) {
+        due = next_due(due, args.interval);
+        match stop.recv_timeout(wait_for(due.min(host_due))) {
             Err(RecvTimeoutError::Timeout) => {}
             Ok(()) | Err(RecvTimeoutError::Disconnected) => break Ok(()),
         }
@@ -284,6 +322,19 @@ fn run(args: &RunArgs) -> Result<(), Ended> {
     report_removed(store.as_ref(), &mut said_removed, true, &reports);
     reports.finish();
     outcome.and(flushed).map_err(Ended::Failed)
+}
+
+/// When a tier that was due at `due` is next due: one `interval` later,
+/// or now if sampling overran that, rather than firing a burst to catch
+/// up.
+fn next_due(due: Instant, interval: Duration) -> Instant {
+    let next = due + interval;
+    next.max(Instant::now())
+}
+
+/// How long from now until `until`, or nothing if that has passed.
+fn wait_for(until: Instant) -> Duration {
+    until.saturating_duration_since(Instant::now())
 }
 
 /// How often at most `tmcore run` says that something keeps failing: a
@@ -595,8 +646,15 @@ struct Probe {
     started: Instant,
 }
 
+/// How often the slow tier comes round: the facts about a process that
+/// rarely change (its owner, command line and cgroup) and the host's
+/// names are read again about this often, or at every snapshot when the
+/// interval is longer.
+const SLOW_TIER: Duration = Duration::from_secs(60);
+
 impl Probe {
-    fn new(redact: bool) -> Self {
+    /// A probe that takes a snapshot every `interval`.
+    fn new(redact: bool, interval: Duration) -> Self {
         let facts = HostFacts {
             clock_ticks_per_s: rustix::param::clock_ticks_per_second(),
             page_size: rustix::param::page_size() as u64,
@@ -612,6 +670,7 @@ impl Probe {
         };
         let options = Options {
             redact,
+            identity_refresh: slow_tier_readings(interval),
             ..Options::default()
         };
         Self {
@@ -626,6 +685,22 @@ impl Probe {
             .sample(&self.source, wall_ms(), self.started.elapsed())
             .map_err(io::Error::other)
     }
+
+    fn sample_host(&mut self) -> io::Result<Option<tm_schema::HostSample>> {
+        self.sampler
+            .sample_host(&self.source, wall_ms(), self.started.elapsed())
+            .map_err(io::Error::other)
+    }
+}
+
+/// In how many snapshots taken every `interval` the slow tier comes round
+/// once: [`SLOW_TIER`] divided by the interval, rounded up, and at least
+/// one. Twelve at the default of five seconds.
+fn slow_tier_readings(interval: Duration) -> u32 {
+    let millis = interval.as_millis().max(1);
+    u32::try_from(SLOW_TIER.as_millis().div_ceil(millis))
+        .unwrap_or(u32::MAX)
+        .max(1)
 }
 
 /// Milliseconds since the Unix epoch.
@@ -870,6 +945,30 @@ mod tests {
             failed: Some("a record is damaged".into()),
         });
         assert_eq!(lines.len(), 1);
+    }
+
+    #[test]
+    fn the_slow_tier_comes_round_about_once_a_minute_or_at_every_longer_interval() {
+        let secs = Duration::from_secs;
+        assert_eq!(slow_tier_readings(secs(5)), 12);
+        assert_eq!(slow_tier_readings(secs(1)), 60);
+        assert_eq!(slow_tier_readings(secs(7)), 9);
+        assert_eq!(slow_tier_readings(secs(60)), 1);
+        assert_eq!(slow_tier_readings(secs(300)), 1);
+        assert_eq!(slow_tier_readings(Duration::ZERO), 60_000);
+    }
+
+    #[test]
+    fn a_tier_that_overran_carries_on_from_now() {
+        let interval = Duration::from_secs(1);
+        let now = Instant::now();
+        // On time: one interval after it was due.
+        assert_eq!(next_due(now, interval), now + interval);
+        // Overran by several intervals: due now, not a burst to catch up.
+        let long_ago = now.checked_sub(Duration::from_secs(10)).unwrap();
+        let next = next_due(long_ago, interval);
+        assert!(next >= now && next < now + interval);
+        assert_eq!(wait_for(long_ago), Duration::ZERO);
     }
 
     #[test]

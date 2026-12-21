@@ -32,6 +32,10 @@ Options for query:
 
 Options for run:
   --interval <SECS>         Time between snapshots (1-300, default 5)
+  --host-interval <SECS>    Time between samples of the host's own
+                            figures (CPU, memory, load, pressure), kept
+                            in memory for live readers and not recorded
+                            (1 to --interval, default 1)
   --jsonl                   Also print one snapshot per line
   --no-store                Do not record history (needs --jsonl)
   --no-redact               Do not mask secret-looking command-line
@@ -102,6 +106,8 @@ pub struct AtArgs {
 #[derive(Debug, PartialEq, Eq)]
 pub struct RunArgs {
     pub interval: Duration,
+    /// The fast tier: how often the host's own figures are sampled.
+    pub host_interval: Duration,
     pub redact: bool,
     pub jsonl: bool,
     /// `None` with `--no-store`.
@@ -205,6 +211,7 @@ fn query(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
 
 fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     let mut interval = Duration::from_secs(5);
+    let mut host_interval = None;
     let (mut redact, mut jsonl, mut no_store) = (true, false, false);
     let mut store = StoreArgs::default();
     let mut store_option = None;
@@ -220,6 +227,14 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
         match arg {
             Long("interval") => {
                 interval = Duration::from_secs(number(&mut parser, "--interval", 1, 300)?);
+            }
+            Long("host-interval") => {
+                host_interval = Some(Duration::from_secs(number(
+                    &mut parser,
+                    "--host-interval",
+                    1,
+                    300,
+                )?));
             }
             Long("jsonl") => jsonl = true,
             Long("no-store") => no_store = true,
@@ -259,8 +274,13 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
         (true, None) => None,
         (false, _) => Some(store),
     };
+    let host_interval = host_interval.unwrap_or(Duration::from_secs(1));
+    if host_interval > interval {
+        return Err("--host-interval must not be longer than --interval".into());
+    }
     Ok(Command::Run(RunArgs {
         interval,
+        host_interval,
         redact,
         jsonl,
         store,
@@ -410,6 +430,7 @@ mod tests {
             run_args(&["run"]),
             RunArgs {
                 interval: Duration::from_secs(5),
+                host_interval: Duration::from_secs(1),
                 redact: true,
                 jsonl: false,
                 store: Some(StoreArgs::default()),
@@ -435,9 +456,12 @@ mod tests {
             "64",
             "--write-every",
             "15",
+            "--host-interval",
+            "2",
         ]);
 
         assert_eq!(args.interval, Duration::from_secs(2));
+        assert_eq!(args.host_interval, Duration::from_secs(2));
         assert!(args.jsonl && !args.redact);
         assert_eq!(
             args.store,
@@ -449,6 +473,26 @@ mod tests {
                 write_every: Duration::from_secs(15),
             })
         );
+    }
+
+    #[test]
+    fn the_host_tier_is_no_slower_than_snapshots() {
+        assert_eq!(
+            run_args(&["run", "--interval", "60", "--host-interval", "10"]).host_interval,
+            Duration::from_secs(10)
+        );
+        // Unless asked, a second, which no --interval is shorter than.
+        assert_eq!(
+            run_args(&["run", "--interval", "1"]).host_interval,
+            Duration::from_secs(1)
+        );
+        for args in [
+            &["run", "--host-interval", "6"][..],
+            &["run", "--interval", "2", "--host-interval", "3"],
+            &["run", "--host-interval", "0"],
+        ] {
+            assert!(parse_args(args).is_err(), "{args:?} should be rejected");
+        }
     }
 
     #[test]

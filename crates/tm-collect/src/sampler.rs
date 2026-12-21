@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use tm_schema::limits::{self, MAX_ARGS, MAX_PATH_CHARS};
 use tm_schema::{
-    Capabilities, Cgroup, CollectorStatus, CpuCore, CpuStat, Event, EventKind, HostInfo, Mode,
-    Pressure, ProcIo, Process, Resource, SCHEMA_VERSION, Snapshot,
+    Capabilities, Cgroup, CollectorStatus, CpuCore, CpuStat, Event, EventKind, HostInfo,
+    HostSample, Mode, Pressure, ProcIo, Process, Resource, SCHEMA_VERSION, Snapshot,
 };
 
 use crate::parse::{self, CpuTimes, StatFile};
@@ -121,6 +121,23 @@ pub struct Sampler {
     /// Per entry of [`RESOURCES`]: whether pressure is above the threshold
     /// and has not yet fallen far enough to be reported again.
     pressure_high: [bool; 4],
+    /// The previous reading of the fast tier ([`Sampler::sample_host`]),
+    /// which keeps a baseline of its own: the time it was taken, and the
+    /// CPU times then.
+    host_previous: Option<(u64, StatFile)>,
+    /// The host's names (hostname, kernel release, distribution), read
+    /// with the slow tier: at the first snapshot and then as often as a
+    /// process's identity is ([`Options::identity_refresh`]).
+    names: Option<HostNames>,
+}
+
+/// What [`HostInfo`] holds that changes rarely, if ever, while a sampler
+/// runs.
+#[derive(Debug, Clone)]
+struct HostNames {
+    hostname: String,
+    kernel: String,
+    os: Option<String>,
 }
 
 /// The slow-changing facts about a process, reused between readings.
@@ -189,7 +206,51 @@ impl Sampler {
             identities: HashMap::new(),
             readings: 0,
             pressure_high: [false; 4],
+            host_previous: None,
+            names: None,
         }
+    }
+
+    /// Reads the host's own figures once, for the fast tier: CPU,
+    /// memory, load and pressure, and nothing about processes or
+    /// cgroups. Cheap enough to run every second.
+    ///
+    /// Its rates come from a baseline of its own, the previous call to
+    /// this method, so it can run at any pace beside [`Sampler::sample`]
+    /// without disturbing the window of either. It raises no events:
+    /// those are the full snapshot's, whose window history records.
+    /// Returns `None` for the first call, which has nothing to compare
+    /// against.
+    pub fn sample_host(
+        &mut self,
+        source: &dyn Source,
+        wall_ms: u64,
+        mono: Duration,
+    ) -> Result<Option<HostSample>, Error> {
+        let mono_us = u64::try_from(mono.as_micros()).unwrap_or(u64::MAX);
+        let cpu = read_parsed(source, "proc/stat", parse::stat)?;
+        let memory = read_parsed(source, "proc/meminfo", parse::meminfo)?;
+        let (load1, load5, load15) = read_parsed(source, "proc/loadavg", parse::loadavg)?;
+        let pressure = read_pressure(source, |resource| format!("proc/pressure/{resource}"));
+        let sample = self
+            .host_previous
+            .as_ref()
+            .map(|(previous_us, previous)| HostSample {
+                schema_version: SCHEMA_VERSION,
+                taken_at_ms: wall_ms,
+                interval_ms: mono_us.saturating_sub(*previous_us) / 1000,
+                cpu: CpuStat {
+                    usage: usage(previous.total, cpu.total),
+                    per_cpu: per_cpu_usage(previous, &cpu),
+                    load1,
+                    load5,
+                    load15,
+                },
+                memory,
+                pressure,
+            });
+        self.host_previous = Some((mono_us, cpu));
+        Ok(sample)
     }
 
     /// Reads the system once.
@@ -259,11 +320,22 @@ impl Sampler {
         };
 
         let (events, kills_left_out) = events(wall_ms, killed, crossed);
+        // The slow tier: the host's names are read again with the
+        // identities of processes. `readings` was counted up above. A
+        // hostname that could not be read is tried again at once.
+        let refresh = u64::from(self.options.identity_refresh.max(1));
+        let unread = self
+            .names
+            .as_ref()
+            .is_none_or(|names| names.hostname.is_empty());
+        if baseline.is_some() && (unread || self.readings.is_multiple_of(refresh)) {
+            self.names = Some(host_names(source));
+        }
         let snapshot = baseline.map(|baseline| Snapshot {
             schema_version: SCHEMA_VERSION,
             taken_at_ms: wall_ms,
             interval_ms: baseline.window_us / 1000,
-            host: self.host(source, &cpu),
+            host: self.host(&cpu),
             capabilities: self.capabilities(
                 cmdlines_cut,
                 cgroup_v2,
@@ -295,20 +367,16 @@ impl Sampler {
         Ok(snapshot)
     }
 
-    fn host(&self, source: &dyn Source, cpu: &StatFile) -> HostInfo {
-        let fact = |path: &str| {
-            source
-                .read_text(path)
-                .map(|text| parse::host_text(&text))
-                .unwrap_or_default()
-        };
+    fn host(&self, cpu: &StatFile) -> HostInfo {
+        let names = self.names.clone().unwrap_or(HostNames {
+            hostname: String::new(),
+            kernel: String::new(),
+            os: None,
+        });
         HostInfo {
-            hostname: fact("proc/sys/kernel/hostname"),
-            kernel: fact("proc/sys/kernel/osrelease"),
-            os: source
-                .read_text("etc/os-release")
-                .ok()
-                .and_then(|text| parse::os_pretty_name(&text)),
+            hostname: names.hostname,
+            kernel: names.kernel,
+            os: names.os,
             arch: parse::host_text(&self.facts.arch),
             cpus: u32::try_from(cpu.per_cpu.len()).unwrap_or(u32::MAX),
             boot_time_ms: cpu.boot_time_s.saturating_mul(1000),
@@ -983,6 +1051,24 @@ fn read_parsed<T>(
     })
 }
 
+/// Reads the host's names, for the slow tier.
+fn host_names(source: &dyn Source) -> HostNames {
+    let fact = |path: &str| {
+        source
+            .read_text(path)
+            .map(|text| parse::host_text(&text))
+            .unwrap_or_default()
+    };
+    HostNames {
+        hostname: fact("proc/sys/kernel/hostname"),
+        kernel: fact("proc/sys/kernel/osrelease"),
+        os: source
+            .read_text("etc/os-release")
+            .ok()
+            .and_then(|text| parse::os_pretty_name(&text)),
+    }
+}
+
 /// Reads the pressure files of one scope. `path` maps a resource name to its
 /// file. `None` when the scope has none.
 fn read_pressure(source: &dyn Source, path: impl Fn(&str) -> String) -> Option<Pressure> {
@@ -1296,6 +1382,124 @@ mod tests {
 
         assert!(sample(&mut sampler, &source, 0).is_none());
         assert!(sample(&mut sampler, &source, 5).is_some());
+    }
+
+    /// A host sample at `seconds` on the monotonic clock.
+    fn sample_host(sampler: &mut Sampler, source: &MemSource, seconds: u64) -> Option<HostSample> {
+        sampler
+            .sample_host(
+                source,
+                1_700_000_100_000 + seconds * 1000,
+                Duration::from_secs(seconds),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn host_samples_keep_a_window_of_their_own() {
+        let mut source = host();
+        let mut sampler = Sampler::new(facts(), Options::default());
+        assert!(sample_host(&mut sampler, &source, 0).is_none());
+        assert!(sample(&mut sampler, &source, 0).is_none());
+        // Busy for the first second, then idle (idle stands still in this
+        // host, so "idle" is no busy ticks and no idle ticks: usage 0).
+        set_cpu(&mut source, 200);
+        let first = sample_host(&mut sampler, &source, 1).unwrap();
+        assert_eq!(first.interval_ms, 1000);
+        assert_eq!(first.cpu.usage, 1.0);
+        assert_eq!(first.taken_at_ms, 1_700_000_101_000);
+        assert_eq!(first.memory.available, 4000 * 1024);
+        assert_eq!(first.cpu.load1, 0.5);
+        for second in 2..5 {
+            let later = sample_host(&mut sampler, &source, second).unwrap();
+            assert_eq!(later.interval_ms, 1000);
+            assert_eq!(later.cpu.usage, 0.0, "second {second}");
+        }
+        // The snapshot's window is its own, from its own previous reading,
+        // whatever host samples were taken between.
+        let snapshot = sample(&mut sampler, &source, 5).unwrap();
+        assert_eq!(snapshot.interval_ms, 5000);
+        assert_eq!(snapshot.cpu.usage, 1.0);
+        // And a snapshot does not move the host sample's baseline.
+        set_cpu(&mut source, 300);
+        let next = sample_host(&mut sampler, &source, 6).unwrap();
+        assert_eq!(next.interval_ms, 2000);
+        assert_eq!(next.cpu.usage, 1.0);
+        assert_eq!(next.cpu.per_cpu.len(), 2);
+    }
+
+    #[test]
+    fn host_samples_need_the_host_files_and_nothing_else() {
+        let mut source = host();
+        let mut sampler = Sampler::new(facts(), Options::default());
+        source.remove("proc/sys/kernel/hostname");
+        assert!(sample_host(&mut sampler, &source, 0).is_none());
+        let sample = sample_host(&mut sampler, &source, 1).unwrap();
+        assert!(sample.pressure.is_none());
+        set_pressure(&mut source, "cpu", 30.0);
+        let sample = sample_host(&mut sampler, &source, 2).unwrap();
+        assert!(sample.pressure.unwrap().cpu.is_some());
+        source.remove("proc/meminfo");
+        assert!(
+            sampler
+                .sample_host(&source, 0, Duration::from_secs(3))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn host_names_are_read_with_the_slow_tier() {
+        let mut source = host();
+        let options = Options {
+            identity_refresh: 3,
+            ..Options::default()
+        };
+        let mut sampler = Sampler::new(facts(), options);
+        assert!(sample(&mut sampler, &source, 0).is_none());
+        source.insert("proc/sys/kernel/hostname", "renamed\n");
+        // Read at the first snapshot, after the change.
+        let names = |snapshot: Snapshot| snapshot.host.hostname;
+        assert_eq!(names(sample(&mut sampler, &source, 1).unwrap()), "renamed");
+        source.insert("proc/sys/kernel/hostname", "again\n");
+        let seen: Vec<String> = (2..6)
+            .map(|second| names(sample(&mut sampler, &source, second).unwrap()))
+            .collect();
+        // Read again within `identity_refresh` readings, and not at every
+        // reading.
+        let changed_at = seen.iter().position(|name| name == "again").unwrap();
+        assert!(changed_at < 3, "{seen:?}");
+        assert!(seen[changed_at..].iter().all(|name| name == "again"));
+        let reads = Cell::new(0);
+        let counting = Counting {
+            inner: &source,
+            reads: &reads,
+        };
+        // Six readings with a refresh every third: two reads.
+        for second in 6..12 {
+            sampler
+                .sample(&counting, 0, Duration::from_secs(second))
+                .unwrap();
+        }
+        assert_eq!(reads.get(), 2);
+    }
+
+    /// Counts the reads of the hostname.
+    struct Counting<'a> {
+        inner: &'a MemSource,
+        reads: &'a Cell<usize>,
+    }
+
+    impl Source for Counting<'_> {
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            if path == "proc/sys/kernel/hostname" {
+                self.reads.set(self.reads.get() + 1);
+            }
+            self.inner.read(path)
+        }
+
+        fn dirs(&self, path: &str) -> std::io::Result<Vec<String>> {
+            self.inner.dirs(path)
+        }
     }
 
     #[test]

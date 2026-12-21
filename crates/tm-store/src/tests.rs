@@ -122,7 +122,7 @@ fn reader(dir: &TempDir) -> Reader {
 fn record_minute(store: &mut Store, from_ms: u64) {
     for step in 1..=12 {
         store
-            .record(snapshot(from_ms + step * 5 * SECOND - 1))
+            .record(&mut snapshot(from_ms + step * 5 * SECOND - 1))
             .unwrap();
     }
 }
@@ -341,7 +341,7 @@ fn a_minute_is_written_when_the_next_one_starts() {
     assert_eq!(reader(&dir).stats().unwrap().full.records, 0);
     assert_eq!(reader(&dir).at(T0 + 30 * SECOND).unwrap(), None);
 
-    store.record(snapshot(T0 + 65 * SECOND)).unwrap();
+    store.record(&mut snapshot(T0 + 65 * SECOND)).unwrap();
 
     let stats = reader(&dir).stats().unwrap();
     assert_eq!(
@@ -467,7 +467,7 @@ fn rollups_age_out_too() {
     let mut store = Store::open(config).unwrap();
     let mut first = snapshot(T0 + SECOND);
     first.events.push(oom_kill(T0 + SECOND));
-    store.record(first).unwrap();
+    store.record(&mut first).unwrap();
     record_minute(&mut store, T0 + 100 * HOUR);
     store.flush().unwrap();
 
@@ -488,7 +488,7 @@ fn a_flood_of_events_is_written_in_several_records_and_read_back_whole() {
         snapshot.events = (0..10_000)
             .map(|_| oom_kill(T0 + second * SECOND))
             .collect();
-        store.record(snapshot).unwrap();
+        store.record(&mut snapshot).unwrap();
     }
     store.flush().unwrap();
     let reader = reader(&dir);
@@ -510,7 +510,7 @@ fn a_question_about_more_events_than_are_read_at_once_is_answered_in_part_and_sa
         let at_ms = T0 + minute * 60 * SECOND + 5 * SECOND;
         let mut snapshot = snapshot(at_ms);
         snapshot.events = (0..100).map(|_| oom_kill(at_ms)).collect();
-        store.record(snapshot).unwrap();
+        store.record(&mut snapshot).unwrap();
     }
     store.flush().unwrap();
     let reader = reader(&dir);
@@ -542,7 +542,7 @@ fn events_with_long_paths_end_a_record_by_their_size() {
             },
         };
         snapshot.events = vec![event; 500];
-        store.record(snapshot).unwrap();
+        store.record(&mut snapshot).unwrap();
     }
     store.flush().unwrap();
     let reader = reader(&dir);
@@ -562,7 +562,7 @@ fn an_event_longer_than_any_written_here_makes_its_record_damaged_not_read() {
     let mut store = store(&dir);
     let mut snapshot = snapshot(T0 + 5 * SECOND);
     snapshot.events.push(oom_kill(T0 + 5 * SECOND));
-    store.record(snapshot).unwrap();
+    store.record(&mut snapshot).unwrap();
     store.flush().unwrap();
     drop(store);
     // A record from elsewhere: one event of a kind not known here,
@@ -648,7 +648,7 @@ fn events_can_be_queried_by_time() {
         if has_event {
             snapshot.events.push(oom_kill(T0 + second * SECOND));
         }
-        store.record(snapshot).unwrap();
+        store.record(&mut snapshot).unwrap();
     }
     store.flush().unwrap();
     let reader = reader(&dir);
@@ -708,7 +708,7 @@ fn the_size_cap_gives_up_snapshots_before_summaries() {
     let mut store = Store::open(config).unwrap();
     for hour in 0..6 {
         store
-            .record(bulky(T0 + hour * HOUR + SECOND, 200 << 10))
+            .record(&mut bulky(T0 + hour * HOUR + SECOND, 200 << 10))
             .unwrap();
     }
     store.flush().unwrap();
@@ -762,7 +762,7 @@ fn the_cap_holds_within_an_hour_too() {
     let mut store = Store::open(config).unwrap();
     for minute in 0..12 {
         store
-            .record(bulky(T0 + minute * 60 * SECOND + SECOND, 6 << 20))
+            .record(&mut bulky(T0 + minute * 60 * SECOND + SECOND, 6 << 20))
             .unwrap();
     }
     store.flush().unwrap();
@@ -801,7 +801,7 @@ fn a_flood_of_events_makes_way_for_newer_events_and_no_summary_for_it() {
         if day == 0 {
             first.events = vec![oom_kill(T0)];
         }
-        store.record(first).unwrap();
+        store.record(&mut first).unwrap();
         record_minute(&mut store, T0 + day * 24 * HOUR);
     }
     // Then, on the fourth day, 600 kills a minute for fifty minutes in
@@ -815,7 +815,7 @@ fn a_flood_of_events_makes_way_for_newer_events_and_no_summary_for_it() {
         for event in &mut snapshot.events {
             event.at_ms = minute(n);
         }
-        store.record(snapshot).unwrap();
+        store.record(&mut snapshot).unwrap();
     }
     store.flush().unwrap();
 
@@ -864,7 +864,7 @@ fn events_over_their_share_go_though_the_cap_has_room() {
         let at_ms = T0 + day * 24 * HOUR + SECOND;
         let mut snapshot = snapshot(at_ms);
         snapshot.events = kills_with_long_paths(at_ms, 65);
-        store.record(snapshot).unwrap();
+        store.record(&mut snapshot).unwrap();
     }
     store.flush().unwrap();
 
@@ -898,10 +898,10 @@ fn data_from_a_clock_that_was_ahead_is_the_first_to_go_under_the_cap() {
     let mut store = Store::open(config).unwrap();
     // A minute recorded while the clock was a year ahead.
     let ahead = T0 + 365 * 24 * HOUR;
-    store.record(bulky(ahead + SECOND, 200 << 10)).unwrap();
+    store.record(&mut bulky(ahead + SECOND, 200 << 10)).unwrap();
     for hour in 0..3 {
         store
-            .record(bulky(T0 + hour * HOUR + SECOND, 200 << 10))
+            .record(&mut bulky(T0 + hour * HOUR + SECOND, 200 << 10))
             .unwrap();
     }
     store.flush().unwrap();
@@ -928,11 +928,11 @@ fn a_clock_step_back_inside_an_hour_does_not_defeat_the_cap_or_hide_records() {
     let minute = |number: u64| T0 + number * 60 * SECOND + SECOND;
     // Enough to roll over to new segment files within the hour...
     for number in 40..46 {
-        store.record(bulky(minute(number), 3 << 20)).unwrap();
+        store.record(&mut bulky(minute(number), 3 << 20)).unwrap();
     }
     // ...then the clock is set back half an hour, and recording goes on.
     for number in 5..35 {
-        store.record(bulky(minute(number), 3 << 20)).unwrap();
+        store.record(&mut bulky(minute(number), 3 << 20)).unwrap();
     }
     store.flush().unwrap();
 
@@ -1082,7 +1082,7 @@ fn each_tier_is_written_even_if_another_cannot_be() {
     fs::write(&full, b"in the way").unwrap();
     let mut snapshot = snapshot(T0 + SECOND);
     snapshot.events.push(oom_kill(T0 + SECOND));
-    store.record(snapshot).unwrap();
+    store.record(&mut snapshot).unwrap();
 
     let result = store.flush();
 
@@ -1144,13 +1144,13 @@ fn by_default_nothing_is_written_until_the_minute_ends() {
     assert_eq!(config(&dir).write_every, Duration::from_secs(60));
     let mut store = store(&dir);
     for step in 0..12 {
-        store.record(snapshot(T0 + step * 5 * SECOND)).unwrap();
+        store.record(&mut snapshot(T0 + step * 5 * SECOND)).unwrap();
     }
     let reader = reader(&dir);
     let stats = reader.stats().unwrap();
     assert_eq!((stats.full.records, stats.rollup.records), (0, 0));
 
-    store.record(snapshot(T0 + 60 * SECOND)).unwrap();
+    store.record(&mut snapshot(T0 + 60 * SECOND)).unwrap();
 
     let stats = reader.stats().unwrap();
     assert_eq!((stats.full.records, stats.rollup.records), (1, 1));
@@ -1167,7 +1167,7 @@ fn snapshots_and_events_are_written_as_each_stretch_ends_and_the_rollup_with_the
             if second == 5 || second == 35 {
                 snapshot.events.push(oom_kill(snapshot.taken_at_ms));
             }
-            store.record(snapshot).unwrap();
+            store.record(&mut snapshot).unwrap();
         }
     }
 
@@ -1233,7 +1233,7 @@ fn the_cap_is_applied_when_a_stretch_is_written() {
     // more than the cap by the time the minute ends.
     for step in 0..12 {
         store
-            .record(bulky(T0 + step * 5 * SECOND, 3 << 20))
+            .record(&mut bulky(T0 + step * 5 * SECOND, 3 << 20))
             .unwrap();
     }
 
@@ -1259,11 +1259,11 @@ fn a_stretch_that_cannot_be_written_is_dropped_and_the_minute_keeps_its_rollup()
         fs::write(&full, b"").unwrap();
         let mut first = snapshot(T0);
         first.events.push(oom_kill(T0));
-        store.record(first).unwrap();
-        store.record(snapshot(T0 + 5 * SECOND)).unwrap();
+        store.record(&mut first).unwrap();
+        store.record(&mut snapshot(T0 + 5 * SECOND)).unwrap();
 
         // The stretch ends with the next snapshot, and its write fails.
-        assert!(store.record(snapshot(T0 + 10 * SECOND)).is_err());
+        assert!(store.record(&mut snapshot(T0 + 10 * SECOND)).is_err());
         if flushed_while_broken {
             // The rest is written; the tier that is not there may make
             // that an error too.
@@ -1275,8 +1275,8 @@ fn a_stretch_that_cannot_be_written_is_dropped_and_the_minute_keeps_its_rollup()
         // neither when the next one ends nor at the flush.
         fs::remove_file(&full).unwrap();
         fs::create_dir(&full).unwrap();
-        store.record(snapshot(T0 + 15 * SECOND)).unwrap();
-        store.record(snapshot(T0 + 20 * SECOND)).unwrap();
+        store.record(&mut snapshot(T0 + 15 * SECOND)).unwrap();
+        store.record(&mut snapshot(T0 + 20 * SECOND)).unwrap();
         store.flush().unwrap();
 
         let backend = open_backend(&dir.path().join("history"), false).unwrap();
@@ -1335,7 +1335,7 @@ fn a_store_opened_after_a_kill_makes_the_rollup_of_what_was_written() {
     // memory, and so is that minute's rollup.
     record_minute(&mut killed, T0 - 60 * SECOND);
     for second in (0..=25).step_by(5) {
-        killed.record(snapshot(T0 + second * SECOND)).unwrap();
+        killed.record(&mut snapshot(T0 + second * SECOND)).unwrap();
     }
     // No flush: nothing more reaches the disk, as after a kill.
     drop(killed);
@@ -1365,7 +1365,7 @@ fn a_store_opened_after_a_kill_makes_the_rollup_of_what_was_written() {
     // gets a rollup of its own when it ends, as a minute too large for
     // one record does.
     for second in (30..=60).step_by(5) {
-        store.record(snapshot(T0 + second * SECOND)).unwrap();
+        store.record(&mut snapshot(T0 + second * SECOND)).unwrap();
     }
     assert_eq!(rollup_samples(&dir), [12, 4, 6]);
     store.flush().unwrap();
@@ -1497,7 +1497,7 @@ fn snapshots_are_written_first_then_their_events_and_the_rollup_last() {
         if second == 5 || second == 35 {
             snapshot.events.push(oom_kill(snapshot.taken_at_ms));
         }
-        store.record(snapshot).unwrap();
+        store.record(&mut snapshot).unwrap();
     }
 
     // The rollup is the last thing written of a minute: one that is
@@ -1514,8 +1514,8 @@ fn stopped_between_writes(dir: &TempDir, broken: &[&str]) {
     let mut stopped = store(dir);
     let mut with_event = snapshot(T0 + 5 * SECOND);
     with_event.events.push(oom_kill(T0 + 5 * SECOND));
-    stopped.record(snapshot(T0)).unwrap();
-    stopped.record(with_event).unwrap();
+    stopped.record(&mut snapshot(T0)).unwrap();
+    stopped.record(&mut with_event).unwrap();
     for tier in broken {
         break_tier(dir, tier);
     }
@@ -1606,7 +1606,7 @@ fn events_left_out_are_written_when_older_records_of_events_are_there() {
     let mut whole = store(&dir);
     let mut with_event = snapshot(T0);
     with_event.events.push(oom_kill(T0));
-    whole.record(with_event).unwrap();
+    whole.record(&mut with_event).unwrap();
     whole.flush().unwrap();
     drop(whole);
     // Then the snapshots of a later minute and nothing else of it, put
@@ -1674,7 +1674,7 @@ fn a_record_cut_short_by_the_stop_is_not_there_and_the_ones_before_it_get_their_
     let dir = TempDir::new().unwrap();
     let mut killed = store_writing_every(&dir, 10);
     for second in (0..=25).step_by(5) {
-        killed.record(snapshot(T0 + second * SECOND)).unwrap();
+        killed.record(&mut snapshot(T0 + second * SECOND)).unwrap();
     }
     drop(killed);
     // Two records of snapshots were written. The second is cut short, as
@@ -1703,7 +1703,7 @@ fn a_record_cut_short_by_the_stop_is_not_there_and_the_ones_before_it_get_their_
     // And what is recorded next is kept: it is written where the whole
     // records end.
     for second in (30..=40).step_by(5) {
-        store.record(snapshot(T0 + second * SECOND)).unwrap();
+        store.record(&mut snapshot(T0 + second * SECOND)).unwrap();
     }
     assert_eq!(reader(&dir).stats().unwrap().full.records, 2);
 }
@@ -1713,7 +1713,7 @@ fn a_store_killed_twice_in_a_minute_makes_a_rollup_of_each_part_once() {
     let dir = TempDir::new().unwrap();
     let mut killed = store_writing_every(&dir, 10);
     for second in (0..=25).step_by(5) {
-        killed.record(snapshot(T0 + second * SECOND)).unwrap();
+        killed.record(&mut snapshot(T0 + second * SECOND)).unwrap();
     }
     drop(killed);
     // Started again in the same minute, and killed again: of 30 to 45
@@ -1721,7 +1721,7 @@ fn a_store_killed_twice_in_a_minute_makes_a_rollup_of_each_part_once() {
     let mut killed = store_writing_every(&dir, 10);
     assert_eq!(rollup_samples(&dir), [4]);
     for second in (30..=45).step_by(5) {
-        killed.record(snapshot(T0 + second * SECOND)).unwrap();
+        killed.record(&mut snapshot(T0 + second * SECOND)).unwrap();
     }
     drop(killed);
 
@@ -1763,8 +1763,8 @@ fn no_rollup_is_made_from_a_record_whose_checksum_fails() {
     for second in (0..=25).step_by(5) {
         // Large enough that a reader has their text before it comes to
         // the end of the record.
-        let large = bulky(T0 + second * SECOND, 1 << 20);
-        killed.record(large).unwrap();
+        let mut large = bulky(T0 + second * SECOND, 1 << 20);
+        killed.record(&mut large).unwrap();
     }
     drop(killed);
     // Two records of snapshots. The last byte of the first is changed:
@@ -1790,7 +1790,7 @@ fn a_rollup_whose_times_are_wrong_does_not_have_the_same_made_at_every_start() {
     let mut killed = store_writing_every(&dir, 10);
     record_minute(&mut killed, T0 - 60 * SECOND);
     for second in (0..=25).step_by(5) {
-        killed.record(snapshot(T0 + second * SECOND)).unwrap();
+        killed.record(&mut snapshot(T0 + second * SECOND)).unwrap();
     }
     drop(killed);
     // The one rollup there is, of the minute before, with its start
@@ -1865,10 +1865,10 @@ fn a_record_of_events_whose_times_are_wrong_does_not_have_the_newest_written_twi
     let mut stopped = store(&dir);
     let mut first = snapshot(T0);
     first.events.push(oom_kill(T0));
-    stopped.record(first).unwrap();
+    stopped.record(&mut first).unwrap();
     let mut second = snapshot(T0 + 60 * SECOND);
     second.events.push(oom_kill(T0 + 60 * SECOND));
-    stopped.record(second).unwrap();
+    stopped.record(&mut second).unwrap();
     break_tier(&dir, "rollup");
     assert!(stopped.flush().is_err());
     drop(stopped);
@@ -1920,7 +1920,7 @@ fn only_the_newest_records_events_are_written_when_older_records_are_read_too() 
     let mut whole = store(&dir);
     let mut first = snapshot(T0);
     first.events.push(oom_kill(T0));
-    whole.record(first).unwrap();
+    whole.record(&mut first).unwrap();
     whole.flush().unwrap();
     drop(whole);
     break_tier(&dir, "rollup");
@@ -1978,7 +1978,7 @@ fn the_events_of_a_record_of_one_snapshot_are_not_written_again() {
     let mut stopped = store(&dir);
     let mut only = snapshot(T0);
     only.events.push(oom_kill(T0));
-    stopped.record(only).unwrap();
+    stopped.record(&mut only).unwrap();
     break_tier(&dir, "rollup");
     assert!(stopped.flush().is_err());
     drop(stopped);
@@ -2024,7 +2024,7 @@ fn snapshots_written_after_the_clock_was_set_back_are_not_looked_for() {
     // the recorder is killed.
     for second in [0, 5, 10] {
         let at_ms = T0 - 600 * SECOND + second * SECOND;
-        killed.record(snapshot(at_ms)).unwrap();
+        killed.record(&mut snapshot(at_ms)).unwrap();
     }
     drop(killed);
     let before = reader(&dir).stats().unwrap();
@@ -2151,7 +2151,7 @@ fn the_events_of_the_newest_record_are_not_made_again_when_it_was_not_read() {
     for at_ms in [T0, T0 + 60 * SECOND] {
         let mut with_event = snapshot(at_ms);
         with_event.events.push(oom_kill(at_ms));
-        stopped.record(with_event).unwrap();
+        stopped.record(&mut with_event).unwrap();
     }
     stopped.flush().unwrap();
     drop(stopped);
@@ -2184,7 +2184,7 @@ fn a_store_opened_after_a_stop_that_wrote_everything_makes_nothing() {
         if second == 5 || second == 65 {
             snapshot.events.push(oom_kill(snapshot.taken_at_ms));
         }
-        stopped.record(snapshot).unwrap();
+        stopped.record(&mut snapshot).unwrap();
     }
     stopped.flush().unwrap();
     drop(stopped);
@@ -2251,7 +2251,7 @@ fn a_store_still_opens_when_what_was_left_cannot_be_read() {
     assert_eq!(opened.rebuilt().rollups, 1);
     assert!(opened.rebuilt().failed.is_some());
     assert_eq!(rollup_samples(&dir), [1]);
-    opened.record(snapshot(T0 + 120 * SECOND)).unwrap();
+    opened.record(&mut snapshot(T0 + 120 * SECOND)).unwrap();
     opened.flush().unwrap();
     assert_eq!(rollup_samples(&dir), [1, 1]);
 }
@@ -2266,7 +2266,7 @@ fn a_record_never_runs_across_the_end_of_a_minute() {
     // which makes four records of what would be three.
     store.write_every_ms = 25_000;
     for second in (0..=75).step_by(5) {
-        store.record(snapshot(T0 + second * SECOND)).unwrap();
+        store.record(&mut snapshot(T0 + second * SECOND)).unwrap();
     }
 
     let records = open_backend(&dir.path().join("history"), false)
@@ -2327,7 +2327,7 @@ fn a_minute_too_large_for_one_record_is_written_as_several() {
     // Five snapshots of 20 MiB in one minute: more than one record holds.
     for step in 0..5 {
         store
-            .record(bulky(T0 + step * 5 * SECOND, 10 << 20))
+            .record(&mut bulky(T0 + step * 5 * SECOND, 10 << 20))
             .unwrap();
     }
     store.flush().unwrap();
@@ -2351,8 +2351,8 @@ fn a_snapshot_too_large_for_any_record_is_summarized_only() {
     let mut huge = bulky(T0 + SECOND, 0);
     huge.capabilities.collectors[1].reason = Some("x".repeat(MAX_CHUNK_BYTES as usize));
     huge.events.push(oom_kill(T0 + SECOND));
-    store.record(huge).unwrap();
-    store.record(snapshot(T0 + 6 * SECOND)).unwrap();
+    store.record(&mut huge).unwrap();
+    store.record(&mut snapshot(T0 + 6 * SECOND)).unwrap();
     store.flush().unwrap();
     // The store says how many it could not keep, for its user to report.
     let cut = store.snapshots_cut();
@@ -2372,11 +2372,11 @@ fn a_snapshot_too_large_for_any_record_is_summarized_only() {
 fn a_snapshot_that_is_not_kept_does_not_end_the_record_in_progress() {
     let dir = TempDir::new().unwrap();
     let mut store = store(&dir);
-    store.record(snapshot(T0 + SECOND)).unwrap();
+    store.record(&mut snapshot(T0 + SECOND)).unwrap();
     let mut huge = bulky(T0 + 6 * SECOND, 0);
     huge.capabilities.collectors[1].reason = Some("x".repeat(MAX_CHUNK_BYTES as usize));
-    store.record(huge).unwrap();
-    store.record(snapshot(T0 + 11 * SECOND)).unwrap();
+    store.record(&mut huge).unwrap();
+    store.record(&mut snapshot(T0 + 11 * SECOND)).unwrap();
     store.flush().unwrap();
     assert_eq!(store.snapshots_cut().not_kept, 1);
 
@@ -2399,7 +2399,7 @@ fn a_snapshot_that_is_not_kept_does_not_end_the_record_in_progress() {
 fn a_snapshot_too_large_for_a_record_is_kept_without_its_text_and_says_so() {
     let dir = TempDir::new().unwrap();
     let mut store = store(&dir);
-    store.record(snapshot(T0 + SECOND)).unwrap();
+    store.record(&mut snapshot(T0 + SECOND)).unwrap();
     // Sixteen thousand processes with command lines and cgroup names as
     // long as they get: more than a record holds.
     let mut large = snapshot(T0 + 6 * SECOND);
@@ -2415,7 +2415,17 @@ fn a_snapshot_too_large_for_a_record_is_kept_without_its_text_and_says_so() {
     large.processes[0].cmdline = Vec::new();
     large.capabilities.collectors[0].reason = Some("incomplete: earlier reason".into());
     assert!(serde_json::to_vec(&large).unwrap().len() as u64 > MAX_CHUNK_BYTES);
-    store.record(large).unwrap();
+    store.record(&mut large).unwrap();
+    // What it was given is as it was: the live ring shares it after.
+    assert_eq!(large.processes[5].cmdline.len(), 2);
+    assert_eq!(
+        large.processes[5].cgroup.as_deref().map(str::len),
+        Some(251)
+    );
+    assert_eq!(
+        large.capabilities.collectors[0].reason.as_deref(),
+        Some("incomplete: earlier reason")
+    );
     store.flush().unwrap();
     let cut = store.snapshots_cut();
     assert_eq!((cut.without_text, cut.not_kept), (1, 0));
@@ -2491,7 +2501,7 @@ fn a_damaged_event_record_is_counted_and_the_rest_are_read() {
     for minute in 0..3 {
         let mut snapshot = snapshot(T0 + minute * 60 * SECOND + SECOND);
         snapshot.events.push(oom_kill(snapshot.taken_at_ms));
-        store.record(snapshot).unwrap();
+        store.record(&mut snapshot).unwrap();
     }
     store.flush().unwrap();
     drop(store);
@@ -2521,7 +2531,7 @@ fn snapshots_taken_less_often_are_not_stale_between_readings() {
     for step in 0..6 {
         let mut snapshot = snapshot(T0 + step * 600 * SECOND);
         snapshot.interval_ms = 600 * SECOND;
-        store.record(snapshot).unwrap();
+        store.record(&mut snapshot).unwrap();
     }
     store.flush().unwrap();
     let reader = reader(&dir);
@@ -2542,8 +2552,8 @@ fn records_on_both_sides_of_an_hour_and_a_day_are_found() {
     // T0 starts an hour; the day turns 20 hours and 20 minutes later.
     let midnight = T0 - T0 % (24 * HOUR) + 24 * HOUR;
     for edge in [T0 + HOUR, midnight] {
-        store.record(snapshot(edge - 2 * SECOND)).unwrap();
-        store.record(snapshot(edge + 3 * SECOND)).unwrap();
+        store.record(&mut snapshot(edge - 2 * SECOND)).unwrap();
+        store.record(&mut snapshot(edge + 3 * SECOND)).unwrap();
     }
     store.flush().unwrap();
     let reader = reader(&dir);
@@ -2610,7 +2620,7 @@ fn a_clock_that_steps_back_within_a_minute_still_gives_an_ordered_record() {
     let dir = TempDir::new().unwrap();
     let mut store = store(&dir);
     for at in [T0 + 30 * SECOND, T0 + 35 * SECOND, T0 + 20 * SECOND] {
-        store.record(snapshot(at)).unwrap();
+        store.record(&mut snapshot(at)).unwrap();
     }
     store.flush().unwrap();
 
@@ -3064,10 +3074,10 @@ fn a_store_says_when_it_has_written_and_whether_its_lock_is_still_its_own() {
     assert_eq!(store.written(), 0);
 
     // Held, not written, until the stretch ends.
-    store.record(snapshot(T0)).unwrap();
-    store.record(snapshot(T0 + 5 * SECOND)).unwrap();
+    store.record(&mut snapshot(T0)).unwrap();
+    store.record(&mut snapshot(T0 + 5 * SECOND)).unwrap();
     assert_eq!(store.written(), 0);
-    store.record(snapshot(T0 + 10 * SECOND)).unwrap();
+    store.record(&mut snapshot(T0 + 10 * SECOND)).unwrap();
     assert_eq!(store.written(), 1);
     store.flush().unwrap();
     assert_eq!(store.written(), 2);
@@ -3180,7 +3190,7 @@ fn a_roomy_size_cap_drops_nothing() {
     for hour in 0..3 {
         let mut first = snapshot(T0 + hour * HOUR);
         first.events = vec![oom_kill(T0 + hour * HOUR); 5];
-        store.record(first).unwrap();
+        store.record(&mut first).unwrap();
         record_minute(&mut store, T0 + hour * HOUR);
     }
     store.flush().unwrap();
@@ -3239,7 +3249,7 @@ fn a_stuck_clock_cannot_grow_the_buffer_without_bound() {
     let mut store = store(&dir);
 
     for _ in 0..=MAX_PENDING {
-        store.record(snapshot(T0)).unwrap();
+        store.record(&mut snapshot(T0)).unwrap();
     }
 
     assert_eq!(reader(&dir).stats().unwrap().full.records, 1);
@@ -3488,11 +3498,11 @@ fn a_snapshot_the_sampler_could_not_have_made_is_refused_and_nothing_of_it_kept(
             }),
         );
 
-    for (refused, said) in [
+    for (mut refused, said) in [
         (without_proc, "without a `proc` collector"),
         (too_many, "65 collectors"),
     ] {
-        let error = store.record(refused).unwrap_err();
+        let error = store.record(&mut refused).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains(said), "{error}");
     }
@@ -3516,7 +3526,7 @@ fn a_snapshot_the_sampler_could_not_have_made_is_refused_and_nothing_of_it_kept(
                 reason: None,
             }),
         );
-    store.record(most).unwrap();
+    store.record(&mut most).unwrap();
 }
 
 #[test]
@@ -3597,7 +3607,7 @@ fn a_record_of_events_larger_than_its_kind_allows_is_counted_as_damaged() {
     let mut store = store(&dir);
     let mut with_event = snapshot(T0);
     with_event.events.push(oom_kill(T0));
-    store.record(with_event).unwrap();
+    store.record(&mut with_event).unwrap();
     store.flush().unwrap();
     drop(store);
     let events = dir.path().join("history/events");
@@ -3661,12 +3671,12 @@ fn a_stretch_with_nothing_kept_in_it_is_not_counted_as_written() {
     let mut store = store_writing_every(&dir, 10);
     let mut huge = bulky(T0 + SECOND, 0);
     huge.capabilities.collectors[1].reason = Some("x".repeat(MAX_CHUNK_BYTES as usize));
-    store.record(huge).unwrap();
+    store.record(&mut huge).unwrap();
     assert_eq!(store.snapshots_cut().not_kept, 1);
 
     // Its stretch ends with nothing to write.
-    store.record(snapshot(T0 + 11 * SECOND)).unwrap();
+    store.record(&mut snapshot(T0 + 11 * SECOND)).unwrap();
     assert_eq!(store.written(), 0);
-    store.record(snapshot(T0 + 21 * SECOND)).unwrap();
+    store.record(&mut snapshot(T0 + 21 * SECOND)).unwrap();
     assert_eq!(store.written(), 1);
 }

@@ -478,11 +478,16 @@ impl Store {
     /// One too large even then is kept as summary and events only. Both
     /// are counted (see [`Store::snapshots_cut`]).
     ///
+    /// The snapshot is borrowed mutably only to take its text out while
+    /// the copy without it is made, and is as it was when this returns,
+    /// so that a caller can go on to share it (the live ring) without a
+    /// copy of its own.
+    ///
     /// Refused, with [`io::ErrorKind::InvalidInput`] and nothing kept or
     /// summarized: a snapshot without a `proc` collector, whose status is
     /// where a cut is said, and one with more collectors than a reader
     /// accepts. `tmcore`'s sampler makes neither.
-    pub fn record(&mut self, mut snapshot: Snapshot) -> io::Result<()> {
+    pub fn record(&mut self, snapshot: &mut Snapshot) -> io::Result<()> {
         let collectors = &snapshot.capabilities.collectors;
         if collectors.len() > tm_schema::limits::MAX_COLLECTORS {
             return Err(io::Error::new(
@@ -506,9 +511,9 @@ impl Store {
             // What can go is the text, which is also what makes a snapshot
             // this large. It is put back for the summary.
             drop(std::mem::take(&mut json));
-            let text = Text::take(&mut snapshot);
-            let without = serde_json::to_vec(&snapshot).map_err(io::Error::other);
-            text.put_back(&mut snapshot);
+            let text = Text::take(snapshot);
+            let without = serde_json::to_vec(&*snapshot).map_err(io::Error::other);
+            text.put_back(snapshot);
             json = without?;
         }
         let kept = (json.len() as u64) < MAX_CHUNK_BYTES;
@@ -547,8 +552,8 @@ impl Store {
             empty => empty.insert(Chunk::new(stretch)?),
         };
         // Summarized as it came, whatever is kept of it.
-        minute.summarize(&snapshot);
-        chunk.note(&snapshot)?;
+        minute.summarize(snapshot);
+        chunk.note(snapshot)?;
         if kept {
             chunk.keep(&json, snapshot.taken_at_ms)?;
             self.cut.without_text += u64::from(!whole);

@@ -336,7 +336,7 @@ fn a_recorder_says_when_its_size_limit_removes_history() {
         let mut store = Store::open(Config::new(state.path().join("history"))).unwrap();
         for hours_ago in (2..=6).rev() {
             snapshot.taken_at_ms = now_ms - hours_ago * 3_600_000;
-            store.record(snapshot.clone()).unwrap();
+            store.record(&mut snapshot.clone()).unwrap();
         }
         store.flush().unwrap();
         assert_eq!(store.removed_for_size(), tm_store::Removed::default());
