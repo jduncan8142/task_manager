@@ -68,15 +68,16 @@ pub fn user_hosts() -> io::Result<Vec<String>> {
         return Ok(Vec::new());
     };
     let path = PathBuf::from(home).join(".ssh").join("config");
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     match std::fs::File::open(&path) {
         Ok(file) => {
-            io::Read::read_to_string(&mut io::Read::take(file, MAX_CONFIG_BYTES), &mut text)?;
+            io::Read::read_to_end(&mut io::Read::take(file, MAX_CONFIG_BYTES), &mut bytes)?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     }
-    Ok(hosts(&text))
+    // A byte that is not UTF-8 costs its line, not the file.
+    Ok(hosts(&String::from_utf8_lossy(&bytes)))
 }
 
 #[cfg(test)]

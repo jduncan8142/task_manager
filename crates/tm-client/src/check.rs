@@ -5,9 +5,12 @@
 //! them is not, beyond the length of the line it came in.
 
 use tm_schema::limits::{
-    MAX_ARG_CHARS, MAX_ARGS, MAX_HOST_TEXT_CHARS, MAX_NAME_CHARS, MAX_PATH_CHARS,
+    MAX_ARG_CHARS, MAX_ARGS, MAX_CMDLINE_BYTES, MAX_HOST_TEXT_CHARS, MAX_NAME_CHARS, MAX_PATH_CHARS,
 };
-use tm_schema::{Event, EventKind, HistoryPoint, HostSample, SCHEMA_VERSION, Snapshot};
+use tm_schema::protocol::Hello;
+use tm_schema::{
+    Capabilities, Event, EventKind, HistoryPoint, HostSample, SCHEMA_VERSION, Snapshot,
+};
 
 use crate::Error;
 
@@ -24,12 +27,7 @@ pub fn snapshot(snapshot: &Snapshot) -> Result<(), Error> {
     if let Some(os) = &host.os {
         text("os", os, MAX_HOST_TEXT_CHARS)?;
     }
-    for collector in &snapshot.capabilities.collectors {
-        text("collector name", &collector.name, MAX_NAME_CHARS)?;
-        if let Some(reason) = &collector.reason {
-            text("collector reason", reason, MAX_REASON_CHARS)?;
-        }
-    }
+    capabilities(&snapshot.capabilities)?;
     for process in &snapshot.processes {
         command("process", &process.name, &process.cmdline)?;
         if let Some(cgroup) = &process.cgroup {
@@ -40,6 +38,26 @@ pub fn snapshot(snapshot: &Snapshot) -> Result<(), Error> {
         text("cgroup path", &cgroup.path, MAX_PATH_CHARS)?;
     }
     snapshot.events.iter().try_for_each(event)
+}
+
+/// The server's own text, and the capabilities it reports.
+pub fn hello(hello: &Hello) -> Result<(), Error> {
+    text("server name", &hello.server.name, MAX_HOST_TEXT_CHARS)?;
+    text("server version", &hello.server.version, MAX_HOST_TEXT_CHARS)?;
+    match &hello.capabilities {
+        Some(found) => capabilities(found),
+        None => Ok(()),
+    }
+}
+
+fn capabilities(capabilities: &Capabilities) -> Result<(), Error> {
+    for collector in &capabilities.collectors {
+        text("collector name", &collector.name, MAX_NAME_CHARS)?;
+        if let Some(reason) = &collector.reason {
+            text("collector reason", reason, MAX_REASON_CHARS)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn host_sample(sample: &HostSample) -> Result<(), Error> {
@@ -97,7 +115,29 @@ fn command(what: &str, name: &str, cmdline: &[String]) -> Result<(), Error> {
     }
     cmdline
         .iter()
-        .try_for_each(|arg| text(&format!("{what} argument"), arg, MAX_ARG_CHARS))
+        .try_for_each(|arg| text(&format!("{what} argument"), arg, MAX_ARG_CHARS))?;
+    // The writer stops adding arguments past MAX_CMDLINE_BYTES as JSON,
+    // keeping the first however long it is, and marks the cut.
+    let first = cmdline.first().map_or(0, |arg| json_bytes(arg));
+    let total: usize = cmdline.iter().map(|arg| json_bytes(arg)).sum();
+    if total > MAX_CMDLINE_BYTES.max(first) + json_bytes("\u{2026}") {
+        return Err(Error::Invalid(format!(
+            "a {what} command line of {total} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// What `text` takes as a JSON string, without its quotes: as
+/// `tm_collect::parse::json_bytes` counts it for the writer.
+fn json_bytes(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\n' | b'\t' | b'\r' | 0x08 | 0x0c => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
 }
 
 /// Text of at most `most` characters, and the ellipsis a writer adds
@@ -134,5 +174,11 @@ mod tests {
         assert!(command("process", "a", &args).is_ok());
         let args = vec!["a".to_owned(); MAX_ARGS + 2];
         assert!(command("process", "a", &args).is_err());
+        // Within the count, but more than the writer keeps of a line.
+        let args = vec!["a".repeat(MAX_ARG_CHARS); 20];
+        assert!(command("process", "a", &args).is_err());
+        let mut args = vec!["a".repeat(MAX_ARG_CHARS); 8];
+        args.push("\u{2026}".to_owned());
+        assert!(command("process", "a", &args).is_ok());
     }
 }

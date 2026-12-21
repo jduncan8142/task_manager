@@ -58,7 +58,7 @@ fn the_local_recorder_answers_through_its_socket() {
     assert!(!snapshot.snapshot.processes.is_empty());
     let host = client.live_host(0, 10_000).unwrap();
     assert!(!host.samples.is_empty());
-    assert!(client.history_info().unwrap().is_object());
+    assert!(client.history_info().unwrap().get().starts_with('{'));
     client.subscribe(false, true).unwrap();
     match client.next_notice().unwrap() {
         Some(Notice::Snapshot(notice)) => assert!(notice.number > snapshot.number),
@@ -76,7 +76,7 @@ fn a_host_is_reached_through_ssh() {
         &ssh,
         format!(
             "#!/bin/sh\n\
-             [ \"$*\" = \"-T -o BatchMode=yes -e none -- some-host tmcore stdio\" ] || exit 9\n\
+             case \"$*\" in *' -o BatchMode=yes '*' -- some-host tmcore stdio') ;; *) echo \"refused: $*\" >&2; exit 9 ;; esac\n\
              exec env -u XDG_RUNTIME_DIR -u RUNTIME_DIRECTORY '{TMCORE}' stdio --interval 1\n"
         ),
     )
@@ -90,5 +90,8 @@ fn a_host_is_reached_through_ssh() {
     drop(client);
 
     let refused = Client::connect_via(&Target::ssh("other-host").unwrap(), &ssh);
-    assert!(refused.is_err(), "ssh's exit ends the session");
+    let Err(error) = refused else {
+        panic!("ssh's exit ends the session");
+    };
+    assert!(error.to_string().contains("ssh said: refused"), "{error}");
 }

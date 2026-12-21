@@ -7,10 +7,11 @@
 //! What comes back from another host is not trusted: a line is read up
 //! to [`MAX_LINE_BYTES`] and no further, the lists in it are bounded as
 //! `tm-schema` reads them, and each snapshot is checked against the
-//! limits a writer applies ([`check`]) before it is handed on. Control
-//! characters in names and command lines are passed on as they are, as
-//! they are in snapshots of this machine: a front end escapes them when
-//! it shows them.
+//! limits a writer applies ([`check`]) before it is handed on. Text the
+//! server puts in an error is cut short and its control characters
+//! escaped. Control characters in names and command lines are passed on
+//! as they are, as they are in snapshots of this machine: a front end
+//! escapes them when it shows them.
 
 pub mod check;
 pub mod ssh_config;
@@ -21,10 +22,12 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tm_schema::protocol::{
@@ -35,10 +38,42 @@ use tm_schema::{Event, HistoryPoint, SCHEMA_VERSION};
 
 /// Longest line read from a server, newline included. A snapshot of a
 /// crowded machine is tens of megabytes as JSON (the writer keeps one of
-/// up to 64 MiB in history); what is read is held about three times over
-/// while it becomes a [`tm_schema::Snapshot`], so a line at this length
-/// costs a client a few hundred megabytes at most.
+/// up to 64 MiB in history). While a line is read its buffer can reach
+/// twice its length, and it is held again while it becomes a
+/// [`tm_schema::Snapshot`], so a line at this length costs a client some
+/// hundreds of megabytes for a moment.
 pub const MAX_LINE_BYTES: usize = 128 << 20;
+/// Most notices kept while a call waits for its answer, or until
+/// [`Client::next_notice`] takes them; past it the oldest go, counted by
+/// [`Client::notices_dropped`].
+pub const MAX_NOTICES: usize = 4;
+/// Most of the server's text quoted in an [`Error`].
+const MAX_QUOTED_CHARS: usize = 300;
+/// What is kept of what ssh writes on its standard error: the end.
+const SSH_STDERR_BYTES: usize = 4096;
+/// The options every ssh is run with: no terminal, no prompts (keys and
+/// agents only), no escape character, nothing forwarded to the host and
+/// no local command run, a limit on connecting and a check that the
+/// other end is still there.
+const SSH_OPTIONS: &[&str] = &[
+    "-T",
+    "-a",
+    "-x",
+    "-e",
+    "none",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ClearAllForwardings=yes",
+    "-o",
+    "PermitLocalCommand=no",
+    "-o",
+    "ConnectTimeout=15",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+];
 
 /// Where a server is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +81,8 @@ pub enum Target {
     /// A recorder's socket on this machine.
     Local(PathBuf),
     /// A host reached with the system's `ssh`, as named to it: an alias
-    /// from `~/.ssh/config`, `host`, or `user@host`.
+    /// from `~/.ssh/config`, `host`, or `user@host`. Made with
+    /// [`Target::ssh`]; checked again when connecting.
     Ssh(String),
 }
 
@@ -63,33 +99,42 @@ impl Target {
             .then(|| Self::Local(dir.join("tm").join("tmcore.sock")))
     }
 
-    /// A host for `ssh`. Refuses a name that `ssh` would read as an
-    /// option, or that has spaces or control characters in it.
+    /// A host for `ssh`. Only letters, digits and `. _ - @ : % [ ]` are
+    /// taken, and not a `-` first: ssh puts the name into commands that a
+    /// shell runs (`ProxyCommand`, `Match exec`), and reads a leading `-`
+    /// as an option.
     pub fn ssh(host: &str) -> Result<Self, Error> {
-        let fine = !host.is_empty()
-            && host.len() <= 1024
-            && !host.starts_with('-')
-            && !host.chars().any(|c| c.is_whitespace() || c.is_control());
-        if fine {
+        if host_for_ssh(host) {
             Ok(Self::Ssh(host.to_owned()))
         } else {
             Err(Error::Invalid(format!(
-                "{host:?} is not a host to give ssh"
+                "{} is not a host to give ssh",
+                quoted(host)
             )))
         }
     }
 }
 
+fn host_for_ssh(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 1024
+        && !host.starts_with('-')
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-@:%[]".contains(&byte))
+}
+
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
-    /// The server answered with an error.
+    /// The server answered with an error (its message cut short and
+    /// escaped).
     Remote {
         code: i64,
         message: String,
     },
     /// The server broke the protocol: a line that is not JSON-RPC, too
-    /// long, or an answer to something not asked.
+    /// long, or an answer to something not asked. The session is over.
     Protocol(String),
     /// What the server sent breaks the limits of the schema, or what was
     /// asked for cannot be sent.
@@ -115,6 +160,20 @@ impl From<io::Error> for Error {
     }
 }
 
+/// Text from the server as it may be shown: cut short, with control
+/// characters escaped.
+fn quoted(text: &str) -> String {
+    let mut shown: String = text
+        .chars()
+        .take(MAX_QUOTED_CHARS)
+        .flat_map(char::escape_debug)
+        .collect();
+    if text.chars().nth(MAX_QUOTED_CHARS).is_some() {
+        shown.push('\u{2026}');
+    }
+    shown
+}
+
 /// Something a subscription sent.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Notice {
@@ -122,12 +181,54 @@ pub enum Notice {
     Snapshot(Box<SnapshotNotice>),
 }
 
+/// A message's `id`, read without building anything larger than a
+/// string: JSON-RPC ids are numbers, strings or null.
+#[derive(Debug, Clone, PartialEq)]
+enum Id {
+    Number(u64),
+    Other(String),
+    Null,
+}
+
+impl<'de> Deserialize<'de> for Id {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IdVisitor;
+        impl Visitor<'_> for IdVisitor {
+            type Value = Id;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a number, a string or null")
+            }
+            fn visit_u64<E>(self, value: u64) -> Result<Id, E> {
+                Ok(Id::Number(value))
+            }
+            fn visit_i64<E>(self, value: i64) -> Result<Id, E> {
+                Ok(Id::Other(value.to_string()))
+            }
+            fn visit_f64<E>(self, value: f64) -> Result<Id, E> {
+                Ok(Id::Other(value.to_string()))
+            }
+            fn visit_str<E>(self, value: &str) -> Result<Id, E> {
+                Ok(Id::Other(quoted(value)))
+            }
+            fn visit_unit<E>(self) -> Result<Id, E> {
+                Ok(Id::Null)
+            }
+        }
+        deserializer.deserialize_any(IdVisitor)
+    }
+}
+
+/// A field that is there, even as `null`.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Id>, D::Error> {
+    Id::deserialize(deserializer).map(Some)
+}
+
 /// One line from the server, before what it carries is read.
 #[derive(Deserialize)]
 struct Message {
-    /// `Some(Value::Null)` for an `"id": null`, which is not a notice.
+    /// `Some(Id::Null)` for an `"id": null`, which is not a notice.
     #[serde(default, deserialize_with = "present")]
-    id: Option<Value>,
+    id: Option<Id>,
     #[serde(default)]
     method: Option<String>,
     #[serde(default)]
@@ -138,16 +239,20 @@ struct Message {
     error: Option<RemoteError>,
 }
 
-/// A field that is there, even as `null`.
-fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
-}
-
 #[derive(Deserialize)]
 struct RemoteError {
     code: i64,
     #[serde(default)]
     message: String,
+}
+
+impl From<RemoteError> for Error {
+    fn from(error: RemoteError) -> Self {
+        Self::Remote {
+            code: error.code,
+            message: quoted(&error.message),
+        }
+    }
 }
 
 /// A session with one server, begun with `hello`.
@@ -161,8 +266,13 @@ struct Conn {
     input: BufReader<Box<dyn Read + Send>>,
     output: Option<Box<dyn Write + Send>>,
     child: Option<Child>,
+    /// The end of what ssh wrote on its standard error.
+    stderr: Option<Arc<Mutex<Vec<u8>>>>,
     next_id: u64,
     notices: VecDeque<Notice>,
+    dropped: u64,
+    /// The buffer lines are read into, kept between them.
+    line: Vec<u8>,
 }
 
 impl Client {
@@ -172,7 +282,8 @@ impl Client {
     }
 
     /// As [`Client::connect`], with `ssh` the program that reaches a host:
-    /// it is run as `ssh -T -o BatchMode=yes -e none -- HOST tmcore stdio`.
+    /// it is run as `ssh <options> -- HOST tmcore stdio`, the options
+    /// being those of [`SSH_OPTIONS`].
     pub fn connect_via(target: &Target, ssh: &Path) -> Result<Self, Error> {
         match target {
             Target::Local(path) => {
@@ -191,22 +302,27 @@ impl Client {
                 Self::over(Box::new(stream), Box::new(output), None)
             }
             Target::Ssh(host) => {
+                // A `Target::Ssh` made without `Target::ssh`.
+                Target::ssh(host)?;
                 let mut child = Command::new(ssh)
-                    // No terminal, no questions, no escape character: the
-                    // session is bytes of the protocol only.
-                    .args(["-T", "-o", "BatchMode=yes", "-e", "none", "--"])
+                    .args(SSH_OPTIONS)
+                    .arg("--")
                     .arg(host)
                     .args(["tmcore", "stdio"])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit())
+                    .stderr(Stdio::piped())
                     .spawn()?;
-                let (Some(input), Some(output)) = (child.stdout.take(), child.stdin.take()) else {
+                let pipes = (child.stdout.take(), child.stdin.take(), child.stderr.take());
+                let (Some(input), Some(output), Some(stderr)) = pipes else {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(Error::Io(io::Error::other("ssh started without pipes")));
                 };
-                Self::over(Box::new(input), Box::new(output), Some(child))
+                let said = keep_the_end(stderr);
+                let mut conn = Conn::new(Box::new(input), Box::new(output), Some(child));
+                conn.stderr = Some(said);
+                Self::begin(conn)
             }
         }
     }
@@ -218,13 +334,10 @@ impl Client {
         output: Box<dyn Write + Send>,
         child: Option<Child>,
     ) -> Result<Self, Error> {
-        let mut conn = Conn {
-            input: BufReader::with_capacity(64 << 10, input),
-            output: Some(output),
-            child,
-            next_id: 1,
-            notices: VecDeque::new(),
-        };
+        Self::begin(Conn::new(input, output, child))
+    }
+
+    fn begin(mut conn: Conn) -> Result<Self, Error> {
         let hello: Hello = conn.call(
             method::HELLO,
             json!({"versions": [PROTOCOL_VERSION], "client": "tm-client"}),
@@ -241,6 +354,7 @@ impl Client {
                 hello.schema_version
             )));
         }
+        check::hello(&hello)?;
         Ok(Self { conn, hello })
     }
 
@@ -260,7 +374,7 @@ impl Client {
             .conn
             .call(method::LIVE_SNAPSHOT, json!(LiveParams { after, wait_ms }))?;
         if let Some(numbered) = &numbered {
-            check::snapshot(&numbered.snapshot)?;
+            self.conn.checked(check::snapshot(&numbered.snapshot))?;
         }
         Ok(numbered)
     }
@@ -272,7 +386,7 @@ impl Client {
             .conn
             .call(method::LIVE_HOST, json!(LiveParams { after, wait_ms }))?;
         for numbered in &samples.samples {
-            check::host_sample(&numbered.sample)?;
+            self.conn.checked(check::host_sample(&numbered.sample))?;
         }
         Ok(samples)
     }
@@ -282,11 +396,13 @@ impl Client {
         let point: HistoryPoint = self
             .conn
             .call(method::HISTORY_AT, json!(AtParams { at_ms }))?;
-        check::history_point(&point)?;
+        self.conn.checked(check::history_point(&point))?;
         Ok(point)
     }
 
-    /// The events recorded between the two times, each end optional.
+    /// The events recorded between the two times, each end optional. How
+    /// many there may be is bounded by [`MAX_LINE_BYTES`]: a history keeps
+    /// a week of them.
     pub fn history_events(
         &mut self,
         since_ms: Option<u64>,
@@ -297,23 +413,30 @@ impl Client {
             json!(EventsParams { since_ms, until_ms }),
         )?;
         for event in &events {
-            check::event(event)?;
+            self.conn.checked(check::event(event))?;
         }
         Ok(events)
     }
 
-    /// What the history holds, as `tmcore history` prints it.
-    pub fn history_info(&mut self) -> Result<Value, Error> {
+    /// What the history holds, as `tmcore history` prints it, as the JSON
+    /// text the server sent (not looked into here).
+    pub fn history_info(&mut self) -> Result<Box<RawValue>, Error> {
         self.conn.call(method::HISTORY_INFO, json!({}))
     }
 
     /// Asks to be sent new host samples, snapshots, both or (both false)
     /// neither; [`Client::next_notice`] returns them.
     pub fn subscribe(&mut self, host: bool, snapshots: bool) -> Result<(), Error> {
-        let _: Value = self.conn.call(
+        let _: Box<RawValue> = self.conn.call(
             method::SUBSCRIBE,
             json!(SubscribeParams { host, snapshots }),
         )?;
+        Ok(())
+    }
+
+    /// Ends the subscription.
+    pub fn unsubscribe(&mut self) -> Result<(), Error> {
+        let _: Box<RawValue> = self.conn.call(method::UNSUBSCRIBE, json!({}))?;
         Ok(())
     }
 
@@ -322,9 +445,80 @@ impl Client {
     pub fn next_notice(&mut self) -> Result<Option<Notice>, Error> {
         self.conn.next_notice()
     }
+
+    /// Notices that went unread past [`MAX_NOTICES`], since the session
+    /// began.
+    pub fn notices_dropped(&self) -> u64 {
+        self.conn.dropped
+    }
+}
+
+/// Reads what ssh writes on its standard error, from a thread, keeping
+/// the last [`SSH_STDERR_BYTES`] of it.
+fn keep_the_end(mut stderr: ChildStderr) -> Arc<Mutex<Vec<u8>>> {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let filling = Arc::clone(&kept);
+    let _ = thread::Builder::new().spawn(move || {
+        let mut buffer = [0; 1024];
+        while let Ok(read) = stderr.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+            let mut kept = filling
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            kept.extend_from_slice(&buffer[..read]);
+            let over = kept.len().saturating_sub(SSH_STDERR_BYTES);
+            kept.drain(..over);
+        }
+    });
+    kept
 }
 
 impl Conn {
+    fn new(
+        input: Box<dyn Read + Send>,
+        output: Box<dyn Write + Send>,
+        child: Option<Child>,
+    ) -> Self {
+        Self {
+            input: BufReader::with_capacity(64 << 10, input),
+            output: Some(output),
+            child,
+            stderr: None,
+            next_id: 1,
+            notices: VecDeque::new(),
+            dropped: 0,
+            line: Vec::new(),
+        }
+    }
+
+    /// Ends the session after `result`'s error: what the server sent does
+    /// not hold.
+    fn checked(&mut self, result: Result<(), Error>) -> Result<(), Error> {
+        if result.is_err() {
+            self.output = None;
+        }
+        result
+    }
+
+    /// The end of the session, with what ssh said, if it said anything.
+    fn ended(&self) -> Error {
+        let said = self
+            .stderr
+            .as_ref()
+            .map(|kept| {
+                let kept = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                String::from_utf8_lossy(&kept).trim().to_owned()
+            })
+            .filter(|said| !said.is_empty());
+        let message = match said {
+            Some(said) => format!("the session ended; ssh said: {}", quoted(&said)),
+            None => "the server ended the session".to_owned(),
+        };
+        Error::Io(io::Error::new(io::ErrorKind::UnexpectedEof, message))
+    }
+
     fn next_notice(&mut self) -> Result<Option<Notice>, Error> {
         loop {
             if let Some(notice) = self.notices.pop_front() {
@@ -333,10 +527,20 @@ impl Conn {
             let Some(message) = self.read_message()? else {
                 return Ok(None);
             };
-            if message.id.is_some() {
-                return Err(Error::Protocol("an answer to nothing asked".into()));
+            match (message.id, message.error) {
+                (None, _) => {
+                    let kept = self.keep_notice(message.method, message.params);
+                    self.checked(kept)?;
+                }
+                (Some(Id::Null), Some(error)) => {
+                    self.output = None;
+                    return Err(error.into());
+                }
+                (Some(_), _) => {
+                    self.output = None;
+                    return Err(Error::Protocol("an answer to nothing asked".into()));
+                }
             }
-            self.keep_notice(message)?;
         }
     }
 
@@ -350,53 +554,75 @@ impl Conn {
             .ok_or_else(|| Error::Invalid("the session has ended".into()))?;
         let mut line = serde_json::to_vec(&request).map_err(io::Error::other)?;
         line.push(b'\n');
-        output.write_all(&line)?;
-        output.flush()?;
+        if let Err(error) = output.write_all(&line).and_then(|()| output.flush()) {
+            self.output = None;
+            // A server that refused the session may have said why before
+            // it closed: that is the better error.
+            return Err(match self.read_message() {
+                Ok(Some(Message {
+                    id: Some(Id::Null),
+                    error: Some(refusal),
+                    ..
+                })) => refusal.into(),
+                _ => match self.stderr {
+                    Some(_) => self.ended(),
+                    None => error.into(),
+                },
+            });
+        }
+        let answered = self.answer(id, name);
+        if matches!(
+            answered,
+            Err(Error::Protocol(_) | Error::Invalid(_) | Error::Io(_))
+        ) {
+            self.output = None;
+        }
+        answered
+    }
+
+    fn answer<T: DeserializeOwned>(&mut self, id: u64, name: &str) -> Result<T, Error> {
         loop {
             let Some(message) = self.read_message()? else {
-                return Err(Error::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "the server ended the session",
-                )));
+                return Err(self.ended());
             };
-            match &message.id {
-                None => self.keep_notice(message)?,
-                Some(answered) if *answered == json!(id) => {
+            match message.id {
+                None => self.keep_notice(message.method, message.params)?,
+                Some(Id::Number(answered)) if answered == id => {
                     if let Some(error) = message.error {
-                        return Err(Error::Remote {
-                            code: error.code,
-                            message: error.message,
-                        });
+                        return Err(error.into());
                     }
                     let result = message.result.as_deref().map_or("null", RawValue::get);
-                    return serde_json::from_str(result)
-                        .map_err(|error| Error::Invalid(format!("{name}: {error}")));
+                    return serde_json::from_str(result).map_err(|error| {
+                        Error::Invalid(format!("{name}: {}", quoted(&error.to_string())))
+                    });
                 }
                 // A refusal on connecting (too many clients) has a null
                 // id: an error for whatever was asked.
-                Some(Value::Null) if message.error.is_some() => {
-                    let error = message.error.unwrap_or(RemoteError {
-                        code: 0,
-                        message: String::new(),
-                    });
-                    return Err(Error::Remote {
-                        code: error.code,
-                        message: error.message,
-                    });
+                Some(Id::Null) if message.error.is_some() => {
+                    return Err(message.error.map_or_else(
+                        || Error::Protocol("an error without one".into()),
+                        Error::from,
+                    ));
                 }
                 Some(other) => {
                     return Err(Error::Protocol(format!(
-                        "an answer to {other}, not to {id}"
+                        "an answer to {other:?}, not to {id}"
                     )));
                 }
             }
         }
     }
 
-    fn keep_notice(&mut self, message: Message) -> Result<(), Error> {
-        let params = message.params.as_deref().map_or("null", RawValue::get);
-        let read = |error: serde_json::Error| Error::Invalid(format!("a notice: {error}"));
-        let notice = match message.method.as_deref() {
+    fn keep_notice(
+        &mut self,
+        name: Option<String>,
+        params: Option<Box<RawValue>>,
+    ) -> Result<(), Error> {
+        let params = params.as_deref().map_or("null", RawValue::get);
+        let read = |error: serde_json::Error| {
+            Error::Invalid(format!("a notice: {}", quoted(&error.to_string())))
+        };
+        let notice = match name.as_deref() {
             Some(method::LIVE_HOST) => {
                 let notice: HostNotice = serde_json::from_str(params).map_err(read)?;
                 check::host_sample(&notice.sample)?;
@@ -411,22 +637,25 @@ impl Conn {
             // as a later server may send it.
             _ => return Ok(()),
         };
+        if self.notices.len() >= MAX_NOTICES {
+            self.notices.pop_front();
+            self.dropped += 1;
+        }
         self.notices.push_back(notice);
         Ok(())
     }
 
     /// The next line, read up to [`MAX_LINE_BYTES`]; `None` at the end.
     fn read_message(&mut self) -> Result<Option<Message>, Error> {
-        let mut line = Vec::new();
         loop {
-            line.clear();
+            self.line.clear();
             let read = (&mut self.input)
                 .take(MAX_LINE_BYTES as u64)
-                .read_until(b'\n', &mut line)?;
+                .read_until(b'\n', &mut self.line)?;
             if read == 0 {
                 return Ok(None);
             }
-            if line.last() != Some(&b'\n') {
+            if self.line.last() != Some(&b'\n') {
                 if read == MAX_LINE_BYTES {
                     return Err(Error::Protocol(format!(
                         "a line longer than {MAX_LINE_BYTES} bytes"
@@ -434,12 +663,20 @@ impl Conn {
                 }
                 return Err(Error::Protocol("the session ended inside a line".into()));
             }
-            if line.iter().all(u8::is_ascii_whitespace) {
+            if self.line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            return serde_json::from_slice(&line)
-                .map(Some)
-                .map_err(|error| Error::Protocol(format!("not a JSON-RPC message: {error}")));
+            let message = serde_json::from_slice(&self.line).map_err(|error| {
+                Error::Protocol(format!(
+                    "not a JSON-RPC message: {}",
+                    quoted(&error.to_string())
+                ))
+            });
+            // A line near the cap is not kept for the next one.
+            if self.line.capacity() > 1 << 20 {
+                self.line = Vec::new();
+            }
+            return message.map(Some);
         }
     }
 }
@@ -561,11 +798,86 @@ mod tests {
         assert!(client.unwrap().next_notice().unwrap().is_none());
     }
 
+    fn notice(number: u64) -> String {
+        let snapshot = serde_json::to_value(crate::tests::snapshot()).unwrap();
+        format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "method": "live.snapshot",
+                   "params": {"number": number, "missed": 0, "snapshot": snapshot}})
+        )
+    }
+
+    /// A small snapshot, as a server would send it.
+    pub(crate) fn snapshot() -> Value {
+        json!({
+            "schema_version": SCHEMA_VERSION, "taken_at_ms": 1, "interval_ms": 1000,
+            "host": {"hostname": "h", "kernel": "6", "arch": "x86_64", "cpus": 1,
+                     "boot_time_ms": 0},
+            "capabilities": {"mode": "user", "collectors": []},
+            "cpu": {"usage": 0.0, "per_cpu": [], "load1": 0.0, "load5": 0.0, "load15": 0.0},
+            "memory": {"total": 1, "available": 1, "free": 1, "buffers": 0, "cached": 0,
+                       "swap_total": 0, "swap_free": 0},
+        })
+    }
+
+    #[test]
+    fn notices_that_come_before_an_answer_are_kept_and_bounded() {
+        let answer = json!({"jsonrpc": "2.0", "id": 2, "result": null});
+        let notices: String = (1..=6).map(notice).collect();
+        let (client, _) = session(&format!("{}{notices}{answer}\n", hello_line(1)));
+        let mut client = client.unwrap();
+        assert!(client.live_snapshot(0, 0).unwrap().is_none());
+        assert_eq!(client.notices_dropped(), 2);
+        let mut numbers = Vec::new();
+        while let Some(Notice::Snapshot(notice)) = client.next_notice().unwrap() {
+            numbers.push(notice.number);
+        }
+        assert_eq!(numbers, [3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn a_notice_that_breaks_the_limits_ends_the_session() {
+        let bad = notice(1).replace(
+            "\"hostname\":\"h\"",
+            &format!("\"hostname\":\"{}\"", "h".repeat(300)),
+        );
+        let answer = json!({"jsonrpc": "2.0", "id": 2, "result": null});
+        let (client, _) = session(&format!("{}{bad}{answer}\n", hello_line(1)));
+        let mut client = client.unwrap();
+        assert!(matches!(client.live_snapshot(0, 0), Err(Error::Invalid(_))));
+        assert!(matches!(client.live_snapshot(0, 0), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn the_servers_words_are_cut_and_escaped() {
+        let message = format!("\u{1b}]52;c;{}", "x".repeat(1000));
+        let answer =
+            json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32004, "message": message}});
+        let (client, _) = session(&format!("{}{answer}\n", hello_line(1)));
+        let Err(Error::Remote { message, .. }) = client.unwrap().history_at(0) else {
+            panic!("an error");
+        };
+        assert!(
+            !message.contains('\u{1b}') && message.chars().count() < 400,
+            "{message}"
+        );
+    }
+
     #[test]
     fn hosts_for_ssh_are_not_options() {
         assert!(Target::ssh("web").is_ok());
         assert!(Target::ssh("me@web.example").is_ok());
-        for bad in ["", "-oProxyCommand=x", "a b", "a\nb"] {
+        assert!(Target::ssh("[fe80::1%eth0]").is_ok());
+        for bad in [
+            "",
+            "-oProxyCommand=x",
+            "a b",
+            "a\nb",
+            "a;b",
+            "$(x)",
+            "a`b`",
+            "a'b",
+        ] {
             assert!(Target::ssh(bad).is_err(), "{bad:?}");
         }
         assert_eq!(

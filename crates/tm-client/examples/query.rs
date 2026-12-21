@@ -16,10 +16,20 @@ use tm_client::{Client, Target, ssh_config};
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let (mut host, mut at) = (None, None);
+    let usage = || {
+        eprintln!("usage: query [--host HOST] [--at SECONDS] | --hosts");
+        ExitCode::from(2)
+    };
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--host" => host = args.next(),
-            "--at" => at = args.next().and_then(|at| at.parse::<u64>().ok()),
+            "--host" => match args.next() {
+                Some(name) => host = Some(name),
+                None => return usage(),
+            },
+            "--at" => match args.next().and_then(|at| at.parse::<u64>().ok()) {
+                Some(seconds) => at = Some(seconds),
+                None => return usage(),
+            },
             "--hosts" => {
                 return match ssh_config::user_hosts() {
                     Ok(hosts) => {
@@ -29,10 +39,7 @@ fn main() -> ExitCode {
                     Err(error) => fail(&error),
                 };
             }
-            _ => {
-                eprintln!("usage: query [--host HOST] [--at SECONDS] | --hosts");
-                return ExitCode::from(2);
-            }
+            _ => return usage(),
         }
     }
     let target = match host {
