@@ -162,7 +162,10 @@ enum Ended {
 /// is better left to whoever reads why it stopped.
 const SAMPLE_FAILURES_AT_MOST: u32 = 10;
 
-/// Samples once per interval, recording and printing as asked, until a
+/// Takes a snapshot once per interval, recording and printing as asked,
+/// and between snapshots samples the host's own figures every
+/// `--host-interval` into the live ring (whose failures are said but do
+/// not count toward giving up), until a
 /// signal says to stop, the reader of the output goes away, or something
 /// fails that will not mend. Snapshots still buffered are written out at
 /// the end, unless the lock was lost: the history may be another
@@ -231,7 +234,7 @@ fn run(args: &RunArgs) -> Result<(), Ended> {
             }
             host_due = next_due(host_due, args.host_interval);
         }
-        if now < due {
+        if Instant::now() < due {
             match stop.recv_timeout(wait_for(due.min(host_due))) {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Ok(()) | Err(RecvTimeoutError::Disconnected) => break Ok(()),
@@ -645,7 +648,8 @@ struct Probe {
 
 /// How often the slow tier comes round: the facts about a process that
 /// rarely change (its owner, command line and cgroup) and the host's
-/// names are read again about this often, whatever the interval.
+/// names are read again about this often, or at every snapshot when the
+/// interval is longer.
 const SLOW_TIER: Duration = Duration::from_secs(60);
 
 impl Probe {
@@ -944,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn the_slow_tier_comes_round_about_once_a_minute_at_any_interval() {
+    fn the_slow_tier_comes_round_about_once_a_minute_or_at_every_longer_interval() {
         let secs = Duration::from_secs;
         assert_eq!(slow_tier_readings(secs(5)), 12);
         assert_eq!(slow_tier_readings(secs(1)), 60);

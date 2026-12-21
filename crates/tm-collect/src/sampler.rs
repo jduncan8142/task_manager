@@ -321,9 +321,14 @@ impl Sampler {
 
         let (events, kills_left_out) = events(wall_ms, killed, crossed);
         // The slow tier: the host's names are read again with the
-        // identities of processes. `readings` was counted up above.
+        // identities of processes. `readings` was counted up above. A
+        // hostname that could not be read is tried again at once.
         let refresh = u64::from(self.options.identity_refresh.max(1));
-        if baseline.is_some() && (self.names.is_none() || self.readings.is_multiple_of(refresh)) {
+        let unread = self
+            .names
+            .as_ref()
+            .is_none_or(|names| names.hostname.is_empty());
+        if baseline.is_some() && (unread || self.readings.is_multiple_of(refresh)) {
             self.names = Some(host_names(source));
         }
         let snapshot = baseline.map(|baseline| Snapshot {
@@ -1046,8 +1051,6 @@ fn read_parsed<T>(
     })
 }
 
-/// Reads the pressure files of one scope. `path` maps a resource name to its
-/// file. `None` when the scope has none.
 /// Reads the host's names, for the slow tier.
 fn host_names(source: &dyn Source) -> HostNames {
     let fact = |path: &str| {
@@ -1066,6 +1069,8 @@ fn host_names(source: &dyn Source) -> HostNames {
     }
 }
 
+/// Reads the pressure files of one scope. `path` maps a resource name to its
+/// file. `None` when the scope has none.
 fn read_pressure(source: &dyn Source, path: impl Fn(&str) -> String) -> Option<Pressure> {
     let read = |resource: &str| {
         source

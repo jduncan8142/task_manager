@@ -24,16 +24,18 @@ pub const HOST_SAMPLES: usize = 300;
 /// and two before it, so that a follower that is a little late misses
 /// none. Not more: each costs what a snapshot does, about 400 KiB in
 /// memory at 500 processes, where a minute of them (twelve) raised the
-/// recorder's resident memory from 7.6 to 12.2 MiB. The past beyond
-/// these is history's to answer.
+/// recorder's resident memory from 7.6 to 12.2 MiB in one run. The past
+/// beyond these is history's to answer.
 pub const SNAPSHOTS: usize = 3;
 /// What the snapshots kept may take, as [`snapshot_bytes`] counts them.
 /// A crowded machine keeps fewer than [`SNAPSHOTS`]; the newest is kept
-/// whatever its size.
+/// whatever its size, so the bound is this or one snapshot, whichever is
+/// more: about 45 MiB as counted for the largest the sampler makes at
+/// its default limits (ADR 0006).
 pub const SNAPSHOT_BYTES: usize = 8 << 20;
 /// What the host samples kept may take, as [`host_sample_bytes`] counts
-/// them: room for [`HOST_SAMPLES`] of a machine with about two thousand
-/// CPUs.
+/// them: room for [`HOST_SAMPLES`] of a machine with about three
+/// thousand CPUs.
 pub const HOST_SAMPLE_BYTES: usize = 16 << 20;
 
 /// The newest items of one kind, numbered from 1 in the order they came.
@@ -77,8 +79,10 @@ impl<T> Ring<T> {
     }
 
     /// Adds an item that takes `bytes`, letting the oldest go to make
-    /// room, and returns its number.
-    pub fn push(&mut self, item: Arc<T>, bytes: usize) -> u64 {
+    /// room, and returns its number and what went. What went is handed
+    /// back for the caller to drop outside any lock: freeing the last
+    /// reference to a large snapshot takes a while.
+    pub fn push(&mut self, item: Arc<T>, bytes: usize) -> (u64, Vec<Arc<T>>) {
         let number = self.next;
         self.next += 1;
         self.items.push_back(Kept {
@@ -87,13 +91,15 @@ impl<T> Ring<T> {
             bytes,
         });
         self.bytes += bytes;
+        let mut gone = Vec::new();
         while self.items.len() > self.max_items
             || (self.bytes > self.max_bytes && self.items.len() > 1)
         {
-            let gone = self.items.pop_front().expect("more than one item");
-            self.bytes -= gone.bytes;
+            let oldest = self.items.pop_front().expect("more than one item");
+            self.bytes -= oldest.bytes;
+            gone.push(oldest.item);
         }
-        number
+        (number, gone)
     }
 
     /// The newest item and its number.
@@ -148,8 +154,16 @@ impl Default for Rings {
     }
 }
 
+/// The longest [`Live::wait_after`] waits, whatever it is asked: a reader
+/// that wants longer asks again.
+pub const MAX_WAIT: Duration = Duration::from_secs(60);
+
 /// The rings, shared between the thread that samples and those that
 /// read, with a way for a reader to wait for what comes next.
+///
+/// The lock is never handed out: a reader gets the numbers and the shared
+/// items, so nothing it does with them afterwards (writing to a client
+/// that does not read, say) can hold up the sampler.
 #[derive(Debug, Default)]
 pub struct Live {
     rings: Mutex<Rings>,
@@ -159,20 +173,27 @@ pub struct Live {
 impl Live {
     pub fn publish_host(&self, sample: HostSample) -> u64 {
         let bytes = host_sample_bytes(&sample);
-        let number = self.lock().host.push(Arc::new(sample), bytes);
+        let (number, gone) = self.lock().host.push(Arc::new(sample), bytes);
         self.added.notify_all();
+        drop(gone);
         number
     }
 
     pub fn publish_snapshot(&self, snapshot: Arc<Snapshot>) -> u64 {
         let bytes = snapshot_bytes(&snapshot);
-        let number = self.lock().snapshots.push(snapshot, bytes);
+        let (number, gone) = self.lock().snapshots.push(snapshot, bytes);
         self.added.notify_all();
+        drop(gone);
         number
     }
 
-    /// The rings, to read. Held briefly: the sampler waits on it.
-    pub fn lock(&self) -> MutexGuard<'_, Rings> {
+    /// Reads the rings with `read`, which must be quick and do no I/O:
+    /// the sampler waits on the lock while it runs.
+    pub fn read<R>(&self, read: impl FnOnce(&Rings) -> R) -> R {
+        read(&self.lock())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Rings> {
         // A reader that panicked while holding it left nothing half done:
         // every change to the rings is made whole before it lets go.
         self.rings
@@ -181,15 +202,15 @@ impl Live {
     }
 
     /// Waits until a host sample newer than `host` or a snapshot newer
-    /// than `snapshots` has been added, or `timeout` passes, and returns
-    /// the rings either way.
+    /// than `snapshots` has been added, or `timeout` passes (at most
+    /// [`MAX_WAIT`]), and returns what came after each number either way.
     pub fn wait_after(
         &self,
         host: u64,
         snapshots: u64,
         timeout: Duration,
-    ) -> MutexGuard<'_, Rings> {
-        let until = Instant::now() + timeout;
+    ) -> (Since<HostSample>, Since<Snapshot>) {
+        let until = Instant::now() + timeout.min(MAX_WAIT);
         let mut rings = self.lock();
         while rings.host.newest() <= host && rings.snapshots.newest() <= snapshots {
             let Some(left) = until.checked_duration_since(Instant::now()) else {
@@ -201,7 +222,7 @@ impl Live {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .0;
         }
-        rings
+        (rings.host.since(host), rings.snapshots.since(snapshots))
     }
 }
 
@@ -210,12 +231,16 @@ pub fn host_sample_bytes(sample: &HostSample) -> usize {
     size_of::<HostSample>() + sample.cpu.per_cpu.capacity() * size_of::<tm_schema::CpuCore>()
 }
 
+/// What one allocation is counted as costing beside its bytes: about what
+/// an allocator adds and rounds up to.
+const ALLOCATION_COST: usize = 16;
+
 /// About what a snapshot takes in memory: its structures and the text
 /// they own. An estimate, cheap to make: it walks the lists once and
-/// reads lengths, and counts each string's allocation without what the
-/// allocator adds.
+/// reads lengths, and counts each string as its length rounded up to
+/// sixteen bytes and sixteen more, about what an allocator makes of it.
 pub fn snapshot_bytes(snapshot: &Snapshot) -> usize {
-    let text = |text: &str| text.len();
+    let text = |text: &str| text.len().next_multiple_of(ALLOCATION_COST) + ALLOCATION_COST;
     let host = &snapshot.host;
     let mut bytes = size_of::<Snapshot>()
         + text(&host.hostname)
@@ -261,7 +286,7 @@ mod tests {
         assert_eq!(ring.newest(), 0);
         assert!(ring.latest().is_none());
         for n in 1..=5u32 {
-            assert_eq!(ring.push(Arc::new(n), 1), u64::from(n));
+            assert_eq!(ring.push(Arc::new(n), 1).0, u64::from(n));
         }
         assert_eq!(ring.len(), 3);
         assert_eq!(ring.newest(), 5);
@@ -304,8 +329,9 @@ mod tests {
         ring.push(Arc::new('c'), 4);
         assert_eq!((ring.len(), ring.bytes()), (2, 8));
         assert_eq!(*ring.since(0).items[0].1, 'b');
-        // Larger than the whole: kept alone.
-        ring.push(Arc::new('d'), 50);
+        // Larger than the whole: kept alone, and what went is handed back.
+        let (_, gone) = ring.push(Arc::new('d'), 50);
+        assert_eq!(gone.iter().map(|c| **c).collect::<String>(), "bc");
         assert_eq!((ring.len(), ring.bytes()), (1, 50));
         assert_eq!(*ring.latest().unwrap().1, 'd');
         ring.push(Arc::new('e'), 1);
@@ -348,27 +374,42 @@ mod tests {
     fn a_reader_waits_for_what_comes_next() {
         let live = Arc::new(Live::default());
         live.publish_host(sample(1));
-        // Nothing newer: the wait ends with the timeout.
+        // Nothing newer: the wait ends with the timeout, with nothing.
         let started = Instant::now();
-        let rings = live.wait_after(1, 0, Duration::from_millis(50));
-        assert_eq!(rings.host.newest(), 1);
-        drop(rings);
+        let (host, snapshots) = live.wait_after(1, 0, Duration::from_millis(50));
+        assert!(host.items.is_empty() && snapshots.items.is_empty());
         assert!(started.elapsed() >= Duration::from_millis(50));
-        // Something newer while it waits: the wait ends early.
+        // Something newer while it waits: the wait ends early, with it.
         let publisher = Arc::clone(&live);
         let handle = thread::spawn(move || {
             thread::sleep(Duration::from_millis(20));
             publisher.publish_host(sample(2));
         });
         let started = Instant::now();
-        let rings = live.wait_after(1, 0, Duration::from_secs(30));
-        assert_eq!(rings.host.newest(), 2);
+        let (host, _) = live.wait_after(1, 0, Duration::from_secs(30));
+        assert_eq!(host.items.len(), 1);
+        assert_eq!(host.items[0].1.taken_at_ms, 2);
         assert!(started.elapsed() < Duration::from_secs(30));
-        drop(rings);
         handle.join().unwrap();
-        // Already newer: no wait at all.
-        let rings = live.wait_after(0, 0, Duration::from_secs(30));
-        assert_eq!(rings.host.newest(), 2);
+        // Already newer: no wait at all, and everything kept.
+        let (host, _) = live.wait_after(0, 0, Duration::MAX);
+        assert_eq!(host.items.len(), 2);
+        assert_eq!(live.read(|rings| rings.host.newest()), 2);
+    }
+
+    #[test]
+    fn a_wait_asked_for_ever_is_bounded() {
+        let live = Live::default();
+        // Does not overflow the clock; returns within the bound. Checked
+        // with a publisher, since waiting out MAX_WAIT would be slow.
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(20));
+                live.publish_host(sample(1));
+            });
+            let (host, _) = live.wait_after(0, 0, Duration::MAX);
+            assert_eq!(host.items.len(), 1);
+        });
     }
 
     #[test]
