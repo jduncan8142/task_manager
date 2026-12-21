@@ -14,7 +14,7 @@ A Linux task manager that is easy to read at a glance, deep enough for real trou
 | Language | Rust (core and add-ons) |
 | License / hosting | GPL-3.0-or-later. Public GitHub repo from day one. Allows reuse of GPL code (Magpie, nvtop, Resources helpers). |
 | Privileges | User service by default, zero privileges. Optional system mode for whole-machine depth. Never setuid. |
-| Remote transport | SSH only: `ssh host tmcore --stdio`. No listening network port. |
+| Remote transport | SSH only: `ssh host tmcore stdio`. No listening network port. |
 | Remote targets | x86_64 systemd, ARM64, non-systemd/containers, and hosts where nothing can be installed |
 | History | 24h full detail + 7d of 1-minute rollups on disk, configurable. In append-only segment files (spike T1, decided 2026-12-05). |
 | History per app | The ten that lead by CPU, by memory, by disk, by network and by GPU, and the apps pinned in the configuration whatever they use (the maintainer, 2026-12-05). That the ten are apps, and that the place is the one-minute summary, is the author's reading. A pin matches name patterns against the unit or cgroup and the command name (proposed to him, and agreed). Network per app needs the optional privileged helper. To build, see `TODO.md` under phase 3. |
@@ -41,7 +41,7 @@ Reference dev workstation: Ubuntu 26.04.1, kernel 7.0, KDE Plasma Wayland, cgrou
  │ tm-gui │ │ tm     │ │ tm-mcp │   add-ons                    │ tmcore (core only)│
  └───┬────┘ └───┬────┘ └───┬────┘                              └────────▲─────────┘
      └──────────┼──────────┘                                            │ stdio
-          ┌─────▼─────┐   ssh host tmcore --stdio  ─────────────────────┘
+          ┌─────▼─────┐   ssh host tmcore stdio  ───────────────────────┘
           │ tm-client │── or agentless /proc probe over ssh (no install) ──► any host
           └─────┬─────┘
                 │ unix socket ($XDG_RUNTIME_DIR, 0600, SO_PEERCRED)
@@ -72,7 +72,7 @@ Principles:
 | C2 | `tm-collect` | One collector per source, each with a runtime probe. Cargo features to compile them in or out come in phase 6, when there are optional ones; `host`, `proc` and `cgroup` are always built. | See collector list below |
 | C3 | sampler (in `tm-collect`) | Tiered schedule, on-demand detail, self-footprint budget and back-off under pressure | Tiers are built ([ADR 0006](docs/adr/0006-tiers-and-ring.md)): a host sample (`HostSample`, with its own window) every `--host-interval` (default 1s), snapshots every `--interval` (default 5s), and the slow tier (process identities, host names) about every 60s, set from the interval. A CPU budget for the recorder doubles the snapshot interval while it is exceeded ([ADR 0007](docs/adr/0007-footprint-budget.md)); back-off on system pressure is not built (asked). |
 | C4 | `tm-store` | On-disk full-res tier (24h), rollup tier (7d) and event log; retention and size cap ([ADR 0003](docs/adr/0003-history.md)). The RAM ring buffer for live readers is in `tmcore`, beside the server that reads it, not here ([ADR 0006](docs/adr/0006-tiers-and-ring.md)). | Segment files. SQLite was the other candidate and was removed (section 7, T1) |
-| C5 | api (in `tmcore`) | Unix socket server, `--stdio` mode, request/response + subscribe stream, one-shot `tmcore query --json [--at T]` | v1 wire: newline-delimited JSON-RPC. A binary encoding is negotiable later if measured overhead warrants, but it must be self-describing with named fields (CBOR, MessagePack); the schema types rule out positional formats. |
+| C5 | api (in `tmcore`) | Unix socket server, `tmcore stdio` mode, request/response + subscribe stream, one-shot `tmcore query --json [--at T]` | v1 wire: newline-delimited JSON-RPC. A binary encoding is negotiable later if measured overhead warrants, but it must be self-describing with named fields (CBOR, MessagePack); the schema types rule out positional formats. |
 | C6 | `tm-analyze` | "Why is it slow": PSI → responsible cgroups/units → processes → evidence. Deterministic, no LLM. | Library, used by core so every front end gets the same answer |
 | C7 | actions | Post-v1. Kill/renice/unit control through a polkit-gated one-shot helper, audit logged | The protocol reserves a capability flag for actions when it lands (phase 3) |
 | C8 | `tm-helper` | Optional separate binary: eBPF per-process network and I/O latency, with CAP_BPF/CAP_PERFMON only | Installed and enabled explicitly |
@@ -84,7 +84,7 @@ Collectors (each a feature flag from phase 6 on): `host` (cpu, mem, swap/zram, l
 
 | # | Crate / binary | Responsibility |
 |---|---|---|
-| A0 | `tm-client` (lib) | Connects to local socket or `ssh host tmcore --stdio` using system `ssh(1)`; host list from `~/.ssh/config` plus own config; agentless probe fallback; reconnect; multi-host fan-out |
+| A0 | `tm-client` (lib) | Connects to local socket or `ssh host tmcore stdio` using system `ssh(1)`; host list from `~/.ssh/config` plus own config; agentless probe fallback; reconnect; multi-host fan-out |
 | A1 | `tm` (cli/tui) | Human CLI (tables, `--json`, `--at`, `--host`) and ratatui TUI with time scrubbing and the "why slow" view |
 | A2 | `tm-gui` | Native Wayland GUI. Simple overview by default, expert panes one click away, time slider, host switcher. App grouping via systemd scopes; KWin/COSMIC window mapping where available. |
 | A3 | `tm-mcp` | MCP server (rmcp). stdio by default; optional authenticated HTTP mode that can run as a service. Read-only tools: overview, top consumers, process detail, cgroup/unit view, history query, why-slow, events. Runs on the workstation and reaches remote hosts through A0. |
@@ -100,7 +100,7 @@ Collectors (each a feature flag from phase 6 on): `host` (cpu, mem, swap/zram, l
 
 ## 5. Remote design
 
-1. **Installed core (preferred).** Workstation runs `ssh host tmcore --stdio`. If the host's core service is running, the stdio process proxies to its socket and history is available. If not, it collects live in-process for the session.
+1. **Installed core (preferred).** Workstation runs `ssh host tmcore stdio`. If the host's core service is running, the stdio process proxies to its socket and history is available. If not, it collects live in-process for the session.
 2. **Ephemeral push.** Copy a static musl `tmcore` to the user's cache dir on the host and run it over SSH. No root, no service, live only.
 3. **Agentless probe (nothing written to host).** A fixed, read-only shell snippet batches `/proc`, `/sys`, cgroup files into one stream; the workstation parses it with the same collectors. Live only, reduced depth.
 
@@ -139,7 +139,7 @@ Non-systemd and container hosts: `systemd`/`journal` collectors report unavailab
 - No setuid binaries, no embedded SSH implementation (system `ssh(1)` only). `tmcore` never listens on the network. The only optional network listener in the project is `tm-mcp` HTTP mode (below).
 - Local socket in `$XDG_RUNTIME_DIR`, mode 0600, peer credentials checked. System mode: dedicated service user, narrow capabilities, systemd sandboxing (`NoNewPrivileges`, `ProtectSystem=strict`, etc.).
 - System-mode visibility is decided per caller from socket peer credentials (uid, gid, supplementary groups): full detail for processes the caller owns or whose group is one of the caller's groups; root sees everything; for all other processes only what `/proc` already exposes to that user.
-- Remote: recommend a dedicated key with a forced command (`command="tmcore --stdio"`) so the key cannot open a shell.
+- Remote: recommend a dedicated key with a forced command (`command="tmcore stdio"`) so the key cannot open a shell.
 - Input is untrusted: `/proc` text from remote hosts and process names/command lines are attacker-controllable. Parsers get fuzz targets (phase 3, before they first read text from another host; until then they are covered by unit tests on malformed input), and collectors clip all strings to the limits published in `tm-schema`. A reader of snapshots from another host cannot assume the sender did so: it bounds sizes and counts itself, treats the hostname as a claim rather than an identity, and re-applies its own redaction (phase 3).
 - Redaction: secret-looking command-line arguments are masked by the collector, so before they reach history, export or MCP. On by default; it can be turned off, and configurable patterns and per-sink overrides come later (phase 5). It is a heuristic keyed on argument names, URL shapes and a short table of known programs. It cannot catch a secret passed as a bare argument, under a name that does not sound secret, or under an uninformative option of a program it has no rule for, so a snapshot is as sensitive as `ps` output and is handled that way. Environment variables are never collected.
 - AI interface: process names and command lines can carry prompt-injection text. MCP returns structured fields and caps and escapes free text. Read-only in v1.

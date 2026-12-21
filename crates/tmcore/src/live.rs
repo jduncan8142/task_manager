@@ -128,11 +128,13 @@ impl<T> Ring<T> {
         Since { items, missed }
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
     /// What the items kept take, as counted when they were added.
+    #[cfg(test)]
     pub fn bytes(&self) -> usize {
         self.bytes
     }

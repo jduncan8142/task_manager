@@ -11,9 +11,12 @@ Usage: tmcore <command> [options]
 
 Commands:
   schema     Print the JSON Schema of a snapshot; with --history, of what
-             query --at prints (a snapshot or a one-minute rollup)
+             query --at prints (a snapshot or a one-minute rollup);
+             with --protocol, of the protocol's parameters and results
   query      Print one snapshot as JSON: of now, or from history with --at
   run        Sample this machine continuously and record its history
+  stdio      Speak the protocol on standard input and output, sampling
+             in this process for as long as it runs (for ssh)
   events     Print recorded events (OOM kills, high pressure) as JSON
   history    Print what the recorded history holds, as JSON
 
@@ -61,6 +64,9 @@ Options for run:
                             takes more disk for snapshots: about three
                             times as much at 10 where it was measured
 
+Options for stdio: --interval, --host-interval, --cpu-budget and
+--no-redact as for run, and --state-dir for the history it answers from
+
 Options for events:
   --since <WHEN>        Oldest event wanted (default: all that are kept)
   --until <WHEN>        Newest event wanted (default: now)
@@ -86,10 +92,15 @@ pub enum Command {
     /// The schema of a snapshot, or (`history`) of an answer from history.
     Schema {
         history: bool,
+        /// Of the protocol's parameters and results.
+        protocol: bool,
     },
     Query(QueryArgs),
     QueryAt(AtArgs),
     Run(RunArgs),
+    /// `tmcore stdio`: run without recording, serving standard input and
+    /// output. `store` holds only `--state-dir`, for history questions.
+    Stdio(RunArgs),
     Events(EventsArgs),
     History(HistoryArgs),
 }
@@ -166,7 +177,8 @@ pub fn parse(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
         Some(Value(name)) => match name.to_str() {
             Some("schema") => return schema(parser),
             Some("query") => return query(parser),
-            Some("run") => return run(parser),
+            Some("run") => return run(parser, false),
+            Some("stdio") => return run(parser, true),
             Some("events") => return events(parser),
             Some("history") => return history(parser),
             _ => return Err(format!("unknown command {name:?}").into()),
@@ -217,7 +229,9 @@ fn query(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     }
 }
 
-fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
+/// `run`, or with `stdio` the options of `stdio`: those of sampling, and
+/// `--state-dir` alone of the history's.
+fn run(mut parser: lexopt::Parser, stdio: bool) -> Result<Command, lexopt::Error> {
     let mut interval = Duration::from_secs(5);
     let mut host_interval = None;
     let mut cpu_budget_permille = 10;
@@ -232,6 +246,14 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
         ) = arg
         {
             store_option = Some(format!("--{name}"));
+            if stdio && name != "state-dir" {
+                return Err(
+                    format!("--{name} does not apply to stdio, which records nothing").into(),
+                );
+            }
+        }
+        if stdio && matches!(arg, Long("jsonl" | "no-store")) {
+            return Err(arg.unexpected());
         }
         match arg {
             Long("interval") => {
@@ -280,6 +302,20 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
             other => return Err(other.unexpected()),
         }
     }
+    let host_interval = host_interval.unwrap_or(Duration::from_secs(1));
+    if host_interval > interval {
+        return Err("--host-interval must not be longer than --interval".into());
+    }
+    if stdio {
+        return Ok(Command::Stdio(RunArgs {
+            interval,
+            host_interval,
+            cpu_budget_permille,
+            redact,
+            jsonl: false,
+            store: Some(store),
+        }));
+    }
     let store = match (no_store, store_option) {
         (true, Some(option)) => {
             return Err(format!("{option} does not apply with --no-store").into());
@@ -290,10 +326,6 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
         (true, None) => None,
         (false, _) => Some(store),
     };
-    let host_interval = host_interval.unwrap_or(Duration::from_secs(1));
-    if host_interval > interval {
-        return Err("--host-interval must not be longer than --interval".into());
-    }
     Ok(Command::Run(RunArgs {
         interval,
         host_interval,
@@ -305,15 +337,19 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
 }
 
 fn schema(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
-    let mut history = false;
+    let (mut history, mut protocol) = (false, false);
     while let Some(arg) = parser.next()? {
         match arg {
             Long("history") => history = true,
+            Long("protocol") => protocol = true,
             Short('h') | Long("help") => return Ok(Command::Help),
             other => return Err(other.unexpected()),
         }
     }
-    Ok(Command::Schema { history })
+    if history && protocol {
+        return Err("--history and --protocol each ask for a schema of their own".into());
+    }
+    Ok(Command::Schema { history, protocol })
 }
 
 fn events(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {

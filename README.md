@@ -11,7 +11,7 @@ systems.
 One light, unprivileged core (`tmcore`) collects metrics, keeps history and
 serves a versioned JSON API over a Unix socket. Front ends are separate
 add-ons: `tm` (CLI/TUI), `tm-gui`, and `tm-mcp`. Remote hosts are reached over
-SSH only (`ssh host tmcore --stdio`); the core never listens on the network.
+SSH only (`ssh host tmcore stdio`); the core never listens on the network.
 Install only what a given system needs.
 
 See [PLAN.md](PLAN.md) for the full design and phases, [TODO.md](TODO.md) for

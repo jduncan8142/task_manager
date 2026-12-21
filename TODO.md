@@ -108,9 +108,9 @@ Then:
   - [ ] Another user can hold the recorder at eight times `--interval` (ADR 0007): work out pressure crossings from host samples, and say in history that the interval was stretched
 - [ ] Bring CPU at the 5s default under 0.5% of one core (carried from phase 1, which closed at 0.6 to 0.8%; 0.85 to 0.87% over the day of T1's run; options in the T2 write-up, tiers among them)
 - [ ] Footprint of `below` for comparison (carried from phase 1; not installed on the dev machine)
-- [ ] Protocol spec (JSON-RPC over NDJSON), versioning, capability handshake
-- [ ] Unix socket server with peer-cred check; `--stdio` mode
-- [ ] Subscribe/stream
+- [x] Protocol spec (JSON-RPC over NDJSON), versioning, capability handshake (docs/protocol.md, ADR 0008; types in `tm-schema`, `tmcore schema --protocol`)
+- [ ] Unix socket server with peer-cred check; `tmcore stdio` mode (built, ADR 0008: samples in its own process; history from a reader process with a 1 GiB limit, D4. Still to come: the socket, and `stdio` passing a session on to it)
+- [x] Subscribe/stream (`subscribe`, and `live.*` with `after`/`wait_ms`)
 - [ ] `tm-client`: local, SSH, host registry from `~/.ssh/config`
 - [ ] Agentless probe script + parsing
 - [ ] musl + aarch64 builds

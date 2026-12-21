@@ -6,12 +6,9 @@
 
 mod budget;
 mod cli;
-#[expect(
-    dead_code,
-    reason = "what reads the rings, the socket server, is the next step of phase 3"
-)]
 mod live;
 mod paths;
+mod server;
 mod when;
 
 use std::io::{self, Write};
@@ -30,6 +27,10 @@ use tm_store::{Cut, Reader, Rebuilt, Removed, Store, StoreStats};
 use cli::{AtArgs, Command, EventsArgs, HistoryArgs, QueryArgs, RunArgs, StoreArgs};
 
 fn main() -> ExitCode {
+    if let Err(error) = limit_memory() {
+        let _ = writeln!(io::stderr(), "tmcore: could not limit its memory: {error}");
+        return ExitCode::FAILURE;
+    }
     let command = match cli::parse(lexopt::Parser::from_env()) {
         Ok(command) => command,
         Err(error) => return usage_error(&error.to_string()),
@@ -41,14 +42,22 @@ fn main() -> ExitCode {
             env!("CARGO_PKG_VERSION"),
             tm_schema::SCHEMA_VERSION
         )),
-        Command::Schema { history: false } => print_line(&tm_schema::json_schema_string()),
-        Command::Schema { history: true } => print_line(&tm_schema::history_schema_string()),
+        Command::Schema { protocol: true, .. } => {
+            print_line(&tm_schema::protocol::protocol_schema_string())
+        }
+        Command::Schema { history: true, .. } => print_line(&tm_schema::history_schema_string()),
+        Command::Schema { .. } => print_line(&tm_schema::json_schema_string()),
         Command::Query(args) => query(&args),
         Command::QueryAt(args) => match when::parse(&args.when, wall_ms()) {
             Ok(at_ms) => query_at(&args, at_ms),
             Err(message) => return usage_error(&message),
         },
-        Command::Run(args) => match run(&args) {
+        Command::Run(args) => match run(&args, false) {
+            Ok(()) => Ok(()),
+            Err(Ended::Refused(error)) => return refused(&error),
+            Err(Ended::Failed(error)) => Err(error),
+        },
+        Command::Stdio(args) => match run(&args, true) {
             Ok(()) => Ok(()),
             Err(Ended::Refused(error)) => return refused(&error),
             Err(Ended::Failed(error)) => Err(error),
@@ -178,10 +187,12 @@ const SAMPLE_FAILURES_AT_MOST: u32 = 10;
 /// standard error (see [`Failing`]), and so is their mending. What ends
 /// it: as many failed samples in a row as [`SAMPLE_FAILURES_AT_MOST`], a
 /// history directory that has gone, and a lock file removed or replaced.
-fn run(args: &RunArgs) -> Result<(), Ended> {
+fn run(args: &RunArgs, stdio: bool) -> Result<(), Ended> {
+    // With `stdio`, what `store` holds is where to read history from.
     let mut store = args
         .store
         .as_ref()
+        .filter(|_| !stdio)
         .map(open_store)
         .transpose()
         .map_err(|error| {
@@ -198,7 +209,7 @@ fn run(args: &RunArgs) -> Result<(), Ended> {
     {
         reports.say(line);
     }
-    let stop = match stop_signal() {
+    let (stopper, stop) = match stop_signal() {
         Ok(stop) => stop,
         Err(error) => {
             reports.finish();
@@ -209,8 +220,30 @@ fn run(args: &RunArgs) -> Result<(), Ended> {
     let mut budget = budget::Budget::new(args.cpu_budget_permille as f64 / 1000.0, args.interval);
     // The snapshot interval, stretched while over budget.
     let mut every = args.interval;
-    // What live readers will be served from (the socket comes next).
-    let live = live::Live::default();
+    // What live readers are served from.
+    let live = Arc::new(live::Live::default());
+    if stdio {
+        let state_dir = args
+            .store
+            .as_ref()
+            .and_then(|store| store.state_dir.clone());
+        let context = server::Context {
+            live: Arc::clone(&live),
+            history: history_dir(state_dir.as_deref()).is_ok_and(|dir| dir.is_dir()),
+            state_dir,
+            mode: probe.mode(),
+            host_interval: args.host_interval,
+            interval: args.interval,
+        };
+        // The session ends when the client's end of standard input does.
+        let stopper = stopper.clone();
+        thread::spawn(move || {
+            if let Err(error) = server::serve(&context, io::stdin(), io::stdout()) {
+                let _ = writeln!(io::stderr(), "tmcore: {}", printable(&error.to_string()));
+            }
+            let _ = stopper.send(());
+        });
+    }
     let mut due = Instant::now();
     // The fast tier: the host's own figures, more often than snapshots.
     let mut host_due = due;
@@ -664,16 +697,17 @@ fn history_dir(state_dir: Option<&Path>) -> io::Result<std::path::PathBuf> {
 /// A channel that receives once when the process is asked to stop (by
 /// Ctrl-C, `kill`, a closed terminal or Ctrl-\), so the run loop can wait on
 /// it instead of polling, and write out the unfinished minute before going.
-fn stop_signal() -> io::Result<mpsc::Receiver<()>> {
+fn stop_signal() -> io::Result<(mpsc::Sender<()>, mpsc::Receiver<()>)> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
     let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT])?;
     let (sender, receiver) = mpsc::channel();
+    let stopper = sender.clone();
     thread::spawn(move || {
         if signals.forever().next().is_some() {
             let _ = sender.send(());
         }
     });
-    Ok(receiver)
+    Ok((stopper, receiver))
 }
 
 /// A sampler bound to this machine and its clocks.
@@ -681,6 +715,7 @@ struct Probe {
     sampler: Sampler,
     source: LocalFs,
     started: Instant,
+    mode: Mode,
 }
 
 /// How often the slow tier comes round: the facts about a process that
@@ -711,6 +746,7 @@ impl Probe {
             ..Options::default()
         };
         Self {
+            mode: facts.mode,
             sampler: Sampler::new(facts, options),
             source: LocalFs::new(),
             started: Instant::now(),
@@ -721,6 +757,10 @@ impl Probe {
         self.sampler
             .sample(&self.source, wall_ms(), self.started.elapsed())
             .map_err(io::Error::other)
+    }
+
+    fn mode(&self) -> Mode {
+        self.mode
     }
 
     fn sample_host(&mut self) -> io::Result<Option<tm_schema::HostSample>> {
@@ -738,6 +778,31 @@ fn slow_tier_readings(interval: Duration) -> u32 {
     u32::try_from(SLOW_TIER.as_millis().div_ceil(millis))
         .unwrap_or(u32::MAX)
         .max(1)
+}
+
+/// Limits the address space of this process to what
+/// [`server::READER_MEMORY_ENV`] says, in mebibytes, if it is set: how a
+/// server gives the reader processes it starts a limit of their own,
+/// without code between fork and exec.
+fn limit_memory() -> io::Result<()> {
+    let Some(megabytes) = std::env::var_os(server::READER_MEMORY_ENV) else {
+        return Ok(());
+    };
+    let megabytes: u64 = megabytes
+        .to_str()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| {
+            io::Error::other(format!("{} is not a number", server::READER_MEMORY_ENV))
+        })?;
+    let bytes = megabytes.saturating_mul(1 << 20);
+    rustix::process::setrlimit(
+        rustix::process::Resource::As,
+        rustix::process::Rlimit {
+            current: Some(bytes),
+            maximum: Some(bytes),
+        },
+    )
+    .map_err(io::Error::from)
 }
 
 /// Milliseconds since the Unix epoch.
