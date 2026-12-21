@@ -103,6 +103,7 @@ impl<T> Ring<T> {
     }
 
     /// The newest item and its number.
+    #[cfg(test)]
     pub fn latest(&self) -> Option<(u64, Arc<T>)> {
         self.items
             .back()
@@ -128,11 +129,13 @@ impl<T> Ring<T> {
         Since { items, missed }
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
     /// What the items kept take, as counted when they were added.
+    #[cfg(test)]
     pub fn bytes(&self) -> usize {
         self.bytes
     }

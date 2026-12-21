@@ -66,6 +66,7 @@
 //!   represent omitted and flattened fields.
 
 mod history;
+pub mod protocol;
 
 pub use history::{
     ByteStat, HistoryPoint, Resolution, Rollup, RollupCgroup, RollupPressure, RollupProcess, Stat,
@@ -109,6 +110,10 @@ pub mod limits {
     pub const MAX_CMDLINE_BYTES: usize = 4096;
     /// Hostname, kernel release and distribution name.
     pub const MAX_HOST_TEXT_CHARS: usize = 256;
+    /// Most protocol versions a client may name in `hello`.
+    pub const MAX_VERSIONS: usize = 16;
+    /// Most host samples in one answer to `live.host`.
+    pub const MAX_HOST_SAMPLES: usize = 1024;
 }
 
 /// Major version of the data model. Bumped only for breaking changes.
@@ -552,6 +557,8 @@ pub(crate) mod bounded {
         // One more than is kept: the mark that some were dropped.
         args: limits::MAX_ARGS + 1, "arguments";
         rollup_entries: limits::MAX_ROLLUP_ENTRIES, "entries";
+        versions: limits::MAX_VERSIONS, "versions";
+        host_samples: limits::MAX_HOST_SAMPLES, "host samples";
     }
 }
 
@@ -1187,6 +1194,8 @@ mod tests {
             cpus: limits::MAX_CPUS, "CPUs";
             args: limits::MAX_ARGS + 1, "arguments";
             rollup_entries: limits::MAX_ROLLUP_ENTRIES, "entries";
+            versions: limits::MAX_VERSIONS, "versions";
+            host_samples: limits::MAX_HOST_SAMPLES, "host samples";
         }
     }
 
@@ -1208,7 +1217,7 @@ mod tests {
                 Some((name, rest.split_once(',')?.0))
             })
             .collect();
-        assert_eq!(limit_of.len(), 7, "{limit_of:?}");
+        assert_eq!(limit_of.len(), 9, "{limit_of:?}");
         // (lists, unbounded) in a source, before its tests.
         let lists = |source: &str| {
             let source = source.split("#[cfg(test)]").next().unwrap();
@@ -1250,6 +1259,7 @@ mod tests {
         };
         assert_eq!(lists(lib), (6, vec![]));
         assert_eq!(lists(include_str!("history.rs")), (3, vec![]));
+        assert_eq!(lists(include_str!("protocol.rs")), (2, vec![]));
     }
 
     #[test]
