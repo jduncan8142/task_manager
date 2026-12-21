@@ -267,8 +267,10 @@ struct Conn {
     input: BufReader<Box<dyn Read + Send>>,
     output: Option<Box<dyn Write + Send>>,
     child: Option<Child>,
-    /// The end of what ssh wrote on its standard error.
+    /// The end of what ssh wrote on its standard error, and the thread
+    /// that reads it.
     stderr: Option<Arc<Mutex<Vec<u8>>>>,
+    stderr_reader: Option<thread::JoinHandle<()>>,
     next_id: u64,
     notices: VecDeque<Notice>,
     dropped: u64,
@@ -320,9 +322,10 @@ impl Client {
                     let _ = child.wait();
                     return Err(Error::Io(io::Error::other("ssh started without pipes")));
                 };
-                let (said, _) = keep_the_end(stderr);
+                let (said, reader) = keep_the_end(stderr);
                 let mut conn = Conn::new(Box::new(input), Box::new(output), Some(child));
                 conn.stderr = Some(said);
+                conn.stderr_reader = reader;
                 Self::begin(conn)
             }
         }
@@ -490,6 +493,7 @@ impl Conn {
             output: Some(output),
             child,
             stderr: None,
+            stderr_reader: None,
             next_id: 1,
             notices: VecDeque::new(),
             dropped: 0,
@@ -507,7 +511,18 @@ impl Conn {
     }
 
     /// The end of the session, with what ssh said, if it said anything.
-    fn ended(&self) -> Error {
+    fn ended(&mut self) -> Error {
+        // ssh is ending: what it said last may still be on its way. Up to
+        // two seconds for its standard error to close.
+        if let Some(reader) = self.stderr_reader.take() {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !reader.is_finished() && std::time::Instant::now() < until {
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if reader.is_finished() {
+                let _ = reader.join();
+            }
+        }
         let said = self
             .stderr
             .as_ref()
