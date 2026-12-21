@@ -27,6 +27,11 @@ standard library are used.
 cargo build --release
 ```
 
+Static musl builds and aarch64 builds (glibc 2.31 or newer, and musl)
+come from `scripts/build-release.sh`, which needs zig and
+`cargo-zigbuild`; the script says how to install them, and
+[ADR 0012](docs/adr/0012-builds.md) why.
+
 ## Use
 
 So far there is only the core, which samples the machine it runs on and
