@@ -206,9 +206,9 @@ fn run(args: &RunArgs) -> Result<(), Ended> {
         }
     };
     let mut probe = Probe::new(args.redact, args.interval);
-    let mut budget = budget::Budget::new(args.cpu_budget_percent as f64 / 100.0);
-    // The intervals of both tiers, stretched while over budget.
-    let (mut host_every, mut every) = (args.host_interval, args.interval);
+    let mut budget = budget::Budget::new(args.cpu_budget_permille as f64 / 1000.0, args.interval);
+    // The snapshot interval, stretched while over budget.
+    let mut every = args.interval;
     // What live readers will be served from (the socket comes next).
     let live = live::Live::default();
     let mut due = Instant::now();
@@ -236,7 +236,7 @@ fn run(args: &RunArgs) -> Result<(), Ended> {
                 // files cannot be read fails its snapshots too.
                 Err(error) => sampling_host.failed(&error, &reports),
             }
-            host_due = next_due(host_due, host_every);
+            host_due = next_due(host_due, args.host_interval);
         }
         if Instant::now() < due {
             match stop.recv_timeout(wait_for(due.min(host_due))) {
@@ -311,16 +311,13 @@ fn run(args: &RunArgs) -> Result<(), Ended> {
         }
         report_cut(store.as_ref(), &mut said, false, &reports);
         report_removed(store.as_ref(), &mut said_removed, false, &reports);
-        if let Some(check) = budget.observe(probe.started.elapsed(), process_cpu_time())
+        // A clock that cannot be read leaves the budget unchecked.
+        if let Some(cpu) = process_cpu_time()
+            && let Some(check) = budget.observe(probe.started.elapsed(), cpu)
             && check.now != check.was
         {
-            (host_every, every) = budget::stretched(
-                args.host_interval,
-                args.interval,
-                budget.factor(),
-                budget::SNAPSHOT_CEILING,
-            );
-            reports.say(budget_line(check, host_every, every));
+            every = budget::stretched(args.interval, budget.factor());
+            reports.say(budget_line(check, every));
         }
         due = next_due(due, every);
         match stop.recv_timeout(wait_for(due.min(host_due))) {
@@ -340,28 +337,28 @@ fn run(args: &RunArgs) -> Result<(), Ended> {
 }
 
 /// What to say when the budget changes the intervals.
-fn budget_line(check: budget::Check, host_every: Duration, every: Duration) -> String {
+fn budget_line(check: budget::Check, every: Duration) -> String {
     let what = if check.now > check.was {
         "over its --cpu-budget, so samples less often"
     } else {
         "well within its --cpu-budget again, so samples more often"
     };
     format!(
-        "tmcore: used {:.2}% of a CPU over the last minute; {what}: snapshots every {} s, \
-         host samples every {} s",
+        "tmcore: used {:.2}% of a CPU over the last minute or so; {what}: snapshots every {} s",
         check.used * 100.0,
         every.as_secs(),
-        host_every.as_secs()
     )
 }
 
-/// The processor time this process has used, all its threads together.
-fn process_cpu_time() -> Duration {
-    let time = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
-    Duration::new(
-        u64::try_from(time.tv_sec).unwrap_or(0),
-        u32::try_from(time.tv_nsec).unwrap_or(0),
-    )
+/// The processor time this process has used, all its threads together,
+/// if the kernel will say.
+fn process_cpu_time() -> Option<Duration> {
+    use rustix::time::{ClockId, DynamicClockId, clock_gettime_dynamic};
+    let time = clock_gettime_dynamic(DynamicClockId::Known(ClockId::ProcessCPUTime)).ok()?;
+    Some(Duration::new(
+        u64::try_from(time.tv_sec).ok()?,
+        u32::try_from(time.tv_nsec).ok()?,
+    ))
 }
 
 /// When a tier that was due at `due` is next due: one `interval` later,
@@ -1006,24 +1003,22 @@ mod tests {
             was,
             now,
         };
-        let line = budget_line(check(0, 1), secs(2), secs(10));
+        let line = budget_line(check(0, 1), secs(10));
         assert!(line.contains("used 1.23% of a CPU"), "{line}");
         assert!(line.contains("samples less often"), "{line}");
-        assert!(
-            line.contains("snapshots every 10 s, host samples every 2 s"),
-            "{line}"
-        );
-        assert!(budget_line(check(2, 1), secs(2), secs(10)).contains("more often"));
+        assert!(line.contains("snapshots every 10 s"), "{line}");
+        assert!(budget_line(check(2, 1), secs(10)).contains("more often"));
     }
 
     #[test]
     fn the_processor_time_used_goes_up_with_work() {
-        let before = process_cpu_time();
+        let before = process_cpu_time().unwrap();
         let mut x = 0u64;
-        while process_cpu_time() == before {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while process_cpu_time().unwrap() == before && Instant::now() < deadline {
             x = std::hint::black_box(x.wrapping_add(1));
         }
-        assert!(process_cpu_time() > before);
+        assert!(process_cpu_time().unwrap() > before);
     }
 
     #[test]

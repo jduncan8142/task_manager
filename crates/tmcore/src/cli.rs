@@ -37,11 +37,11 @@ Options for run:
                             in memory for live readers and not recorded
                             (1 to --interval, default 1)
   --cpu-budget <PERCENT>    Share of one CPU the recorder may use,
-                            averaged over a minute (0-100, default 1; 0
-                            for none). Past it, both intervals are
-                            doubled, up to eight times and snapshots at
-                            most a minute apart, and shortened again
-                            once it uses under half
+                            checked about once a minute (0 to 100 in
+                            steps of 0.1, default 1; 0 for none). Past
+                            it, the time between snapshots is doubled,
+                            up to eight times and at most a minute, and
+                            shortened again once it uses under half
   --jsonl                   Also print one snapshot per line
   --no-store                Do not record history (needs --jsonl)
   --no-redact               Do not mask secret-looking command-line
@@ -114,8 +114,8 @@ pub struct RunArgs {
     pub interval: Duration,
     /// The fast tier: how often the host's own figures are sampled.
     pub host_interval: Duration,
-    /// Share of one CPU the recorder may use, in percent; 0 for none.
-    pub cpu_budget_percent: u64,
+    /// Share of one CPU the recorder may use, in thousandths; 0 for none.
+    pub cpu_budget_permille: u64,
     pub redact: bool,
     pub jsonl: bool,
     /// `None` with `--no-store`.
@@ -220,7 +220,7 @@ fn query(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
 fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     let mut interval = Duration::from_secs(5);
     let mut host_interval = None;
-    let mut cpu_budget_percent = 1;
+    let mut cpu_budget_permille = 10;
     let (mut redact, mut jsonl, mut no_store) = (true, false, false);
     let mut store = StoreArgs::default();
     let mut store_option = None;
@@ -246,7 +246,11 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
                 )?));
             }
             Long("cpu-budget") => {
-                cpu_budget_percent = number(&mut parser, "--cpu-budget", 0, 100)?;
+                cpu_budget_permille = tenths(&parser.value()?.to_string_lossy())
+                    .filter(|permille| *permille <= 1000)
+                    .ok_or(
+                        "--cpu-budget must be a percentage from 0 to 100, to one decimal place",
+                    )?;
             }
             Long("jsonl") => jsonl = true,
             Long("no-store") => no_store = true,
@@ -293,7 +297,7 @@ fn run(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     Ok(Command::Run(RunArgs {
         interval,
         host_interval,
-        cpu_budget_percent,
+        cpu_budget_permille,
         redact,
         jsonl,
         store,
@@ -354,6 +358,20 @@ fn seconds_accepted(seconds: u64) -> bool {
 }
 
 /// The value of the option just parsed, as a whole number within bounds.
+/// A number with at most one decimal place, in tenths: "2.5" is 25.
+fn tenths(text: &str) -> Option<u64> {
+    let (whole, tenth) = text.split_once('.').unwrap_or((text, "0"));
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole) || !digits(tenth) || tenth.len() != 1 {
+        return None;
+    }
+    whole
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(10)?
+        .checked_add(tenth.parse().ok()?)
+}
+
 fn number(
     parser: &mut lexopt::Parser,
     option: &str,
@@ -444,7 +462,7 @@ mod tests {
             RunArgs {
                 interval: Duration::from_secs(5),
                 host_interval: Duration::from_secs(1),
-                cpu_budget_percent: 1,
+                cpu_budget_permille: 10,
                 redact: true,
                 jsonl: false,
                 store: Some(StoreArgs::default()),
@@ -473,9 +491,9 @@ mod tests {
             "--host-interval",
             "2",
             "--cpu-budget",
-            "0",
+            "0.5",
         ]);
-        assert_eq!(args.cpu_budget_percent, 0);
+        assert_eq!(args.cpu_budget_permille, 5);
 
         assert_eq!(args.interval, Duration::from_secs(2));
         assert_eq!(args.host_interval, Duration::from_secs(2));
@@ -668,11 +686,26 @@ mod tests {
             &["run", "--write-every", "9"],
             &["run", "--write-every", "61"],
             &["run", "--write-every", "ten"],
+            &["run", "--cpu-budget", "100.1"],
+            &["run", "--cpu-budget", "-1"],
+            &["run", "--cpu-budget", "0.25"],
+            &["run", "--cpu-budget", ".5"],
+            &["run", "--cpu-budget", "1."],
+            &["run", "--cpu-budget", "+1"],
+            &["run", "--cpu-budget", "99999999999999999999"],
         ] {
             assert!(parse_args(args).is_err(), "{args:?} should be rejected");
         }
         assert!(parse_args(&["query", "--interval-ms", "50"]).is_ok());
         assert!(parse_args(&["run", "--interval", "300"]).is_ok());
+        assert_eq!(
+            run_args(&["run", "--cpu-budget", "100"]).cpu_budget_permille,
+            1000
+        );
+        assert_eq!(
+            run_args(&["run", "--cpu-budget", "0"]).cpu_budget_permille,
+            0
+        );
         assert!(parse_args(&["run", "--max-mb", "1048576"]).is_ok());
         assert!(parse_args(&["run", "--write-every", "10"]).is_ok());
         assert!(parse_args(&["run", "--write-every", "60"]).is_ok());

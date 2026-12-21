@@ -14,4 +14,4 @@ Each record states the context, the decision, and what follows from it.
 | [0004](0004-collection-limits.md) | Limits on what one sample may cost | Accepted |
 | [0005](0005-hardening.md) | Hardening before the socket | Accepted (2026-12-19) |
 | [0006](0006-tiers-and-ring.md) | Sampling tiers and the live ring | Accepted (2026-12-21) |
-| [0007](0007-footprint-budget.md) | The recorder's CPU budget | Accepted (2026-12-21) |
+| [0007](0007-footprint-budget.md) | The recorder's CPU budget | Accepted in part (2026-12-21; decision 3 awaits the maintainer) |
