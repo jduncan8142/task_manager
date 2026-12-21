@@ -141,7 +141,7 @@ choices in it are the author's unless said otherwise.
     (pressure crossings have none), but the store would have to account
     for each owner across its segments and remove the oldest of the one
     over its share, which is not cheap; the bound per sample is. It is
-    left for later.
+    left for later: the maintainer chose so on 2026-12-21.
 - For decision 4, #16 makes the reading side cheaper before it moves
   out of the recorder: every JSON answer is written as it is made, with
   terminal-steering characters escaped as it goes, rather than built
@@ -154,8 +154,11 @@ choices in it are the author's unless said otherwise.
   them. The lower limit on decompressed snapshots the triage named was
   not taken: it would refuse records the recorder writes (up to 60 MiB
   of text). Lowering the writer's limit with it would keep fewer large
-  snapshots whole, without their text instead; that is the
-  maintainer's to decide, and was not put to him.
+  snapshots whole, without their text instead. Put to the maintainer
+  on 2026-12-21, he chose to keep the writer's limit as it is and to
+  measure again once queries are answered outside the recorder
+  (decision 4), when the reader's memory no longer counts against the
+  recorder's unit.
 - Whether an error at the start is a refusal is said by the store,
   which marks those it makes on purpose. Errors it makes from the
   system's (a failed look for SQLite files, with its path added) are
