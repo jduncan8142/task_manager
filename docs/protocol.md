@@ -12,7 +12,8 @@ same on every transport:
 - `tmcore stdio`: standard input and output. Over ssh this is
   `ssh host tmcore stdio`. It samples in its own process for as long as
   the session lasts and answers history questions from the history
-  directory if there is one. (Once the recorder serves a socket, `stdio`
+  directory if there is one. Its first snapshot comes a second after it
+  starts, and `hello` waits up to three seconds for it. (Once the recorder serves a socket, `stdio`
   will pass the session on to it.)
 - The recorder's Unix socket (next change).
 
@@ -22,7 +23,8 @@ notifications have no such limit: a snapshot can be tens of megabytes.
 A client bounds what it reads itself (`tm-schema` bounds every list).
 
 Requests with an `id` are answered in the order they arrive. Requests
-without one (notifications) are not answered. Batches are not supported.
+without one (notifications) are not answered; of them, only `subscribe`
+and `unsubscribe` are acted on. Batches are not supported.
 Notifications from the server can come between responses, never inside
 one.
 
@@ -57,8 +59,9 @@ common the answer is `-32001`.
 | `history.info` | | what the history holds (as `tmcore history`) |
 
 Live items are numbered in the order the server made them. `after` asks
-for what came after a number (0 for all that is kept: five minutes of
-host samples, the three newest snapshots); `wait_ms` waits that long, at
+for what came after a number (0 for all that is kept: up to 300 host
+samples, five minutes at the default second, and the three newest
+snapshots); `wait_ms` waits that long, at
 most `max_wait_ms` (60 s), for something newer if there is nothing yet.
 `missed` counts items after `after` that are no longer kept.
 `live.snapshot` answers with the newest snapshot after `after`.
@@ -70,15 +73,17 @@ notification for each new item:
 {"jsonrpc":"2.0","method":"live.host","params":{"number":42,"missed":0,"sample":{...}}}
 ```
 
-A second `subscribe` replaces the first; `unsubscribe` ends it.
-Notifications already being written when the answer to `unsubscribe` is
-sent may still follow it.
+A second `subscribe` replaces the first; `unsubscribe` ends it. No
+notification of a new subscription comes before the answer to
+`subscribe`, and none of an ended one after the answer.
 
 History questions are answered to the second. They are answered by a
-reader process of their own (`tmcore` with a memory limit of 1 GiB and
-60 seconds), whose output is passed on as the result: a history the
-server has none of is `-32002`, and so is a time nothing was recorded
-around. If the reader fails partway through its answer, the session is
+reader process of their own (the server's own binary, which limits
+itself to 1 GiB of address space and 60 seconds, given no environment),
+whose output is passed on as the result: a history the server has none
+of is `-32002`, and so is a time nothing was recorded around. Answers
+from history carry the redaction the recorder applied when it recorded
+them. If the reader fails partway through its answer, the session is
 ended, since the line cannot be mended. `history.events` does not say
 when its answer was cut short or left out damaged records (the
 command line does, on standard error).

@@ -22,13 +22,18 @@ Builds on [0005](0005-hardening.md), item 4, and
    connection has one thread for its requests and one for its
    notifications; neither holds the ring's lock while it writes.
 4. **History answered by a reader process.** The server runs its own
-   binary (`query --at`, `events`, `history`) with the address-space
-   limit of 1 GiB passed in an environment variable that `tmcore` applies
-   to itself at start (no code runs between fork and exec, which the
-   workspace's ban on `unsafe` would not allow), kills it after 60
-   seconds, and passes its standard output on as the result while it is
-   written, checking that it ends as one whole JSON value. This is D4 as
-   decided on 2026-12-19.
+   binary (`/proc/self/exe`, so the same version after an upgrade) as
+   `tmcore --as-reader query --at …` (or `events`, `history`), with the
+   state directory it worked out and no environment. A reader limits
+   itself, since no code may run between fork and exec under the
+   workspace's ban on `unsafe`: 1 GiB of address space (the soft limit,
+   within the hard one) and 60 seconds, after which it ends itself; it
+   exits with status 4 when there is nothing to answer with. The server
+   also kills it if its answer has not ended 65 seconds after it began,
+   killing only before it waits for it, so never a pid gone to another
+   process. Its standard output is passed on as the result while it is
+   written, checked to be one whole JSON value without a line break
+   inside. This is D4 as decided on 2026-12-19.
 5. **`tmcore stdio`** is `tmcore run` without recording, serving
    standard input and output, ending when its input does. Its sampling
    options are `run`'s. A subcommand, as every other mode of `tmcore`
@@ -44,11 +49,23 @@ Builds on [0005](0005-hardening.md), item 4, and
   than holding the text.
 - A failed reader that had begun its answer ends the session.
   `history.events` cannot say that its answer was cut short.
-- Errors from the reader are told apart by their wording (nothing
-  recorded, no such directory: `-32002`), which ties the protocol's
-  codes to the command line's messages.
 - `history.at` is answered to the second, as `query --at @<seconds>` is.
 - No test yet of a reader killed for its time or its memory.
-- Not yet: the socket, the peer check, `stdio` passing a session on to a
-  running recorder, a bound on the number of connections, and write
-  timeouts for a client that does not read. Those come with the socket.
+- A failed answer marks the connection broken: nothing more is written
+  to it, not even notices.
+- The 60 seconds of a reader include time spent waiting on a slow
+  client, so a large answer over a slow link can be cut off.
+- `features.history` is decided when `stdio` starts.
+- A notice to a client that does not read holds that connection's
+  subscription, and so its `subscribe` and `unsubscribe`, until the
+  write goes through or fails. With `stdio` the process still ends when
+  its input does.
+- Over ssh, each session is a process of its own with its own sampler:
+  someone holding a key can start as many as sshd allows.
+- Before the socket (security review of this change): a bound on
+  connections and on reader processes at once; write timeouts, and a
+  subscriber that falls behind skipping to the newest; a snapshot
+  serialized once for every client that asks for it; filtering by the
+  peer's credentials, for live answers and in the reader (whose output
+  is passed on unread); and error messages and `history.info`'s `dir`
+  not showing the service's paths to other users.

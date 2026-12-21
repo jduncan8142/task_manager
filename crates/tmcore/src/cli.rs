@@ -547,6 +547,45 @@ mod tests {
     }
 
     #[test]
+    fn stdio_takes_the_sampling_options_and_where_history_is() {
+        let Ok(Command::Stdio(args)) = parse_args(&[
+            "stdio",
+            "--interval",
+            "2",
+            "--host-interval",
+            "1",
+            "--cpu-budget",
+            "2.5",
+            "--no-redact",
+            "--state-dir",
+            "/x",
+        ]) else {
+            panic!("stdio should parse");
+        };
+        assert_eq!(args.interval, Duration::from_secs(2));
+        assert_eq!(args.cpu_budget_permille, 25);
+        assert!(!args.redact && !args.jsonl);
+        assert_eq!(args.store.unwrap().state_dir, Some("/x".into()));
+        for args in [
+            &["stdio", "--max-mb", "64"][..],
+            &["stdio", "--write-every", "10"],
+            &["stdio", "--jsonl"],
+            &["stdio", "--no-store"],
+            &["stdio", "--interval", "1", "--host-interval", "2"],
+        ] {
+            assert!(parse_args(args).is_err(), "{args:?} should be rejected");
+        }
+        assert!(matches!(
+            parse_args(&["schema", "--protocol"]),
+            Ok(Command::Schema {
+                protocol: true,
+                history: false
+            })
+        ));
+        assert!(parse_args(&["schema", "--protocol", "--history"]).is_err());
+    }
+
+    #[test]
     fn the_host_tier_is_no_slower_than_snapshots() {
         assert_eq!(
             run_args(&["run", "--interval", "60", "--host-interval", "10"]).host_interval,

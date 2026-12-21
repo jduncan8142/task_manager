@@ -10,6 +10,7 @@
 //! that process its life, never the recorder.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,11 +36,8 @@ pub const MAX_REQUEST_BYTES: usize = 64 << 10;
 /// the most a reader was seen to take for a history made to be expensive
 /// (about 900 MiB, ADR 0003).
 pub const READER_MEMORY_MB: u64 = 1024;
-/// The environment variable through which a reader process is given its
-/// memory limit (see `main`).
-pub const READER_MEMORY_ENV: &str = "TMCORE_READER_MEMORY_MB";
-/// How long a reader process may take before it is killed.
-const READER_TIME: Duration = Duration::from_secs(60);
+/// How long a reader process may take before it ends itself.
+pub const READER_TIME: Duration = Duration::from_secs(60);
 /// How long a subscriber waits on the rings before looking again whether
 /// its connection is still wanted.
 const SUBSCRIBER_TICK: Duration = Duration::from_millis(500);
@@ -48,8 +46,8 @@ const SUBSCRIBER_TICK: Duration = Duration::from_millis(500);
 #[derive(Debug)]
 pub struct Context {
     pub live: Arc<Live>,
-    /// `--state-dir` as given, for the reader processes; `None` for the
-    /// default they work out themselves.
+    /// The state directory, worked out by the server, for the reader
+    /// processes. They are given no environment.
     pub state_dir: Option<PathBuf>,
     /// Whether a history directory exists to ask.
     pub history: bool,
@@ -66,17 +64,40 @@ struct Subscription {
     snapshots: Option<u64>,
 }
 
+/// The writing end of a connection. Once a message could not be
+/// finished (a reader that stopped partway), nothing more is written: a
+/// notice after half a line would make the rest unreadable.
+struct Out<W> {
+    writer: W,
+    broken: bool,
+}
+
+type Output<W> = Mutex<Out<W>>;
+
 /// Serves one connection until the client goes, its input ends, or
 /// writing to it fails. Notifications are written by a thread of the
 /// connection's own; each message is written whole under one lock.
-pub fn serve(context: &Context, input: impl Read, output: impl Write + Send) -> io::Result<()> {
-    let output = Mutex::new(output);
+///
+/// `input_ended` is called as soon as no more requests will be read,
+/// before waiting for the thread of notifications, which may be held
+/// up by a client that does not read.
+pub fn serve(
+    context: &Context,
+    input: impl Read,
+    output: impl Write + Send,
+    input_ended: impl FnOnce(),
+) -> io::Result<()> {
+    let output = Mutex::new(Out {
+        writer: output,
+        broken: false,
+    });
     let subscription = Mutex::new(Subscription::default());
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
         scope.spawn(|| notify(context, &subscription, &output, &done));
         let served = requests(context, input, &output, &subscription);
         done.store(true, Ordering::Relaxed);
+        input_ended();
         served
     })
 }
@@ -84,7 +105,7 @@ pub fn serve(context: &Context, input: impl Read, output: impl Write + Send) -> 
 fn requests(
     context: &Context,
     input: impl Read,
-    output: &Mutex<impl Write>,
+    output: &Output<impl Write>,
     subscription: &Mutex<Subscription>,
 ) -> io::Result<()> {
     let mut input = BufReader::new(input);
@@ -125,14 +146,29 @@ fn requests(
             continue;
         };
         let Some(id) = id else {
-            // A notification from the client: nothing is answered.
+            // A notification from the client: nothing is answered, and
+            // only what changes the connection is done.
+            if hello && let Answer::Subscribe(wanted) = answer(context, name, params) {
+                drop(subscribe(context, subscription, &wanted));
+            }
             continue;
         };
         if !hello && name != method::HELLO {
             write_error(output, &id, code::HELLO_FIRST, "say hello first")?;
             continue;
         }
-        match answer(context, name, params, subscription) {
+        match answer(context, name, params) {
+            Answer::Subscribe(wanted) => {
+                // Answered while the subscription is held, so that no
+                // notice of the new one comes before the answer, and none
+                // of the old one after it.
+                let _held = subscribe(context, subscription, &wanted);
+                let result = match name {
+                    method::UNSUBSCRIBE => json!(true),
+                    _ => json!({ "host": wanted.host, "snapshots": wanted.snapshots }),
+                };
+                write_result(output, &id, &result)?;
+            }
             Answer::Value(result) => {
                 hello |= name == method::HELLO;
                 write_result(output, &id, &result)?;
@@ -148,6 +184,8 @@ fn requests(
 /// What a request is answered with.
 enum Answer {
     Value(Value),
+    /// What to subscribe to; nothing for `unsubscribe`.
+    Subscribe(SubscribeParams),
     Snapshot(Option<SnapshotResult>),
     Host(HostSamplesResult),
     /// The arguments of a reader process, whose output is the answer.
@@ -175,12 +213,26 @@ struct HostSamplesResult {
     missed: u64,
 }
 
-fn answer(
+/// Subscribes to what is wanted from what is newest now (a subscriber
+/// that wants what is kept already asks `live.*` for it), and returns the
+/// subscription still held.
+fn subscribe<'a>(
     context: &Context,
-    name: &str,
-    params: Value,
-    subscription: &Mutex<Subscription>,
-) -> Answer {
+    subscription: &'a Mutex<Subscription>,
+    wanted: &SubscribeParams,
+) -> std::sync::MutexGuard<'a, Subscription> {
+    let (host, snapshots) = context
+        .live
+        .read(|rings| (rings.host.newest(), rings.snapshots.newest()));
+    let mut held = lock(subscription);
+    *held = Subscription {
+        host: wanted.host.then_some(host),
+        snapshots: wanted.snapshots.then_some(snapshots),
+    };
+    held
+}
+
+fn answer(context: &Context, name: &str, params: Value) -> Answer {
     match name {
         method::HELLO => match parse::<HelloParams>(params) {
             Ok(hello) if hello.versions.contains(&PROTOCOL_VERSION) => {
@@ -220,24 +272,10 @@ fn answer(
             Err(answer) => answer,
         },
         method::SUBSCRIBE => match parse::<SubscribeParams>(params) {
-            Ok(wanted) => {
-                // From what is newest now: a subscriber that wants what is
-                // kept already asks `live.*` for it.
-                let (host, snapshots) = context
-                    .live
-                    .read(|rings| (rings.host.newest(), rings.snapshots.newest()));
-                *lock(subscription) = Subscription {
-                    host: wanted.host.then_some(host),
-                    snapshots: wanted.snapshots.then_some(snapshots),
-                };
-                Answer::Value(json!({ "host": wanted.host, "snapshots": wanted.snapshots }))
-            }
+            Ok(wanted) => Answer::Subscribe(wanted),
             Err(answer) => answer,
         },
-        method::UNSUBSCRIBE => {
-            *lock(subscription) = Subscription::default();
-            Answer::Value(json!(true))
-        }
+        method::UNSUBSCRIBE => Answer::Subscribe(SubscribeParams::default()),
         method::HISTORY_AT | method::HISTORY_EVENTS | method::HISTORY_INFO if !context.history => {
             Answer::Error(code::NO_HISTORY, "this server has no history to ask".into())
         }
@@ -267,13 +305,17 @@ fn answer(
     }
 }
 
+/// How long `hello` waits for the first snapshot, whose capabilities it
+/// reports: a server that has just started takes its first a second
+/// after its baseline.
+const HELLO_WAITS: Duration = Duration::from_secs(3);
+
 fn hello_result(context: &Context) -> Hello {
-    let capabilities = context.live.read(|rings| {
-        rings
-            .snapshots
-            .latest()
-            .map(|(_, snapshot)| snapshot.capabilities.clone())
-    });
+    let (_, snapshots) = context.live.wait_after(u64::MAX, 0, HELLO_WAITS);
+    let capabilities = snapshots
+        .items
+        .last()
+        .map(|(_, snapshot)| snapshot.capabilities.clone());
     Hello {
         protocol: PROTOCOL_VERSION,
         server: ServerInfo {
@@ -358,7 +400,11 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn write_result(output: &Mutex<impl Write>, id: &Value, result: &impl Serialize) -> io::Result<()> {
+fn write_result(
+    output: &Output<impl Write>,
+    id: &Value,
+    result: &impl Serialize,
+) -> io::Result<()> {
     #[derive(Serialize)]
     struct Response<'a, R> {
         jsonrpc: &'static str,
@@ -375,14 +421,23 @@ fn write_result(output: &Mutex<impl Write>, id: &Value, result: &impl Serialize)
     )
 }
 
-fn write_error(output: &Mutex<impl Write>, id: &Value, code: i64, message: &str) -> io::Result<()> {
+fn write_error(
+    output: &Output<impl Write>,
+    id: &Value,
+    code: i64,
+    message: &str,
+) -> io::Result<()> {
     write_message(
         output,
         &json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
     )
 }
 
-fn write_notice(output: &Mutex<impl Write>, name: &str, params: &impl Serialize) -> io::Result<()> {
+fn write_notice(
+    output: &Output<impl Write>,
+    name: &str,
+    params: &impl Serialize,
+) -> io::Result<()> {
     #[derive(Serialize)]
     struct Notice<'a, P> {
         jsonrpc: &'static str,
@@ -400,9 +455,15 @@ fn write_notice(output: &Mutex<impl Write>, name: &str, params: &impl Serialize)
 }
 
 /// Writes one message and its newline, serialized as it is written.
-fn write_message(output: &Mutex<impl Write>, message: &impl Serialize) -> io::Result<()> {
+fn write_message(output: &Output<impl Write>, message: &impl Serialize) -> io::Result<()> {
     let mut output = lock(output);
-    let mut buffered = io::BufWriter::with_capacity(64 << 10, &mut *output);
+    if output.broken {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "an answer was cut short; nothing more is written",
+        ));
+    }
+    let mut buffered = io::BufWriter::with_capacity(64 << 10, &mut output.writer);
     serde_json::to_writer(&mut buffered, message).map_err(|error| match error.io_error_kind() {
         Some(kind) => io::Error::new(kind, error),
         None => io::Error::other(error),
@@ -410,7 +471,7 @@ fn write_message(output: &Mutex<impl Write>, message: &impl Serialize) -> io::Re
     buffered.write_all(b"\n")?;
     buffered.flush()?;
     drop(buffered);
-    output.flush()
+    output.writer.flush()
 }
 
 /// Sends a subscriber what is new, until the connection is done. A
@@ -419,7 +480,7 @@ fn write_message(output: &Mutex<impl Write>, message: &impl Serialize) -> io::Re
 fn notify(
     context: &Context,
     subscription: &Mutex<Subscription>,
-    output: &Mutex<impl Write>,
+    output: &Output<impl Write>,
     done: &AtomicBool,
 ) {
     #[derive(Serialize)]
@@ -479,39 +540,48 @@ fn notify(
     }
 }
 
-/// Answers from a reader process: runs `tmcore` with `args` and passes
+/// The first argument of a reader process: what `main` knows it by.
+pub const AS_READER: &str = "--as-reader";
+/// The exit status of a reader that found nothing to answer with: no
+/// history, or nothing recorded at the time asked.
+pub const READER_FOUND_NOTHING: u8 = 4;
+
+/// Answers from a reader process: runs this binary with `args` and passes
 /// its output on as the result. If it fails before writing anything, the
 /// answer is an error with what it said. If it fails after, or what it
 /// wrote does not end as a whole JSON value, the result cannot be
 /// mended, and the connection is ended.
+///
+/// The reader limits its own memory and time (`main`); the server also
+/// kills it if it has not finished its answer in [`READER_TIME`] and a
+/// little more, so that a read that hangs (a FIFO put in place of a
+/// segment file) does not hold the connection.
 fn read_history(
     context: &Context,
-    output: &Mutex<impl Write>,
+    output: &Output<impl Write>,
     id: &Value,
     args: &[String],
 ) -> io::Result<()> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command.args(args);
+    // This process's own binary, even if the file was replaced since it
+    // started (an upgrade): a reader of the same version.
+    let mut command = Command::new("/proc/self/exe");
+    command.arg0("tmcore").arg(AS_READER).args(args);
     if let Some(dir) = &context.state_dir {
         command.arg("--state-dir").arg(dir);
     }
-    let mut child = command
-        .env(READER_MEMORY_ENV, READER_MEMORY_MB.to_string())
+    let spawned = command
+        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
-    let pid = child.id();
-    // Killed if it takes too long, so that a read that hangs (a FIFO put
-    // in place of a segment file) does not hold the connection.
-    let (finished, waiting) = mpsc::channel::<()>();
-    let watchdog = thread::spawn(move || {
-        if let Err(mpsc::RecvTimeoutError::Timeout) = waiting.recv_timeout(READER_TIME)
-            && let Some(pid) = rustix::process::Pid::from_raw(pid as i32)
-        {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(error) => {
+            let message = format!("could not start a reader: {error}");
+            return write_error(output, id, code::FAILED, &message);
         }
-    });
+    };
     let mut stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
     let said = thread::spawn(move || {
@@ -521,36 +591,51 @@ fn read_history(
         let _ = io::copy(&mut stderr, &mut io::sink());
         text
     });
+    // Until its output ends the child is not waited for, so its pid
+    // cannot have gone to another process: killing by pid is safe here,
+    // and the watchdog is stopped before the child is waited for.
+    let pid = child.id();
+    let (finished, waiting) = mpsc::channel::<()>();
+    let watchdog = thread::spawn(move || {
+        if let Err(mpsc::RecvTimeoutError::Timeout) =
+            waiting.recv_timeout(READER_TIME + Duration::from_secs(5))
+            && let Some(pid) = rustix::process::Pid::from_raw(pid as i32)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    });
     let mut buffer = vec![0; 64 << 10];
-    let first = read_some(&mut stdout, &mut buffer)?;
-    let streamed = if first == 0 {
-        Ok(false)
-    } else {
-        stream(output, id, &mut stdout, &mut buffer, first).map(|()| true)
+    let streamed = match read_some(&mut stdout, &mut buffer) {
+        Ok(0) => Ok(false),
+        Ok(first) => stream(output, id, &mut stdout, &mut buffer, first).map(|()| true),
+        Err(error) => Err(error),
     };
-    let status = child.wait();
     let _ = finished.send(());
     let _ = watchdog.join();
-    let said = said.join().unwrap_or_default();
-    match streamed? {
-        true => Ok(()),
-        false => {
-            let said = String::from_utf8_lossy(&said);
-            let said = said.trim().trim_start_matches("tmcore: ");
-            let message = match status {
-                Ok(status) if status.success() => "the reader answered nothing".to_owned(),
-                _ if said.is_empty() => "the reader failed".to_owned(),
-                _ => said.to_owned(),
-            };
-            let code = match message.contains("nothing was recorded")
-                || message.contains("No such file")
-            {
-                true => code::NO_HISTORY,
-                false => code::FAILED,
-            };
-            write_error(output, id, code, &message)
-        }
+    // A reader still writing to a pipe nobody reads would never end.
+    drop(stdout);
+    if streamed.is_err() {
+        let _ = child.kill();
     }
+    let status = child.wait();
+    let said = said.join().unwrap_or_default();
+    if streamed? {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&said);
+    let said = said.trim().trim_start_matches("tmcore: ");
+    let found_nothing =
+        matches!(&status, Ok(status) if status.code() == Some(i32::from(READER_FOUND_NOTHING)));
+    let message = match status {
+        Ok(status) if status.success() => "the reader answered nothing".to_owned(),
+        _ if said.is_empty() => "the reader failed".to_owned(),
+        _ => said.to_owned(),
+    };
+    let code = match found_nothing {
+        true => code::NO_HISTORY,
+        false => code::FAILED,
+    };
+    write_error(output, id, code, &message)
 }
 
 fn read_some(input: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
@@ -564,16 +649,34 @@ fn read_some(input: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
 
 /// Writes a result whose JSON comes from `input`, the first `first` bytes
 /// of it already in `buffer`, holding the output's lock throughout so
-/// that no notice comes between its pieces.
+/// that no notice comes between its pieces. A result left unfinished
+/// marks the output broken.
 fn stream(
-    output: &Mutex<impl Write>,
+    output: &Output<impl Write>,
     id: &Value,
     input: &mut impl Read,
     buffer: &mut [u8],
     first: usize,
 ) -> io::Result<()> {
     let mut output = lock(output);
-    let mut out = io::BufWriter::with_capacity(64 << 10, &mut *output);
+    if output.broken {
+        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "output broken"));
+    }
+    let streamed = stream_into(&mut output.writer, id, input, buffer, first);
+    if streamed.is_err() {
+        output.broken = true;
+    }
+    streamed
+}
+
+fn stream_into(
+    writer: &mut impl Write,
+    id: &Value,
+    input: &mut impl Read,
+    buffer: &mut [u8],
+    first: usize,
+) -> io::Result<()> {
+    let mut out = io::BufWriter::with_capacity(64 << 10, &mut *writer);
     out.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":")?;
     serde_json::to_writer(&mut out, id).map_err(io::Error::other)?;
     out.write_all(b",\"result\":")?;
@@ -584,7 +687,7 @@ fn stream(
         if !shape.feed(piece) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "the reader wrote more than one JSON value",
+                "the reader wrote more than one JSON value, or a line break within one",
             ));
         }
         // The reader's own newline is left out; the message gets one.
@@ -609,7 +712,7 @@ fn stream(
     out.write_all(b"}\n")?;
     out.flush()?;
     drop(out);
-    output.flush()
+    writer.flush()
 }
 
 fn trim_end_newline(piece: &[u8]) -> &[u8] {
@@ -676,6 +779,8 @@ impl JsonEnd {
                         self.ended = true;
                     }
                 }
+                // A line break inside a value would split the message's line.
+                b'\n' | b'\r' if self.depth > 0 => return false,
                 _ if byte.is_ascii_whitespace() => {
                     if self.in_scalar && self.depth == 0 {
                         self.in_scalar = false;
@@ -720,6 +825,10 @@ mod tests {
         assert_eq!(whole(&["\"text\"\n"]), (true, true));
         assert_eq!(whole(&["\"unfinished"]), (true, false));
         assert_eq!(whole(&["42"]), (true, true));
+        assert_eq!(whole(&["42\n"]), (true, true));
+        // A line break inside a value would split the line it is sent in.
+        assert_eq!(whole(&["{\"a\":\n1}"]), (false, false));
+        assert_eq!(whole(&["{\"a\":", " 1}"]), (true, true));
         assert_eq!(whole(&[""]), (true, false));
     }
 

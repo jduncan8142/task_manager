@@ -103,6 +103,7 @@ impl<T> Ring<T> {
     }
 
     /// The newest item and its number.
+    #[cfg(test)]
     pub fn latest(&self) -> Option<(u64, Arc<T>)> {
         self.items
             .back()

@@ -27,14 +27,29 @@ use tm_store::{Cut, Reader, Rebuilt, Removed, Store, StoreStats};
 use cli::{AtArgs, Command, EventsArgs, HistoryArgs, QueryArgs, RunArgs, StoreArgs};
 
 fn main() -> ExitCode {
-    if let Err(error) = limit_memory() {
-        let _ = writeln!(io::stderr(), "tmcore: could not limit its memory: {error}");
-        return ExitCode::FAILURE;
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    // A server's reader process (see `server`): not in the usage, since
+    // it is not for people.
+    let reader = args.first().is_some_and(|first| first == server::AS_READER);
+    if reader {
+        args.remove(0);
     }
-    let command = match cli::parse(lexopt::Parser::from_env()) {
+    let command = match cli::parse(lexopt::Parser::from_args(args)) {
         Ok(command) => command,
         Err(error) => return usage_error(&error.to_string()),
     };
+    if reader {
+        if !matches!(
+            command,
+            Command::QueryAt(_) | Command::Events(_) | Command::History(_)
+        ) {
+            return usage_error("a reader answers questions about history only");
+        }
+        if let Err(error) = limit_reader() {
+            let _ = writeln!(io::stderr(), "tmcore: could not limit the reader: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
     let result = match command {
         Command::Help => print_line(cli::USAGE.trim_end()),
         Command::Version => print_line(&format!(
@@ -80,6 +95,11 @@ fn main() -> ExitCode {
         // A closed pipe (`tmcore run --jsonl | head`) is how a reader says
         // it has seen enough.
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        // A server tells "nothing there" from a failure by the status.
+        Err(error) if reader && error.kind() == io::ErrorKind::NotFound => {
+            let _ = writeln!(io::stderr(), "tmcore: {}", printable(&error.to_string()));
+            ExitCode::from(server::READER_FOUND_NOTHING)
+        }
         Err(error) => {
             let _ = writeln!(io::stderr(), "tmcore: {}", printable(&error.to_string()));
             ExitCode::FAILURE
@@ -223,22 +243,37 @@ fn run(args: &RunArgs, stdio: bool) -> Result<(), Ended> {
     // What live readers are served from.
     let live = Arc::new(live::Live::default());
     if stdio {
-        let state_dir = args
-            .store
+        // Worked out once, here: a reader process is given it and no
+        // environment to work it out from.
+        let history = history_dir(
+            args.store
+                .as_ref()
+                .and_then(|store| store.state_dir.as_deref()),
+        );
+        let state_dir = history
             .as_ref()
-            .and_then(|store| store.state_dir.clone());
+            .ok()
+            .and_then(|dir| dir.parent())
+            .map(Path::to_path_buf);
         let context = server::Context {
             live: Arc::clone(&live),
-            history: history_dir(state_dir.as_deref()).is_ok_and(|dir| dir.is_dir()),
+            history: state_dir.is_some() && history.is_ok_and(|dir| dir.is_dir()),
             state_dir,
             mode: probe.mode(),
             host_interval: args.host_interval,
             interval: args.interval,
         };
-        // The session ends when the client's end of standard input does.
+        // The session ends when the client's end of standard input does,
+        // or when writing to it fails.
         let stopper = stopper.clone();
         thread::spawn(move || {
-            if let Err(error) = server::serve(&context, io::stdin(), io::stdout()) {
+            let ended = stopper.clone();
+            let served = server::serve(&context, io::stdin(), io::stdout(), move || {
+                let _ = ended.send(());
+            });
+            if let Err(error) = served
+                && error.kind() != io::ErrorKind::BrokenPipe
+            {
                 let _ = writeln!(io::stderr(), "tmcore: {}", printable(&error.to_string()));
             }
             let _ = stopper.send(());
@@ -247,6 +282,7 @@ fn run(args: &RunArgs, stdio: bool) -> Result<(), Ended> {
     let mut due = Instant::now();
     // The fast tier: the host's own figures, more often than snapshots.
     let mut host_due = due;
+    let mut first_reading = true;
     // Snapshots too large to keep whole, as last reported, and when.
     let mut said = (Cut::default(), None::<Instant>);
     // History removed for its size, as last reported, and when.
@@ -352,7 +388,13 @@ fn run(args: &RunArgs, stdio: bool) -> Result<(), Ended> {
             every = budget::stretched(args.interval, budget.factor());
             reports.say(budget_line(check, every));
         }
-        due = next_due(due, every);
+        due = match first_reading {
+            // The first snapshot comes a second after the baseline, not a
+            // whole interval: a live reader wants one soon.
+            true => next_due(due, every.min(Duration::from_secs(1))),
+            false => next_due(due, every),
+        };
+        first_reading = false;
         match stop.recv_timeout(wait_for(due.min(host_due))) {
             Err(RecvTimeoutError::Timeout) => {}
             Ok(()) | Err(RecvTimeoutError::Disconnected) => break Ok(()),
@@ -780,29 +822,28 @@ fn slow_tier_readings(interval: Duration) -> u32 {
         .max(1)
 }
 
-/// Limits the address space of this process to what
-/// [`server::READER_MEMORY_ENV`] says, in mebibytes, if it is set: how a
-/// server gives the reader processes it starts a limit of their own,
-/// without code between fork and exec.
-fn limit_memory() -> io::Result<()> {
-    let Some(megabytes) = std::env::var_os(server::READER_MEMORY_ENV) else {
-        return Ok(());
-    };
-    let megabytes: u64 = megabytes
-        .to_str()
-        .and_then(|text| text.parse().ok())
-        .ok_or_else(|| {
-            io::Error::other(format!("{} is not a number", server::READER_MEMORY_ENV))
-        })?;
-    let bytes = megabytes.saturating_mul(1 << 20);
-    rustix::process::setrlimit(
-        rustix::process::Resource::As,
-        rustix::process::Rlimit {
-            current: Some(bytes),
-            maximum: Some(bytes),
+/// Limits a reader process: its address space to
+/// [`server::READER_MEMORY_MB`] (the soft limit, within the hard one), and
+/// its life to [`server::READER_TIME`], after which it ends itself, so
+/// that a reader whose server has gone does not linger.
+fn limit_reader() -> io::Result<()> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let wanted = server::READER_MEMORY_MB << 20;
+    let hard = getrlimit(Resource::As).maximum;
+    let soft = hard.map_or(wanted, |hard| hard.min(wanted));
+    setrlimit(
+        Resource::As,
+        Rlimit {
+            current: Some(soft),
+            maximum: hard,
         },
-    )
-    .map_err(io::Error::from)
+    )?;
+    thread::spawn(|| {
+        thread::sleep(server::READER_TIME);
+        let _ = writeln!(io::stderr(), "tmcore: the reader took too long");
+        std::process::exit(1);
+    });
+    Ok(())
 }
 
 /// Milliseconds since the Unix epoch.

@@ -177,8 +177,6 @@ fn live_questions_are_answered_from_memory_and_subscribers_are_sent_what_comes()
             .windows(2)
             .all(|pair| pair[0].number < pair[1].number)
     );
-    // The capabilities are known now, from the snapshot.
-    assert!(session.hello().capabilities.is_some());
 
     let (answer, _) = session.call("subscribe", json!({"host": true, "snapshots": true}));
     assert_eq!(answer["result"], json!({"host": true, "snapshots": true}));
@@ -198,13 +196,19 @@ fn live_questions_are_answered_from_memory_and_subscribers_are_sent_what_comes()
     assert!(hosts.len() >= 2 && !snapshots.is_empty());
     assert!(hosts[1].number > hosts[0].number);
     assert!(snapshots[0].number > first.number);
-    // Unsubscribed, nothing more comes before the answer to a request
-    // made after the answer to unsubscribe.
+    // A second subscribe replaces the first: host samples only.
+    session.call("subscribe", json!({"host": true}));
+    let started = Instant::now();
+    let mut host_only = 0;
+    while host_only < 3 && started.elapsed() < Duration::from_secs(15) {
+        let notice = session.line();
+        assert_eq!(notice["method"], "live.host", "{notice}");
+        host_only += 1;
+    }
+    assert_eq!(host_only, 3);
+    // Unsubscribed, nothing comes after the answer.
     session.call("unsubscribe", json!({}));
-    std::thread::sleep(Duration::from_millis(1500));
-    // What was in flight before the answer may still arrive; a second
-    // request flushes it.
-    session.call("unsubscribe", json!({}));
+    std::thread::sleep(Duration::from_millis(2500));
     let (_, notices) = session.call("unsubscribe", json!({}));
     assert!(notices.is_empty(), "{notices:?}");
     session.end();
@@ -237,6 +241,65 @@ fn history_questions_are_answered_by_a_reader_process() {
     assert_eq!(session.error_code("history.at", json!({})), -32602);
     session.hello();
     session.end();
+}
+
+#[test]
+fn a_reader_that_fails_is_an_error_and_the_session_goes_on() {
+    let state = TempDir::new().unwrap();
+    // A history directory that holds the old SQLite format: the reader
+    // refuses it.
+    std::fs::create_dir(state.path().join("history")).unwrap();
+    std::fs::write(state.path().join("history/history.sqlite"), b"").unwrap();
+    let mut session = Session::start(&state);
+    assert!(session.hello().features.history);
+    let (answer, _) = session.call("history.info", json!({}));
+    assert_eq!(answer["error"]["code"], -32004, "{answer}");
+    assert!(
+        answer["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("SQLite"),
+        "{answer}"
+    );
+    session.hello();
+    session.end();
+}
+
+#[test]
+fn a_request_of_the_longest_length_is_read() {
+    let state = TempDir::new().unwrap();
+    let mut session = Session::start(&state);
+    let request = |length: usize| {
+        let head = r#"{"jsonrpc":"2.0","id":1,"method":"unsubscribe","params":{"x":""#;
+        let tail = r#""}}"#;
+        // The newline is counted.
+        format!(
+            "{head}{}{tail}",
+            "x".repeat(length - head.len() - tail.len() - 1)
+        )
+    };
+    session.send(&request(64 << 10));
+    assert_eq!(session.line()["error"]["code"], -32000);
+    session.send(&request((64 << 10) + 1));
+    assert_eq!(session.line()["error"]["code"], -32003);
+    session.end();
+}
+
+#[test]
+fn a_reader_is_only_for_history() {
+    let output = Command::new(env!("CARGO_BIN_EXE_tmcore"))
+        .args(["--as-reader", "query"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let state = TempDir::new().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_tmcore"))
+        .args(["--as-reader", "query", "--at", "@1000", "--state-dir"])
+        .arg(state.path())
+        .output()
+        .unwrap();
+    // Nothing there: the status a server tells apart.
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
 }
 
 #[test]
