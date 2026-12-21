@@ -13,13 +13,14 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tm_schema::protocol::{
     AtParams, EventsParams, Features, Hello, HelloParams, Intervals, Limits, LiveParams,
@@ -52,9 +53,61 @@ pub struct Context {
     /// Whether a history directory exists to ask.
     pub history: bool,
     pub mode: Mode,
+    /// Whether live answers have secret-looking arguments masked.
+    pub redacted: bool,
     pub host_interval: Duration,
     pub interval: Duration,
+    /// Reader processes running now, for all connections.
+    pub readers: AtomicUsize,
+    /// The newest snapshot asked for, as JSON, and its number: made once
+    /// for every client that asks for it or is sent it.
+    pub snapshot_json: Mutex<Option<(u64, Shared)>>,
 }
+
+/// A snapshot as JSON, shared between the answers that carry it.
+pub type Shared = Arc<Box<RawValue>>;
+
+impl Context {
+    pub fn new(
+        live: Arc<Live>,
+        state_dir: Option<PathBuf>,
+        history: bool,
+        mode: Mode,
+        redacted: bool,
+        host_interval: Duration,
+        interval: Duration,
+    ) -> Self {
+        Self {
+            live,
+            state_dir,
+            history,
+            mode,
+            redacted,
+            host_interval,
+            interval,
+            readers: AtomicUsize::new(0),
+            snapshot_json: Mutex::new(None),
+        }
+    }
+
+    /// Snapshot `number` as JSON, made now unless it is the one made last.
+    fn snapshot_json(&self, number: u64, snapshot: &Snapshot) -> io::Result<Shared> {
+        let mut made = lock(&self.snapshot_json);
+        if let Some((made_number, json)) = made.as_ref()
+            && *made_number == number
+        {
+            return Ok(Arc::clone(json));
+        }
+        let text = serde_json::to_string(snapshot).map_err(io::Error::other)?;
+        let json = Arc::new(RawValue::from_string(text).map_err(io::Error::other)?);
+        *made = Some((number, Arc::clone(&json)));
+        Ok(json)
+    }
+}
+
+/// Most reader processes at once, for all connections together: each may
+/// take a gibibyte.
+pub const MAX_READERS: usize = 2;
 
 /// A connection's subscription: which kinds, and the newest of each that
 /// it has been sent. `None` while not subscribed.
@@ -78,14 +131,16 @@ type Output<W> = Mutex<Out<W>>;
 /// writing to it fails. Notifications are written by a thread of the
 /// connection's own; each message is written whole under one lock.
 ///
-/// `input_ended` is called as soon as no more requests will be read,
-/// before waiting for the thread of notifications, which may be held
-/// up by a client that does not read.
+/// `hang_up` is called as soon as no more requests will be read, before
+/// waiting for the thread of notifications, which may be held up by a
+/// client that does not read; and when a notice cannot be written, so
+/// that the requests are not waited for either. It is to end the
+/// connection: once, or more than once.
 pub fn serve(
     context: &Context,
     input: impl Read,
     output: impl Write + Send,
-    input_ended: impl FnOnce(),
+    hang_up: impl Fn() + Sync,
 ) -> io::Result<()> {
     let output = Mutex::new(Out {
         writer: output,
@@ -94,10 +149,14 @@ pub fn serve(
     let subscription = Mutex::new(Subscription::default());
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
-        scope.spawn(|| notify(context, &subscription, &output, &done));
+        scope.spawn(|| {
+            if notify(context, &subscription, &output, &done).is_err() {
+                hang_up();
+            }
+        });
         let served = requests(context, input, &output, &subscription);
         done.store(true, Ordering::Relaxed);
-        input_ended();
+        hang_up();
         served
     })
 }
@@ -173,7 +232,16 @@ fn requests(
                 hello |= name == method::HELLO;
                 write_result(output, &id, &result)?;
             }
-            Answer::Snapshot(found) => write_result(output, &id, &found)?,
+            Answer::Snapshot(found) => {
+                let found = match found {
+                    Some((number, snapshot)) => Some(SnapshotResult {
+                        number,
+                        snapshot: context.snapshot_json(number, &snapshot)?,
+                    }),
+                    None => None,
+                };
+                write_result(output, &id, &found)?
+            }
             Answer::Host(samples) => write_result(output, &id, &samples)?,
             Answer::Reader(args) => read_history(context, output, &id, &args)?,
             Answer::Error(code, message) => write_error(output, &id, code, &message)?,
@@ -186,7 +254,7 @@ enum Answer {
     Value(Value),
     /// What to subscribe to; nothing for `unsubscribe`.
     Subscribe(SubscribeParams),
-    Snapshot(Option<SnapshotResult>),
+    Snapshot(Option<(u64, Arc<Snapshot>)>),
     Host(HostSamplesResult),
     /// The arguments of a reader process, whose output is the answer.
     Reader(Vec<String>),
@@ -197,7 +265,7 @@ enum Answer {
 struct SnapshotResult {
     number: u64,
     #[serde(serialize_with = "shared")]
-    snapshot: Arc<Snapshot>,
+    snapshot: Shared,
 }
 
 #[derive(Serialize)]
@@ -261,13 +329,7 @@ fn answer(context: &Context, name: &str, params: Value) -> Answer {
         method::LIVE_SNAPSHOT => match parse::<LiveParams>(params) {
             Ok(LiveParams { after, wait_ms }) => {
                 let (_, snapshots) = context.live.wait_after(u64::MAX, after, millis(wait_ms));
-                Answer::Snapshot(
-                    snapshots
-                        .items
-                        .into_iter()
-                        .last()
-                        .map(|(number, snapshot)| SnapshotResult { number, snapshot }),
-                )
+                Answer::Snapshot(snapshots.items.into_iter().last())
             }
             Err(answer) => answer,
         },
@@ -328,6 +390,7 @@ fn hello_result(context: &Context) -> Hello {
             live: true,
             subscribe: true,
             history: context.history,
+            redacted: context.redacted,
             actions: false,
         },
         intervals: Intervals {
@@ -463,26 +526,35 @@ fn write_message(output: &Output<impl Write>, message: &impl Serialize) -> io::R
             "an answer was cut short; nothing more is written",
         ));
     }
-    let mut buffered = io::BufWriter::with_capacity(64 << 10, &mut output.writer);
-    serde_json::to_writer(&mut buffered, message).map_err(|error| match error.io_error_kind() {
-        Some(kind) => io::Error::new(kind, error),
-        None => io::Error::other(error),
-    })?;
-    buffered.write_all(b"\n")?;
-    buffered.flush()?;
-    drop(buffered);
-    output.writer.flush()
+    let written = (|| {
+        let mut buffered = io::BufWriter::with_capacity(64 << 10, &mut output.writer);
+        serde_json::to_writer(&mut buffered, message).map_err(|error| {
+            match error.io_error_kind() {
+                Some(kind) => io::Error::new(kind, error),
+                None => io::Error::other(error),
+            }
+        })?;
+        buffered.write_all(b"\n")?;
+        buffered.flush()?;
+        drop(buffered);
+        output.writer.flush()
+    })();
+    // Part of the message may have gone: whatever came after it would
+    // not be read as it was meant.
+    if written.is_err() {
+        output.broken = true;
+    }
+    written
 }
 
-/// Sends a subscriber what is new, until the connection is done. A
-/// failed write ends the connection's notices; the requests loop finds
-/// the same failure on its next write.
+/// Sends a subscriber what is new, until the connection is done or a
+/// write fails.
 fn notify(
     context: &Context,
     subscription: &Mutex<Subscription>,
     output: &Output<impl Write>,
     done: &AtomicBool,
-) {
+) -> io::Result<()> {
     #[derive(Serialize)]
     struct HostNotice {
         number: u64,
@@ -495,7 +567,7 @@ fn notify(
         number: u64,
         missed: u64,
         #[serde(serialize_with = "shared")]
-        snapshot: Arc<Snapshot>,
+        snapshot: Shared,
     }
     while !done.load(Ordering::Relaxed) {
         let now = *lock(subscription);
@@ -525,19 +597,20 @@ fn notify(
         if current.snapshots.is_some() {
             let mut missed = snapshots.missed;
             for (number, snapshot) in snapshots.items {
-                let notice = SnapshotNotice {
-                    number,
-                    missed: std::mem::take(&mut missed),
-                    snapshot,
-                };
-                sent = sent.and_then(|()| write_notice(output, method::LIVE_SNAPSHOT, &notice));
+                sent = sent.and_then(|()| {
+                    let notice = SnapshotNotice {
+                        number,
+                        missed: std::mem::take(&mut missed),
+                        snapshot: context.snapshot_json(number, &snapshot)?,
+                    };
+                    write_notice(output, method::LIVE_SNAPSHOT, &notice)
+                });
                 current.snapshots = Some(number);
             }
         }
-        if sent.is_err() {
-            return;
-        }
+        sent?;
     }
+    Ok(())
 }
 
 /// The first argument of a reader process: what `main` knows it by.
@@ -569,6 +642,18 @@ fn read_history(
     if let Some(dir) = &context.state_dir {
         command.arg("--state-dir").arg(dir);
     }
+    if context.readers.fetch_add(1, Ordering::AcqRel) >= MAX_READERS {
+        context.readers.fetch_sub(1, Ordering::AcqRel);
+        let message =
+            "as many questions about history are being answered as can be at once; ask again";
+        return write_error(output, id, code::FAILED, message);
+    }
+    let answered = run_reader(command, output, id);
+    context.readers.fetch_sub(1, Ordering::AcqRel);
+    answered
+}
+
+fn run_reader(mut command: Command, output: &Output<impl Write>, id: &Value) -> io::Result<()> {
     let spawned = command
         .env_clear()
         .stdin(Stdio::null())

@@ -92,6 +92,9 @@ pub struct Features {
     pub subscribe: bool,
     /// The `history.*` methods: a history directory exists to ask.
     pub history: bool,
+    /// Live answers have secret-looking command-line arguments masked
+    /// (`--no-redact` turns it off). History is as it was recorded.
+    pub redacted: bool,
     /// Actions (kill, renice, unit control). None before version 1 of the
     /// project; reserved so that a client can ask.
     pub actions: bool,

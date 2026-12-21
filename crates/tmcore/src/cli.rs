@@ -15,8 +15,9 @@ Commands:
              with --protocol, of the protocol's parameters and results
   query      Print one snapshot as JSON: of now, or from history with --at
   run        Sample this machine continuously and record its history
-  stdio      Speak the protocol on standard input and output, sampling
-             in this process for as long as it runs (for ssh)
+  stdio      Speak the protocol on standard input and output (for ssh):
+             passed on to a running recorder's socket, else sampling in
+             this process for as long as it runs
   events     Print recorded events (OOM kills, high pressure) as JSON
   history    Print what the recorded history holds, as JSON
 
@@ -47,6 +48,9 @@ Options for run:
                             shortened again once it uses under half
   --jsonl                   Also print one snapshot per line
   --no-store                Do not record history (needs --jsonl)
+  --no-socket               Do not serve local clients on tmcore.sock
+                            in $RUNTIME_DIRECTORY, else in
+                            $XDG_RUNTIME_DIR/tm
   --no-redact               Do not mask secret-looking command-line
                             arguments, on output or in the history
   --state-dir <DIR>         Where the history is kept
@@ -65,7 +69,10 @@ Options for run:
                             times as much at 10 where it was measured
 
 Options for stdio: --interval, --host-interval, --cpu-budget and
---no-redact as for run, and --state-dir for the history it answers from
+--no-redact as for run, and --state-dir for the history it answers from.
+Passed on to a recorder, they do not apply, except that a session that
+masks command lines (without --no-redact) is passed only to a recorder
+that does too
 
 Options for events:
   --since <WHEN>        Oldest event wanted (default: all that are kept)
@@ -129,6 +136,8 @@ pub struct RunArgs {
     pub cpu_budget_permille: u64,
     pub redact: bool,
     pub jsonl: bool,
+    /// Serve local clients on a Unix socket (not with `stdio`).
+    pub socket: bool,
     /// `None` with `--no-store`.
     pub store: Option<StoreArgs>,
 }
@@ -236,6 +245,7 @@ fn run(mut parser: lexopt::Parser, stdio: bool) -> Result<Command, lexopt::Error
     let mut host_interval = None;
     let mut cpu_budget_permille = 10;
     let (mut redact, mut jsonl, mut no_store) = (true, false, false);
+    let mut socket = true;
     let mut store = StoreArgs::default();
     let mut store_option = None;
     while let Some(arg) = parser.next()? {
@@ -252,7 +262,7 @@ fn run(mut parser: lexopt::Parser, stdio: bool) -> Result<Command, lexopt::Error
                 );
             }
         }
-        if stdio && matches!(arg, Long("jsonl" | "no-store")) {
+        if stdio && matches!(arg, Long("jsonl" | "no-store" | "no-socket")) {
             return Err(arg.unexpected());
         }
         match arg {
@@ -276,6 +286,7 @@ fn run(mut parser: lexopt::Parser, stdio: bool) -> Result<Command, lexopt::Error
             }
             Long("jsonl") => jsonl = true,
             Long("no-store") => no_store = true,
+            Long("no-socket") => socket = false,
             Long("no-redact") => redact = false,
             Long("state-dir") => store.state_dir = Some(PathBuf::from(parser.value()?)),
             Long("keep-full-hours") => {
@@ -313,6 +324,7 @@ fn run(mut parser: lexopt::Parser, stdio: bool) -> Result<Command, lexopt::Error
             cpu_budget_permille,
             redact,
             jsonl: false,
+            socket: false,
             store: Some(store),
         }));
     }
@@ -332,6 +344,7 @@ fn run(mut parser: lexopt::Parser, stdio: bool) -> Result<Command, lexopt::Error
         cpu_budget_permille,
         redact,
         jsonl,
+        socket,
         store,
     }))
 }
@@ -501,6 +514,7 @@ mod tests {
                 cpu_budget_permille: 10,
                 redact: true,
                 jsonl: false,
+                socket: true,
                 store: Some(StoreArgs::default()),
             }
         );
@@ -528,7 +542,9 @@ mod tests {
             "2",
             "--cpu-budget",
             "0.5",
+            "--no-socket",
         ]);
+        assert!(!args.socket);
         assert_eq!(args.cpu_budget_permille, 5);
 
         assert_eq!(args.interval, Duration::from_secs(2));
@@ -571,6 +587,7 @@ mod tests {
             &["stdio", "--write-every", "10"],
             &["stdio", "--jsonl"],
             &["stdio", "--no-store"],
+            &["stdio", "--no-socket"],
             &["stdio", "--interval", "1", "--host-interval", "2"],
         ] {
             assert!(parse_args(args).is_err(), "{args:?} should be rejected");

@@ -12,7 +12,8 @@
 # It runs only while that user has a session, unless lingering is on
 # (loginctl enable-linger). History goes to ~/.local/state/tm/history
 # (or $XDG_STATE_HOME/tm/history), where `tmcore query --at`, `tmcore
-# events` and `tmcore history` look for it.
+# events` and `tmcore history` look for it. Local clients, and `tmcore
+# stdio` over ssh, are served on $XDG_RUNTIME_DIR/tm/tmcore.sock.
 
 [Unit]
 Description=Task manager core: collector and history recorder
@@ -26,6 +27,10 @@ Restart=on-failure
 # refused or already in use (3), is not mended by starting again.
 RestartPreventExitStatus=2 3
 RestartSec=10
+# Where the socket goes ($RUNTIME_DIRECTORY): $XDG_RUNTIME_DIR/tm, which
+# the recorder refuses unless nobody else may enter it.
+RuntimeDirectory=tm
+RuntimeDirectoryMode=0700
 
 # Stay out of the way of the work being observed.
 Nice=10
@@ -54,8 +59,8 @@ MemoryDenyWriteExecute=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 RestrictNamespaces=yes
-# It listens on nothing and connects to nothing. Its one pair of local
-# sockets is how a stop signal wakes it.
+# It listens on its Unix socket alone and connects to nothing; a pair of
+# local sockets is how a stop signal wakes it.
 RestrictAddressFamilies=AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service

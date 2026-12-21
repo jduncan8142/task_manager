@@ -9,13 +9,22 @@ Schema. Decisions behind it: [ADR 0008](adr/0008-protocol.md).
 JSON-RPC 2.0, one message per line (newline-delimited JSON), UTF-8. The
 same on every transport:
 
+- The recorder's Unix socket: `$RUNTIME_DIRECTORY/tmcore.sock`, else
+  `$XDG_RUNTIME_DIR/tm/tmcore.sock`, in a directory only its user may
+  enter, mode 0600. Only the recorder's own user and root are served.
+  At most 16 clients at once; one more is sent error `-32004` and
+  closed. A client that does not read what it is sent for 10 seconds
+  loses its session. ([ADR 0009](adr/0009-socket.md))
 - `tmcore stdio`: standard input and output. Over ssh this is
-  `ssh host tmcore stdio`. It samples in its own process for as long as
-  the session lasts and answers history questions from the history
-  directory if there is one. Its first snapshot comes a second after it
-  starts, and `hello` waits up to three seconds for it. (Once the recorder serves a socket, `stdio`
-  will pass the session on to it.)
-- The recorder's Unix socket (next change).
+  `ssh host tmcore stdio`. If a recorder serves
+  `$XDG_RUNTIME_DIR/tm/tmcore.sock`, the session is passed on to it,
+  with its history; `stdio` says `hello` to it first, and does not pass
+  the session on to a recorder that is full, or that does not mask
+  command lines (`features.redacted`) when `stdio` does. Otherwise `stdio` samples in its
+  own process for as long as the session lasts and answers history
+  questions from the history directory if there is one; its first
+  snapshot comes a second after it starts, and `hello` waits up to three
+  seconds for it.
 
 A request line is at most 64 KiB, newline included; a longer one is
 answered with error `-32003` and the session is ended. Responses and
@@ -80,7 +89,8 @@ notification of a new subscription comes before the answer to
 History questions are answered to the second. They are answered by a
 reader process of their own (the server's own binary, which limits
 itself to 1 GiB of address space and 60 seconds, given no environment),
-whose output is passed on as the result: a history the server has none
+whose output is passed on as the result; at most two run at once for
+all clients, and a third question is answered `-32004`. A history the server has none
 of is `-32002`, and so is a time nothing was recorded around. Answers
 from history carry the redaction the recorder applied when it recorded
 them. If the reader fails partway through its answer, the session is
@@ -100,7 +110,7 @@ command line does, on standard error).
 | -32001 | No protocol version in common |
 | -32002 | No history, or nothing recorded at that time |
 | -32003 | Request line too long (the session ends) |
-| -32004 | The server could not answer (a reader that failed) |
+| -32004 | The server could not answer: a reader that failed, two readers already running, or (on connecting, with a null id) too many clients |
 
 ## Trust
 

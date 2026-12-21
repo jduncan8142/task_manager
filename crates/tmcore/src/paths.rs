@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Where the history lives.
+//! Where the history and the socket live.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -36,9 +36,77 @@ pub fn history_dir(
     Ok(state.join("history"))
 }
 
+/// The recorder's socket: `tmcore.sock` in the first of
+/// `$RUNTIME_DIRECTORY` (set by systemd for a unit with
+/// `RuntimeDirectory=`) and `$XDG_RUNTIME_DIR/tm`. `None` when neither is
+/// set to an absolute path: there is no runtime directory to put it in.
+pub fn socket_path(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    socket_in(&env, true)
+}
+
+/// Where a client looks for the recorder's socket:
+/// `$XDG_RUNTIME_DIR/tm/tmcore.sock`. `$RUNTIME_DIRECTORY` is the unit's
+/// own, and is not looked at: a session started from another unit, or
+/// one whose environment an ssh client may set, is not to be sent to
+/// another socket by it. The user unit puts the socket in the same place.
+pub fn client_socket_path(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    socket_in(&env, false)
+}
+
+fn socket_in(env: &impl Fn(&str) -> Option<OsString>, unit: bool) -> Option<PathBuf> {
+    let absolute = |value: OsString| {
+        let value = PathBuf::from(value);
+        value.is_absolute().then_some(value)
+    };
+    let dir = env("RUNTIME_DIRECTORY")
+        .filter(|_| unit)
+        .and_then(|dirs| {
+            let first = dirs.to_str()?.split(':').next()?.to_owned();
+            absolute(first.into())
+        })
+        .or_else(|| {
+            env("XDG_RUNTIME_DIR")
+                .and_then(absolute)
+                .map(|dir| dir.join("tm"))
+        })?;
+    Some(dir.join("tmcore.sock"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_socket_is_in_the_runtime_directory() {
+        let socket = |env: &[(&str, &str)]| {
+            socket_path(|name| {
+                env.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(value))
+            })
+        };
+        assert_eq!(
+            socket(&[
+                ("RUNTIME_DIRECTORY", "/run/tm:/run/x"),
+                ("XDG_RUNTIME_DIR", "/run/user/1")
+            ]),
+            Some("/run/tm/tmcore.sock".into())
+        );
+        assert_eq!(
+            socket(&[("XDG_RUNTIME_DIR", "/run/user/1")]),
+            Some("/run/user/1/tm/tmcore.sock".into())
+        );
+        assert_eq!(socket(&[("XDG_RUNTIME_DIR", "run")]), None);
+        assert_eq!(socket(&[]), None);
+        assert_eq!(
+            client_socket_path(|name| match name {
+                "RUNTIME_DIRECTORY" => Some("/run/elsewhere".into()),
+                "XDG_RUNTIME_DIR" => Some("/run/user/1".into()),
+                _ => None,
+            }),
+            Some("/run/user/1/tm/tmcore.sock".into())
+        );
+    }
 
     fn resolve(explicit: Option<&str>, env: &[(&str, &str)]) -> Result<PathBuf, String> {
         history_dir(explicit.map(Path::new), |name| {
