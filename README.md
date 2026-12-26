@@ -4,7 +4,7 @@ A Linux task manager that is easy to read at a glance and deep enough for real
 troubleshooting, with GUI, CLI/TUI and AI (MCP) front ends for local and remote
 systems.
 
-**Status: early development.** The core can sample a machine, print what it sees as JSON, record history and answer what the machine looked like at a past time. There is no remote access or front end yet, and the history format may still change.
+**Status: early development.** The core can sample a machine, print what it sees as JSON, record history and answer what the machine looked like at a past time. `tm` shows this machine and others over ssh in a terminal. The history format may still change.
 
 ## Design in one paragraph
 
@@ -34,8 +34,34 @@ come from `scripts/build-release.sh`, which needs zig and
 
 ## Use
 
-So far there is only the core, which samples the machine it runs on and
-records its history. After building, the binary is `target/release/tmcore`:
+### In a terminal: `tm`
+
+```sh
+tm overview                          # how this machine is doing
+tm top --by memory                   # what uses the most
+tm ps firefox                        # processes by name or command line
+tm cgroups                           # services, sessions, containers
+tm overview --at 14:05               # as it was then, if it was recorded
+tm events --since "1d ago"           # OOM kills and pressure spikes
+tm overview --host web --host nas    # other machines, over ssh
+tm hosts --check                     # which hosts are known and answer
+```
+
+`tm` asks the recorder (`tmcore run`) if one runs, and otherwise starts
+`tmcore` for the moment: the one beside it, or on `PATH`. A host is
+reached with your own `ssh`, by key: with tmcore on it, `ssh host tmcore
+stdio` is asked, and without, a read-only script reads `/proc` and leaves
+nothing behind (no history then). Hosts that `--all` stands for are
+listed in `~/.config/tm/hosts`, one a line. `--json` prints a line of
+JSON for each host. The exit status is 1 if a host could not be asked.
+
+CPU% is of the whole machine, with the CPUs' worth beside it where that
+is more than one, and `!` for a process that uses all of one CPU.
+
+### The core: `tmcore`
+
+The core samples the machine it runs on and records its history. After
+building, the binary is `target/release/tmcore`:
 
 ```sh
 tmcore=target/release/tmcore

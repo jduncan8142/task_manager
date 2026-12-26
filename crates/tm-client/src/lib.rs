@@ -14,7 +14,9 @@
 //! escapes them when it shows them.
 
 pub mod check;
+pub mod hosts;
 pub mod probe;
+pub mod session;
 pub mod ssh_config;
 
 use std::collections::VecDeque;
@@ -267,7 +269,9 @@ struct Conn {
     input: BufReader<Box<dyn Read + Send>>,
     output: Option<Box<dyn Write + Send>>,
     child: Option<Child>,
-    /// The end of what ssh wrote on its standard error, and the thread
+    /// What the child is called in errors.
+    program: &'static str,
+    /// The end of what it wrote on its standard error, and the thread
     /// that reads it.
     stderr: Option<Arc<Mutex<Vec<u8>>>>,
     stderr_reader: Option<thread::JoinHandle<()>>,
@@ -307,28 +311,49 @@ impl Client {
             Target::Ssh(host) => {
                 // A `Target::Ssh` made without `Target::ssh`.
                 Target::ssh(host)?;
-                let mut child = Command::new(ssh)
+                let mut command = Command::new(ssh);
+                command
                     .args(SSH_OPTIONS)
                     .arg("--")
                     .arg(host)
-                    .args(["tmcore", "stdio"])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()?;
-                let pipes = (child.stdout.take(), child.stdin.take(), child.stderr.take());
-                let (Some(input), Some(output), Some(stderr)) = pipes else {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::Io(io::Error::other("ssh started without pipes")));
-                };
-                let (said, reader) = keep_the_end(stderr);
-                let mut conn = Conn::new(Box::new(input), Box::new(output), Some(child));
-                conn.stderr = Some(said);
-                conn.stderr_reader = reader;
-                Self::begin(conn)
+                    .args(["tmcore", "stdio"]);
+                Self::run(command, "ssh")
             }
         }
+    }
+
+    /// A session with a `tmcore stdio` started on this machine, which
+    /// passes it on to a recorder or samples for as long as it lasts.
+    pub fn start(tmcore: &Path) -> Result<Self, Error> {
+        let mut command = Command::new(tmcore);
+        command.arg("stdio");
+        Self::run(command, "tmcore")
+    }
+
+    /// A session with the program `command` runs, called `name` in errors.
+    fn run(mut command: Command, name: &'static str) -> Result<Self, Error> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("{name} did not start: {error}"))
+            })?;
+        let pipes = (child.stdout.take(), child.stdin.take(), child.stderr.take());
+        let (Some(input), Some(output), Some(stderr)) = pipes else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Io(io::Error::other(format!(
+                "{name} started without pipes"
+            ))));
+        };
+        let (said, reader) = keep_the_end(stderr);
+        let mut conn = Conn::new(Box::new(input), Box::new(output), Some(child));
+        conn.program = name;
+        conn.stderr = Some(said);
+        conn.stderr_reader = reader;
+        Self::begin(conn)
     }
 
     /// A session over any pair of streams; `child`, if given, is ended
@@ -492,6 +517,7 @@ impl Conn {
             input: BufReader::with_capacity(64 << 10, input),
             output: Some(output),
             child,
+            program: "ssh",
             stderr: None,
             stderr_reader: None,
             next_id: 1,
@@ -510,9 +536,10 @@ impl Conn {
         result
     }
 
-    /// The end of the session, with what ssh said, if it said anything.
+    /// The end of the session, with what ssh (or the tmcore started here)
+    /// said, if it said anything.
     fn ended(&mut self) -> Error {
-        // ssh is ending: what it said last may still be on its way. Up to
+        // It is ending: what it said last may still be on its way. Up to
         // two seconds for its standard error to close.
         if let Some(reader) = self.stderr_reader.take() {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -532,7 +559,11 @@ impl Conn {
             })
             .filter(|said| !said.is_empty());
         let message = match said {
-            Some(said) => format!("the session ended; ssh said: {}", quoted(&said)),
+            Some(said) => format!(
+                "the session ended; {} said: {}",
+                self.program,
+                quoted(&said)
+            ),
             None => "the server ended the session".to_owned(),
         };
         Error::Io(io::Error::new(io::ErrorKind::UnexpectedEof, message))

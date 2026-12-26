@@ -20,3 +20,4 @@ Each record states the context, the decision, and what follows from it.
 | [0010](0010-client.md) | `tm-client` | Accepted (2026-12-21) |
 | [0011](0011-agentless-probe.md) | The agentless probe | Accepted (2026-12-21) |
 | [0012](0012-builds.md) | Builds for musl and aarch64 | Accepted (2026-12-21) |
+| [0013](0013-tm-command-line.md) | `tm`, the command line | Accepted (2026-12-26) |

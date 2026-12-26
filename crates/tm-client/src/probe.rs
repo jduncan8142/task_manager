@@ -63,9 +63,14 @@ pub fn live_snapshot(host: &str, ssh: &Path) -> Result<Snapshot, Error> {
             .ok_or_else(|| Error::Invalid("no snapshot yet".into()))
     });
     match from_tmcore {
-        Err(Error::Io(error)) if tmcore_missing(&error.to_string()) => snapshot(host, ssh),
+        Err(error) if without_tmcore(&error) => snapshot(host, ssh),
         answered => answered,
     }
+}
+
+/// Whether connecting failed because the host has no `tmcore`.
+pub(crate) fn without_tmcore(error: &Error) -> bool {
+    matches!(error, Error::Io(error) if tmcore_missing(&error.to_string()))
 }
 
 /// Whether the shell on the host said it has no `tmcore`.

@@ -67,6 +67,8 @@
 
 mod history;
 pub mod protocol;
+pub mod text;
+pub mod when;
 
 pub use history::{
     ByteStat, HistoryPoint, Resolution, Rollup, RollupCgroup, RollupPressure, RollupProcess, Stat,

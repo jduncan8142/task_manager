@@ -117,7 +117,8 @@ Then:
   - [ ] Tests of a client of another user being refused, of the write timeout, and of the cap of two reader processes
 - [x] Subscribe/stream (`subscribe`, and `live.*` with `after`/`wait_ms`)
 - [x] `tm-client`: local, SSH, host registry from `~/.ssh/config` (ADR 0010; `examples/query.rs`)
-  - [ ] Reconnect and multi-host fan-out (with the front ends, phase 4); the project's own host list
+  - [x] Multi-host fan-out and the project's own host list (ADR 0013)
+  - [ ] Reconnect (with the TUI, phase 4)
 - [x] Agentless probe script + parsing (ADR 0011: `tm_client::probe`, a POSIX script read by `sh -s` over ssh, parsed into the collectors)
   - [ ] Tier 2, a static binary copied to the host's cache directory (PLAN.md section 5)
 - [x] musl + aarch64 builds (ADR 0012: `scripts/build-release.sh`, zig for C and the cross links; x86_64 musl is static-pie; tests pass on x86_64 musl, aarch64 builds answer under qemu)
@@ -134,16 +135,18 @@ Then:
   - Still to weigh, what another user can do with it. A pin matches names that any user of the machine can give a process or a unit, so how many things one pin can match has to be bounded, or they have to be summed into one entry; otherwise it is one more way to make rollups large (the box in the hardening step above). A process that any user names like a pinned app is recorded as that app: a false record of when it ran, and if matches are summed, its usage added to the real app's. Whether a pin matches other users' processes at all is to be decided. The patterns should be globs, or something else with a bounded cost, since they are tried against every process at every sample
   - The GUI mockups, which are not in the repository, assume totals per app (CPU, memory, threads, disk, network), and figures per device as well, for any minute of the week
 - [x] Bound and validate snapshots read from another host (sizes, counts, `schema_version`, 128 MiB line cap): `tm_client::check`, ADR 0010
-  - [ ] Control characters: passed on as they come, as in local snapshots, for front ends to escape when they show them (the author's reading; not yet put to the maintainer)
+  - [x] Control characters: passed on as they come, as in local snapshots, for front ends to escape when they show them (the author's reading, told to the maintainer 2026-12-21); `tm` escapes them with what tmcore uses (`tm_schema::text`)
   - [ ] Events read through a map in `tm-schema`: a large unknown field costs a reader more than its bytes (ADR 0010)
-- [ ] Every sink re-applies redaction to data it did not collect
+- [ ] Every sink re-applies redaction to data it did not collect (`tm` does, through `tm-client`'s sessions, ADR 0013; export and MCP to come)
 
 ## Phase 4 — CLI/TUI
 
 Carried from phase 3 (open boxes under its heading): the rest of the hardening step, back-off on system pressure and the stretched interval, CPU under 0.5% of a core, `below`'s footprint, socket tests (another user, write timeout, reader cap), reconnect and fan-out (here, with the front ends), what a summary keeps for each app, control characters and events read through a map, redaction in every sink, the flaky size-limit test, fuzz targets. Per-caller filtering, tier 2 of the probe, aarch64 hardware and static-pie, and signed builds wait for the phases they name.
 
-- [ ] `tm` subcommands: overview, top, ps, cgroups, history, hosts
-- [ ] ratatui TUI: live, time scrub, host switch
+- [x] `tm` subcommands: overview, top, ps, cgroups, events, history, hosts (ADR 0013); several hosts at once, tm's own host list, a tmcore started when no recorder runs, command lines masked again
+- [ ] `history.series`: the host's figures over a period in one answer, for a timeline to scrub along
+- [ ] ratatui TUI: live, time scrub, host switch, reconnect
+- [ ] Exit check: live, time scrub and several hosts in a terminal
 
 ## Phase 5 — Analysis + MCP
 - [ ] `tm-analyze`: PSI-first triage with evidence
