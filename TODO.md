@@ -61,6 +61,8 @@ Closed 2026-12-05, by the author's reading of the maintainer's answer on the ope
 
 ## Phase 3 — API + remote
 
+Closed 2026-12-26: the exit criterion was met on 2026-12-21 (docs/spikes/phase3-exit.md), and the maintainer chose to close the phase and carry its open boxes. They stay below, where their context is, and are taken up alongside phase 4 or in the phase each one names.
+
 Hardening first, ahead of the socket work (the maintainer, 2026-12-05). These are the boxes phase 2 left open:
 - [ ] Hardening step
   - [x] Settle four things (the maintainer, 2026-12-19; ADR 0005: carry on, tighten `Store::record`, cheap caps, queries outside the recorder). Three are in the boxes below: whether `tmcore run` carries on after a failed sample or write; what `Store::record` accepts (collectors, the reason it repeats); and what another user of the machine can still make the history lose, which has a box of its own. The fourth is new: where history queries are answered, since reading back a record at the limit takes more memory than the unit's ceiling leaves beside a recorder at its peak
@@ -137,6 +139,9 @@ Then:
 - [ ] Every sink re-applies redaction to data it did not collect
 
 ## Phase 4 — CLI/TUI
+
+Carried from phase 3 (open boxes under its heading): the rest of the hardening step, back-off on system pressure and the stretched interval, CPU under 0.5% of a core, `below`'s footprint, socket tests (another user, write timeout, reader cap), reconnect and fan-out (here, with the front ends), what a summary keeps for each app, control characters and events read through a map, redaction in every sink, the flaky size-limit test, fuzz targets. Per-caller filtering, tier 2 of the probe, aarch64 hardware and static-pie, and signed builds wait for the phases they name.
+
 - [ ] `tm` subcommands: overview, top, ps, cgroups, history, hosts
 - [ ] ratatui TUI: live, time scrub, host switch
 
