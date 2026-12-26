@@ -387,8 +387,24 @@ pub fn order_of_cgroups(a: &Group, b: &Group, by: By) -> Ordering {
         By::Memory => largest(a.memory, b.memory),
         _ => Ordering::Equal,
     }
-    // By its parts, so that `/a/b` comes before `/a-b`.
-    .then_with(|| a.path.split('/').cmp(b.path.split('/')))
+    .then_with(|| by_parts(&a.path, &b.path))
+}
+
+/// Paths by their parts, so that `/a/b` comes before `/a-b`: as if `/`
+/// came before every other character. What they have in common is passed
+/// over in blocks, as a host may send many that differ at the end.
+fn by_parts(a: &str, b: &str) -> Ordering {
+    const BLOCK: usize = 64;
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let same = (a.chunks(BLOCK).zip(b.chunks(BLOCK)))
+        .take_while(|(a, b)| a == b)
+        .count()
+        * BLOCK;
+    fn rest(path: &[u8], from: usize) -> impl Iterator<Item = (bool, u8)> {
+        let rest = path.get(from..).unwrap_or_default();
+        rest.iter().map(|byte| (*byte != b'/', *byte))
+    }
+    rest(a, same).cmp(rest(b, same))
 }
 
 /// An event in words: its kind and what it is about.
@@ -418,6 +434,21 @@ pub fn event_words(event: &Event) -> (&'static str, String) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn paths_are_in_order_of_their_parts() {
+        let long = "/x".repeat(100);
+        let mut paths = ["/a-b", "/a/b", "/a", "/", "/a/b/c", "/a/b-c", "/b"].map(String::from);
+        for path in &mut paths {
+            path.insert_str(0, &long);
+        }
+        let mut by_split = paths.clone();
+        by_split.sort_by(|a, b| a.split('/').cmp(b.split('/')));
+        paths.sort_by(|a, b| by_parts(a, b));
+        assert_eq!(paths, by_split);
+        assert_eq!(by_parts(&long, &long), Ordering::Equal);
+        assert_eq!(by_parts(&"/".repeat(64), &"/".repeat(128)), Ordering::Less);
+    }
 
     /// A quiet machine of four CPUs with 8 GiB.
     pub(crate) fn moment() -> Moment {

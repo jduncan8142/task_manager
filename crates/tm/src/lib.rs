@@ -3,9 +3,10 @@
 //! process.
 //!
 //! Everything it shows comes from a monitored host and is untrusted: text
-//! is escaped where it is put into a table ([`format::clean`]) or a JSON
-//! answer ([`tm_schema::text::TerminalSafe`]), and nowhere is it printed
-//! without either.
+//! is escaped where it is put into a table or on the screen of the live
+//! view ([`format::clean`]) or into a JSON answer
+//! ([`tm_schema::text::TerminalSafe`]), and nowhere is it printed without
+//! either.
 
 pub mod args;
 pub mod clock;

@@ -311,7 +311,7 @@ impl Session {
 /// none answers, or the one that does has no room.
 fn local(ways: &Ways, reach: &Reach) -> Result<(Reached, Via), Error> {
     let refused = match &ways.socket {
-        Some(socket) => match Client::connect(&Target::Local(socket.clone())) {
+        Some(socket) => match Client::connect_via(&Target::Local(socket.clone()), reach) {
             Ok(client) => return Ok((Reached::Client(Box::new(client)), Via::Recorder)),
             Err(error @ Error::Io(_)) | Err(error @ Error::Remote { .. }) => Some(error),
             Err(error) => return Err(error),

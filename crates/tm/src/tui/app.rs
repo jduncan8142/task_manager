@@ -10,13 +10,29 @@ use tm_client::hosts::Host;
 use tm_client::session::Via;
 use tm_schema::{Event, HostSample};
 
-use super::worker::{News, Period, Timeline, Watch};
+use super::worker::{GLANCE_EVERY, News, PROBE_GLANCE_EVERY, Period, Timeline, Watch};
 use crate::clock::Clock;
 use crate::format::clean;
 use crate::view::{self, By, Group, Moment, Proc, Waiting};
 
-/// Host samples kept: those of the shortest span, at one a second.
-const SAMPLES: usize = 300;
+/// Host samples kept, at one a second: twice those of the shortest span,
+/// so that a graph of it that ends a little ago is as fine.
+const SAMPLES: usize = 600;
+/// A host watched live that says nothing for so long does not answer. One
+/// read by the probe takes a while for each reading, and to be reached.
+const SILENCE: Duration = Duration::from_secs(10);
+const PROBE_SILENCE: Duration = Duration::from_secs(45);
+/// A question about the past that takes longer is no longer covered up
+/// with the answer before.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// A session that has not answered for so long is given up. The history's
+/// reader has a minute for a question.
+const GIVE_UP: Duration = Duration::from_secs(90);
+/// The least that the clocks of a host and of this machine differ by for
+/// that to be minded: less is the age of what the host said. And the most:
+/// more is not a clock.
+const CLOCKS_DIFFER_MS: u64 = 10_000;
+const CLOCKS_AT_MOST_MS: u64 = 10 * 365 * 86_400_000;
 /// How often a timeline is asked for again while the host is live: a
 /// minute's summary is written once a minute.
 const REFRESH: Duration = Duration::from_secs(60);
@@ -102,6 +118,16 @@ pub enum Link {
     Down { why: String, again: Instant },
 }
 
+/// Whether what a host last said is how it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// It has not said anything yet since it was last reached.
+    Reaching,
+    Live,
+    /// It cannot be reached, or has stopped answering.
+    Lost,
+}
+
 /// An answer to a question, or why there is none.
 type Found<T> = Result<Box<T>, String>;
 
@@ -113,12 +139,30 @@ pub struct Seat {
     pub open: bool,
     pub link: Link,
     pub now: Option<Box<Moment>>,
+    /// When this session last said how the host is; `None` before it has.
+    heard: Option<Instant>,
+    /// When the question about the time shown was asked, or the session
+    /// last given up.
+    since: Instant,
+    /// How far the host's clock is ahead of the one here.
+    ahead_ms: i64,
     pub samples: VecDeque<Sample>,
     /// The time asked about last that was answered.
     pub then: Option<(u64, Found<Moment>)>,
     pub past: Option<(Period, Found<Timeline>)>,
     /// The timeline asked for last, and when.
     asked: Option<(Period, Instant)>,
+}
+
+/// How far a clock that shows `there_ms` is ahead of one that shows
+/// `here_ms`; 0 if that is not to be minded, or cannot be.
+fn ahead(there_ms: u64, here_ms: u64) -> i64 {
+    let differ = there_ms.abs_diff(here_ms);
+    if !(CLOCKS_DIFFER_MS..CLOCKS_AT_MOST_MS).contains(&differ) {
+        return 0;
+    }
+    let differ = i64::try_from(differ).unwrap_or(0);
+    if there_ms > here_ms { differ } else { -differ }
 }
 
 /// The host's own figures at one moment, for the graph.
@@ -153,8 +197,20 @@ impl From<&Moment> for Sample {
 }
 
 impl Seat {
-    fn sampled(&mut self, new: impl IntoIterator<Item = Sample>) {
+    /// How long it may say nothing while it is looked at each `every`.
+    fn silence(&self, every: Option<Duration>) -> Duration {
+        let probed = matches!(self.link, Link::Up { via, .. } if via == Via::Agentless);
+        match (every, probed) {
+            (None, false) => SILENCE,
+            (None, true) => PROBE_SILENCE,
+            (Some(every), false) => every + SILENCE,
+            (Some(_), true) => PROBE_GLANCE_EVERY + PROBE_SILENCE,
+        }
+    }
+
+    fn sampled(&mut self, now_ms: u64, new: impl IntoIterator<Item = Sample>) {
         for sample in new {
+            self.ahead_ms = ahead(sample.at_ms, now_ms);
             // The clock there may have been set back.
             if (self.samples.back()).is_some_and(|last| sample.at_ms <= last.at_ms) {
                 self.samples.clear();
@@ -202,6 +258,11 @@ pub struct App {
     pub top: usize,
     /// Lines the list had on the screen last.
     pub room: usize,
+    /// The places in the moment of what the list shows, in its order: kept
+    /// from one drawing to the next, as a moment may have many.
+    order: Option<Vec<usize>>,
+    /// What was wrong with tm's own list of hosts.
+    pub list_error: Option<String>,
     pub over: Over,
     pub quit: bool,
     asks: Vec<Ask>,
@@ -219,6 +280,9 @@ impl App {
                 open: index < open.max(1),
                 link: Link::Idle,
                 now: None,
+                heard: None,
+                since: Instant::now(),
+                ahead_ms: 0,
                 samples: VecDeque::new(),
                 then: None,
                 past: None,
@@ -239,6 +303,8 @@ impl App {
             picked: None,
             top: 0,
             room: 10,
+            order: None,
+            list_error: None,
             over: Over::Nothing,
             quit: false,
             asks: Vec::new(),
@@ -271,14 +337,47 @@ impl App {
         SPANS[self.span]
     }
 
+    /// The time it is on the host shown.
+    fn now_ms(&self) -> u64 {
+        self.clock
+            .now_ms()
+            .saturating_add_signed(self.seat().ahead_ms)
+    }
+
+    /// Whether the host shown does not answer, now or about the past.
+    pub fn lost(&self) -> bool {
+        let slow = self.waiting() && self.seat().since.elapsed() >= PATIENCE;
+        self.at_ms.is_none() && self.standing(self.current) == Standing::Lost
+            || matches!(self.seat().link, Link::Down { .. })
+            || matches!(self.seat().link, Link::Up { .. }) && slow
+    }
+
+    pub fn standing(&self, index: usize) -> Standing {
+        let seat = &self.seats[index];
+        let every = match index == self.current && self.at_ms.is_none() {
+            true => None,
+            false => Some(GLANCE_EVERY),
+        };
+        match (&seat.link, seat.heard) {
+            (Link::Down { .. }, _) => Standing::Lost,
+            (Link::Up { .. }, Some(heard)) if heard.elapsed() < seat.silence(every) => {
+                Standing::Live
+            }
+            (Link::Up { .. }, Some(_)) => Standing::Lost,
+            _ => Standing::Reaching,
+        }
+    }
+
     /// The moment shown: the newest, or that of the time asked for. While
-    /// the answer is on its way, the one before it.
+    /// the answer is on its way, and not for long, the one before it.
     pub fn moment(&self) -> Result<Option<&Moment>, &str> {
         let seat = self.seat();
         if self.at_ms.is_none() {
             return Ok(seat.now.as_deref());
         }
+        let soon = matches!(seat.link, Link::Up { .. }) && seat.since.elapsed() < PATIENCE;
         match &seat.then {
+            _ if self.waiting() && !soon => Ok(None),
             Some((_, Ok(moment))) => Ok(Some(moment)),
             Some((_, Err(why))) => Err(why),
             None => Ok(seat.now.as_deref()),
@@ -295,7 +394,7 @@ impl App {
     pub fn period(&self) -> Period {
         let until_ms = match self.at_ms {
             Some(_) => self.end_ms,
-            None => self.clock.now_ms(),
+            None => self.now_ms(),
         };
         Period {
             since_ms: until_ms.saturating_sub(self.span().ms),
@@ -308,9 +407,12 @@ impl App {
         let Some((_, Ok(past))) = &self.seat().past else {
             return Vec::new();
         };
+        let Ok(events) = &past.events else {
+            return Vec::new();
+        };
         let Period { since_ms, until_ms } = self.period();
         let filter = self.filter.to_lowercase();
-        past.events
+        events
             .iter()
             .rev()
             .filter(|event| (since_ms..=until_ms).contains(&event.at_ms))
@@ -321,62 +423,111 @@ impl App {
             .collect()
     }
 
-    /// The processes of the moment, sorted, that pass the filter.
+    /// The processes on the screen: sorted, those that pass the filter.
     pub fn processes(&self) -> Vec<&Proc> {
-        let Ok(Some(moment)) = self.moment() else {
-            return Vec::new();
-        };
-        let filter = self.filter.to_lowercase();
-        let mut found: Vec<&Proc> = moment
-            .processes
-            .iter()
-            .filter(|process| filter.is_empty() || process.matches(&filter))
-            .collect();
-        found.sort_by(|a, b| view::order_of_processes(a, b, self.by));
-        found
+        match self.moment() {
+            Ok(Some(moment)) => self.on_screen(&moment.processes),
+            _ => Vec::new(),
+        }
     }
 
+    /// The cgroups on the screen, the same.
     pub fn cgroups(&self) -> Vec<&Group> {
+        match self.moment() {
+            Ok(Some(moment)) => self.on_screen(&moment.cgroups),
+            _ => Vec::new(),
+        }
+    }
+
+    fn on_screen<'a, T>(&self, all: &'a [T]) -> Vec<&'a T> {
+        let order = self.order.as_deref().unwrap_or_default();
+        (order.iter().skip(self.top).take(self.room))
+            .filter_map(|at| all.get(*at))
+            .collect()
+    }
+
+    /// The order of the list.
+    fn arranged(&self) -> Vec<usize> {
         let Ok(Some(moment)) = self.moment() else {
             return Vec::new();
         };
         let filter = self.filter.to_lowercase();
-        let mut found: Vec<&Group> = moment
-            .cgroups
-            .iter()
-            .filter(|group| group.path.to_lowercase().contains(&filter))
-            .collect();
-        found.sort_by(|a, b| view::order_of_cgroups(a, b, self.by));
-        found
-    }
-
-    /// What the lines of the list stand for, in their order. Events stand
-    /// for nothing that could be picked.
-    fn keys(&self) -> Vec<Key> {
+        let (processes, cgroups) = (&moment.processes, &moment.cgroups);
         match self.list {
-            List::Processes => self
-                .processes()
-                .iter()
-                .map(|process| Key::Process(process.pid, process.start_ticks))
-                .collect(),
-            List::Cgroups => self
-                .cgroups()
-                .iter()
-                .map(|group| Key::Cgroup(group.path.clone()))
-                .collect(),
+            List::Processes => {
+                let mut order: Vec<usize> = (0..processes.len())
+                    .filter(|at| filter.is_empty() || processes[*at].matches(&filter))
+                    .collect();
+                order.sort_by(|a, b| {
+                    view::order_of_processes(&processes[*a], &processes[*b], self.by)
+                });
+                order
+            }
+            List::Cgroups => {
+                let mut order: Vec<usize> = (0..cgroups.len())
+                    .filter(|at| {
+                        filter.is_empty() || cgroups[*at].path.to_lowercase().contains(&filter)
+                    })
+                    .collect();
+                order.sort_by(|a, b| view::order_of_cgroups(&cgroups[*a], &cgroups[*b], self.by));
+                order
+            }
             List::Events => Vec::new(),
         }
     }
 
+    /// What the line at `place` of the list stands for. Events stand for
+    /// nothing that could be picked.
+    fn key_of(&self, place: usize) -> Option<Key> {
+        let at = *self.order.as_ref()?.get(place)?;
+        let moment = self.moment().ok()??;
+        match self.list {
+            List::Processes => {
+                let process = moment.processes.get(at)?;
+                Some(Key::Process(process.pid, process.start_ticks))
+            }
+            List::Cgroups => Some(Key::Cgroup(moment.cgroups.get(at)?.path.clone())),
+            List::Events => None,
+        }
+    }
+
+    /// Where the line picked is in the list.
+    fn place(&self) -> Option<usize> {
+        let picked = self.picked.as_ref()?;
+        let moment = self.moment().ok()??;
+        self.order.as_ref()?.iter().position(|at| match picked {
+            Key::Process(pid, start_ticks) => (moment.processes.get(*at))
+                .is_some_and(|found| (found.pid, found.start_ticks) == (*pid, *start_ticks)),
+            Key::Cgroup(path) => (moment.cgroups.get(*at)).is_some_and(|found| found.path == *path),
+        })
+    }
+
+    /// Puts the list in order, if anything has changed, and returns how
+    /// long it is.
+    fn arrange(&mut self) -> usize {
+        if self.order.is_none() {
+            self.order = Some(self.arranged());
+        }
+        self.order.as_ref().map_or(0, Vec::len)
+    }
+
     /// Takes news of a host.
     pub fn news(&mut self, index: usize, news: News) {
+        let now_ms = self.clock.now_ms();
         let Some(seat) = self.seats.get_mut(index) else {
             return;
         };
+        if index == self.current && !matches!(news, News::Samples(_) | News::Past { .. }) {
+            self.order = None;
+        }
         match news {
-            News::Reaching => seat.link = Link::Reaching,
+            News::Reaching => {
+                seat.link = Link::Reaching;
+                seat.heard = None;
+            }
             News::Reached { via, history } => {
                 seat.link = Link::Up { via, history };
+                seat.since = Instant::now();
                 // It may be a history that was not there before.
                 seat.asked = None;
             }
@@ -395,11 +546,16 @@ impl App {
                         ..
                     }
                 ) {
-                    seat.sampled([Sample::from(&*moment)]);
+                    seat.sampled(now_ms, [Sample::from(&*moment)]);
                 }
                 seat.now = Some(moment);
+                seat.heard = Some(Instant::now());
             }
-            News::Samples(samples) => seat.sampled(samples.iter().map(Sample::from)),
+            News::Samples(samples) => {
+                seat.sampled(now_ms, samples.iter().map(Sample::from));
+                // The status is of a snapshot: without one it is not known.
+                seat.heard = seat.heard.map(|_| Instant::now());
+            }
             News::Then { at_ms, found } => seat.then = Some((at_ms, found)),
             News::Past { period, found } => seat.past = Some((period, found)),
         }
@@ -408,6 +564,7 @@ impl App {
     /// Asks for the timeline again when it is old or of another period.
     /// Called now and then.
     pub fn tick(&mut self) {
+        self.give_up();
         let mut period = self.period();
         // Live, the same steps each time: to the minute.
         if self.at_ms.is_none() {
@@ -433,10 +590,44 @@ impl App {
         }
     }
 
+    /// Ends a session that has stopped answering, to begin another.
+    fn give_up(&mut self) {
+        let waiting = self.waiting();
+        for (index, seat) in self.seats.iter_mut().enumerate() {
+            if !matches!(seat.link, Link::Up { .. }) {
+                continue;
+            }
+            let shown = index == self.current;
+            let silent = match (shown, self.at_ms) {
+                (true, Some(_)) if !waiting => continue,
+                (true, Some(_)) => seat.since,
+                _ => seat.heard.unwrap_or(seat.since).max(seat.since),
+            };
+            let every = if shown {
+                Duration::ZERO
+            } else {
+                PROBE_GLANCE_EVERY
+            };
+            if silent.elapsed() >= GIVE_UP + every {
+                seat.since = Instant::now();
+                self.asks.push(Ask::Retry(index));
+            }
+        }
+    }
+
     /// Watches the current host as the time shown wants it.
     fn watch(&mut self) {
         let index = self.current;
-        self.seats[index].open = true;
+        self.order = None;
+        let at_ms = self.at_ms;
+        let seat = &mut self.seats[index];
+        seat.open = true;
+        seat.since = Instant::now();
+        match at_ms {
+            // What it was like when it was last watched is not how it is.
+            None if seat.heard.is_some_and(|heard| heard.elapsed() >= SILENCE) => seat.heard = None,
+            _ => {}
+        }
         match self.at_ms {
             None => self.asks.push(Ask::Watch(index, Watch::Live)),
             Some(at_ms) => {
@@ -454,13 +645,16 @@ impl App {
         self.current = index;
         self.picked = None;
         self.top = 0;
+        // Of another visit to the past.
+        let at_ms = self.at_ms;
+        self.seats[index].then.take_if(|(of, _)| Some(*of) != at_ms);
         self.watch();
         self.tick();
     }
 
     /// Shows the past at `at_ms`, moving the graph if it is not on it.
     fn go_to(&mut self, at_ms: u64) {
-        let now_ms = self.clock.now_ms();
+        let now_ms = self.now_ms();
         let at_ms = at_ms.min(now_ms);
         if self.at_ms.is_none() {
             self.end_ms = now_ms;
@@ -485,7 +679,7 @@ impl App {
         if self.at_ms.take().is_some() {
             // What was asked for was of the past.
             for seat in &mut self.seats {
-                seat.asked = None;
+                (seat.asked, seat.then) = (None, None);
             }
             self.watch();
             self.tick();
@@ -495,14 +689,14 @@ impl App {
     /// Moves in time by `steps` of the span.
     fn move_by(&mut self, steps: i64) {
         let step_ms = self.span().step_ms;
-        let from_ms = self.at_ms.unwrap_or_else(|| self.clock.now_ms());
+        let from_ms = self.at_ms.unwrap_or_else(|| self.now_ms());
         let by_ms = step_ms.saturating_mul(steps.unsigned_abs());
         if steps < 0 {
             // To whole steps, so that keys come back to where they were.
             self.go_to(from_ms.saturating_sub(by_ms).next_multiple_of(step_ms));
         } else if self.at_ms.is_some() {
             let to_ms = from_ms.saturating_add(by_ms) / step_ms * step_ms;
-            if to_ms >= self.clock.now_ms() {
+            if to_ms >= self.now_ms() {
                 self.go_live();
             } else {
                 self.go_to(to_ms);
@@ -516,7 +710,7 @@ impl App {
             if let Some(at_ms) = self.at_ms {
                 // Around the time shown, as far as there is time.
                 let half = self.span().ms / 2;
-                self.end_ms = at_ms.saturating_add(half).min(self.clock.now_ms());
+                self.end_ms = at_ms.saturating_add(half).min(self.now_ms());
             }
             self.tick();
         }
@@ -524,6 +718,7 @@ impl App {
 
     fn show_list(&mut self, list: List) {
         if self.list != list {
+            self.order = None;
             self.list = list;
             self.picked = None;
             self.top = 0;
@@ -540,30 +735,22 @@ impl App {
             self.top = self.top.saturating_add_signed(by).min(most);
             return;
         }
-        let keys = self.keys();
-        let at = self
-            .picked
-            .as_ref()
-            .and_then(|picked| keys.iter().position(|key| key == picked));
-        let to = match at {
+        let length = self.arrange();
+        let to = match self.place() {
             Some(at) => at.saturating_add_signed(by),
             None => self.top,
         };
-        self.picked = keys.get(to.min(keys.len().saturating_sub(1))).cloned();
-        self.follow(&keys);
+        self.picked = self.key_of(to.min(length.saturating_sub(1)));
+        self.follow(length);
     }
 
     /// Keeps the line picked on the screen, and the screen within the list.
-    fn follow(&mut self, keys: &[Key]) {
+    fn follow(&mut self, length: usize) {
         let room = self.room.max(1);
-        if let Some(at) = self
-            .picked
-            .as_ref()
-            .and_then(|picked| keys.iter().position(|key| key == picked))
-        {
+        if let Some(at) = self.place() {
             self.top = self.top.clamp((at + 1).saturating_sub(room), at);
         }
-        self.top = self.top.min(keys.len().saturating_sub(room));
+        self.top = self.top.min(length.saturating_sub(room));
     }
 
     /// Before each drawing: `room` is how many lines of the list fit.
@@ -572,8 +759,8 @@ impl App {
         if self.list == List::Events {
             self.top = self.top.min(self.events().len().saturating_sub(room));
         } else {
-            let keys = self.keys();
-            self.follow(&keys);
+            let length = self.arrange();
+            self.follow(length);
         }
     }
 
@@ -585,6 +772,7 @@ impl App {
         };
         let at = orders.iter().position(|by| *by == self.by).unwrap_or(0);
         self.by = orders[(at + 1) % orders.len()];
+        self.order = None;
         self.top = 0;
     }
 
@@ -624,7 +812,10 @@ impl App {
             KeyCode::Char('p') => {
                 self.show_host((self.current + self.seats.len() - 1) % self.seats.len());
             }
-            KeyCode::Char('r') => self.asks.push(Ask::Retry(self.current)),
+            KeyCode::Char('r') if self.lost() => {
+                self.seats[self.current].since = Instant::now();
+                self.asks.push(Ask::Retry(self.current));
+            }
             KeyCode::Char('t') => self.over = Over::Time(String::new(), None),
             KeyCode::Char('l') | KeyCode::End => self.go_live(),
             KeyCode::Left => self.move_by(-1),
@@ -654,6 +845,7 @@ impl App {
             KeyCode::Esc => {
                 if self.picked.take().is_none() {
                     self.filter.clear();
+                    self.order = None;
                 }
             }
             KeyCode::Up => self.pick(-1),
@@ -686,6 +878,7 @@ impl App {
             KeyCode::Esc => {}
             KeyCode::Enter => {
                 self.filter = typed;
+                self.order = None;
                 self.top = 0;
             }
             _ => {
@@ -752,6 +945,17 @@ pub(super) mod tests {
         app.news(index, News::Reached { via, history });
     }
 
+    /// The host's own figures at these times.
+    pub(crate) fn sampled(app: &mut App, times: impl Iterator<Item = u64>) {
+        let samples = times.map(|at_ms| Sample {
+            at_ms,
+            cpu: 0.1,
+            memory_available: 0,
+            pressure: Waiting::default(),
+        });
+        app.seats[0].sampled(NOW, samples);
+    }
+
     /// Four CPUs, and three processes of which one uses all of one.
     pub(crate) fn busy() -> Moment {
         let mut moment = moment();
@@ -767,6 +971,7 @@ pub(super) mod tests {
     pub(crate) fn press(app: &mut App, keys: &[KeyCode]) {
         for key in keys {
             app.key(KeyEvent::new(*key, KeyModifiers::NONE));
+            app.fit(app.room);
         }
     }
 
@@ -802,12 +1007,12 @@ pub(super) mod tests {
                     .collect(),
                 damaged_records: 0,
             },
-            events: vec![Event {
+            events: Ok(vec![Event {
                 at_ms: period.until_ms - 60_000,
                 kind: EventKind::OomKill {
                     cgroup: "/db.service".into(),
                 },
-            }],
+            }]),
         }
     }
 
@@ -864,6 +1069,89 @@ pub(super) mod tests {
         assert!(NOW - at_ms > app.span().ms);
         assert!(period.until_ms < NOW);
         assert!((period.since_ms..period.until_ms).contains(&at_ms));
+    }
+
+    fn ago(seconds: u64) -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_secs(seconds))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_host_is_live_only_while_it_says_how_it_is() {
+        let mut app = app(vec![Host::Local, ssh("web")]);
+        // Reached, which is not yet an answer.
+        assert_eq!(app.standing(0), Standing::Reaching);
+        app.news(0, News::Now(Box::new(busy())));
+        assert_eq!(app.standing(0), Standing::Live);
+        app.seats[0].heard = Some(ago(20));
+        assert_eq!(app.standing(0), Standing::Lost);
+        assert!(app.lost());
+        app.asks();
+        app.tick();
+        assert!(!app.asks().contains(&Ask::Retry(0)));
+        // Given up once, not at each look.
+        (app.seats[0].heard, app.seats[0].since) = (Some(ago(100)), ago(100));
+        app.tick();
+        assert!(app.asks().contains(&Ask::Retry(0)));
+        app.tick();
+        assert_eq!(app.asks(), []);
+        // By hand, only where there is something to try again.
+        press(&mut app, &[KeyCode::Char('r')]);
+        assert_eq!(app.asks(), [Ask::Retry(0)]);
+        app.news(0, News::Now(Box::new(busy())));
+        press(&mut app, &[KeyCode::Char('r')]);
+        assert_eq!(app.asks(), []);
+        // What it said before does not count once it is reached anew.
+        app.news(0, News::Reaching);
+        up(&mut app, 0);
+        assert_eq!(app.standing(0), Standing::Reaching);
+        // One that is only glanced at may be silent for longer.
+        up(&mut app, 1);
+        app.news(1, News::Now(Box::new(busy())));
+        app.seats[1].heard = Some(ago(20));
+        assert_eq!(app.standing(1), Standing::Live);
+    }
+
+    #[test]
+    fn what_another_visit_to_the_past_found_is_not_shown_again() {
+        let mut app = app(vec![Host::Local]);
+        app.news(0, News::Now(Box::new(busy())));
+        press(&mut app, &[KeyCode::Left]);
+        let at_ms = app.at_ms.unwrap();
+        let mut then = busy();
+        then.at_ms = at_ms;
+        let found = Ok(Box::new(then));
+        app.news(0, News::Then { at_ms, found });
+        press(&mut app, &[KeyCode::Char('l')]);
+        let why = "gone".into();
+        let retry = Duration::from_secs(1);
+        app.news(0, News::Down { why, retry });
+        press(&mut app, &[KeyCode::Char('[')]);
+        assert_eq!(app.moment(), Ok(None));
+        // While an answer may come, what was there covers for it; not long.
+        up(&mut app, 0);
+        assert!(app.moment().unwrap().is_some());
+        app.seats[0].since = ago(20);
+        assert_eq!(app.moment(), Ok(None));
+        assert!(app.lost());
+    }
+
+    #[test]
+    fn now_is_what_the_clock_of_the_host_says() {
+        let mut app = app(vec![Host::Local]);
+        let mut said = |at_ms| {
+            sampled(&mut app, [at_ms].into_iter());
+            let until_ms = app.period().until_ms;
+            app.tick();
+            until_ms
+        };
+        assert_eq!(said(NOW - 3000), NOW);
+        assert_eq!(said(NOW - 360_000), NOW - 360_000);
+        assert_eq!(said(NOW + 360_000), NOW + 360_000);
+        // No clock at all.
+        assert_eq!(said(0), NOW);
+        assert_eq!(said(u64::MAX), NOW);
     }
 
     #[test]
@@ -939,8 +1227,14 @@ pub(super) mod tests {
         let mut app = app(vec![Host::Local]);
         app.news(0, News::Now(Box::new(busy())));
         app.fit(2);
-        let order = |app: &App| app.processes().iter().map(|p| p.pid).collect::<Vec<_>>();
-        assert_eq!(order(&app), [20, 30, 10]);
+        let order = |app: &mut App| {
+            let (top, room) = (std::mem::take(&mut app.top), app.room);
+            app.room = 9;
+            let order: Vec<_> = app.processes().iter().map(|p| p.pid).collect();
+            (app.top, app.room) = (top, room);
+            order
+        };
+        assert_eq!(order(&mut app), [20, 30, 10]);
         press(&mut app, &[KeyCode::Down, KeyCode::Down]);
         assert_eq!(app.picked, Some(Key::Process(30, 1)));
         let mut next = busy();
@@ -948,7 +1242,7 @@ pub(super) mod tests {
         next.processes[2].memory = 0;
         app.news(0, News::Now(Box::new(next)));
         app.fit(2);
-        assert_eq!(order(&app), [20, 10, 30]);
+        assert_eq!(order(&mut app), [20, 10, 30]);
         assert_eq!(
             (app.picked.clone(), app.top),
             (Some(Key::Process(30, 1)), 1)
@@ -988,9 +1282,10 @@ pub(super) mod tests {
         app.tick();
         let period = app.period();
         let mut past = timeline(period, 60_000);
-        let mut older = past.events[0].clone();
+        let events = past.events.as_mut().unwrap();
+        let mut older = events[0].clone();
         older.at_ms -= 1000;
-        past.events.insert(0, older);
+        events.insert(0, older);
         app.news(
             0,
             News::Past {
@@ -1024,18 +1319,12 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn samples_are_kept_for_five_minutes_and_start_again_when_the_clock_steps_back() {
+    fn samples_are_kept_for_ten_minutes_and_start_again_when_the_clock_steps_back() {
         let mut app = app(vec![Host::Local]);
-        let sample = |at_ms| Sample {
-            at_ms,
-            cpu: 0.1,
-            memory_available: 0,
-            pressure: Waiting::default(),
-        };
-        app.seats[0].sampled((1..=400).map(|second| sample(second * 1000)));
+        sampled(&mut app, (1..=700).map(|second| second * 1000));
         assert_eq!(app.seats[0].samples.len(), SAMPLES);
         assert_eq!(app.seats[0].samples[0].at_ms, 101_000);
-        app.seats[0].sampled([sample(5000)]);
+        sampled(&mut app, [5000].into_iter());
         assert_eq!(app.seats[0].samples.len(), 1);
     }
 }

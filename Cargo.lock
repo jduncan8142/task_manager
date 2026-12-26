@@ -1296,6 +1296,8 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "signal-hook 0.4.6",
+ "tempfile",
  "tm-client",
  "tm-schema",
  "unicode-width",

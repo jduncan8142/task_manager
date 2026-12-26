@@ -123,12 +123,14 @@ const MOST: usize = 15;
 const DAY_MS: u64 = 86_400_000;
 
 pub fn parse(mut parser: lexopt::Parser, clock: &Clock) -> Result<Command, lexopt::Error> {
-    let name = match parser.next()? {
-        None => "live".to_owned(),
-        Some(Short('h') | Long("help")) => return Ok(Command::Help),
-        Some(Short('V') | Long("version")) => return Ok(Command::Version),
-        Some(Value(name)) => name.string()?,
-        Some(other) => return Err(other.unexpected()),
+    // Options without a command are those of the live view.
+    let options = parser.raw_args()?.peek().is_none_or(|first| {
+        let first = first.as_encoded_bytes();
+        first.len() > 1 && first[0] == b'-' && first != b"--"
+    });
+    let name = match options {
+        true => "live".to_owned(),
+        false => parser.value()?.string()?,
     };
     let known = [
         "live", "overview", "top", "ps", "cgroups", "events", "history", "hosts",
@@ -171,6 +173,7 @@ pub fn parse(mut parser: lexopt::Parser, clock: &Clock) -> Result<Command, lexop
             }
             Short('n') if list => most = Some(parser.value()?.parse::<usize>()?),
             Short('h') | Long("help") => return Ok(Command::Help),
+            Short('V') | Long("version") => return Ok(Command::Version),
             Value(value) if name == "ps" && pattern.is_none() => pattern = Some(value.string()?),
             other => return Err(other.unexpected()),
         }
@@ -318,5 +321,15 @@ mod tests {
         assert_eq!(parsed(&typed), live(&["web"], Some(NOW - 300_000)));
         assert_eq!(parsed(&["top", "--help"]), Ok(Command::Help));
         assert_eq!(parsed(&["-V"]), Ok(Command::Version));
+        // Options alone are those of the live view.
+        let Ok(Command::Live { whom, at_ms, .. }) = parsed(&["--host", "web", "--at", "5m ago"])
+        else {
+            panic!("not the live view");
+        };
+        assert_eq!(
+            (whom.hosts, at_ms),
+            (vec!["web".into()], Some(NOW - 300_000))
+        );
+        assert!(parsed(&["--json"]).is_err());
     }
 }

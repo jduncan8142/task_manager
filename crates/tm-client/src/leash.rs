@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The programs a session runs (ssh, tmcore), so that whoever waits for
-//! it can end them, which ends the session, from another thread.
+//! What a session talks through (ssh, a tmcore, a recorder's socket), so
+//! that whoever waits for it can end that, and with it the session, from
+//! another thread.
 
-use std::io;
+use std::io::{self, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
@@ -29,7 +32,8 @@ impl Reach {
     }
 }
 
-/// Holds the programs started with it, for as long as they run.
+/// Holds the programs started with it, for as long as they run, and the
+/// sockets, for as long as they are open.
 #[derive(Debug, Clone, Default)]
 pub struct Leash(Arc<Mutex<Held>>);
 
@@ -37,6 +41,20 @@ pub struct Leash(Arc<Mutex<Held>>);
 struct Held {
     ended: bool,
     children: Vec<Weak<Mutex<Program>>>,
+    sockets: Vec<Weak<UnixStream>>,
+}
+
+/// The end of a socket that is written to.
+pub(crate) struct Line(Arc<UnixStream>);
+
+impl Write for Line {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
 }
 
 /// A program, started as the leader of a process group of its own, so
@@ -66,13 +84,28 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Leash {
-    /// Ends every program held, and any that is started with it after.
+    /// Ends every program and socket held, and any that comes after.
     pub fn end(&self) {
         let mut held = lock(&self.0);
         held.ended = true;
         for child in held.children.drain(..).filter_map(|child| child.upgrade()) {
             lock(&child).kill();
         }
+        for socket in held.sockets.drain(..).filter_map(|held| held.upgrade()) {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Holds a socket for as long as what this returns is there.
+    pub(crate) fn hold_socket(&self, socket: UnixStream) -> Line {
+        let socket = Arc::new(socket);
+        let mut held = lock(&self.0);
+        if held.ended {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        held.sockets.retain(|socket| socket.strong_count() > 0);
+        held.sockets.push(Arc::downgrade(&socket));
+        Line(socket)
     }
 
     /// Starts a program, and returns it with its pipes beside it.
@@ -146,5 +179,21 @@ mod tests {
         // What is started with it from now on is ended at once.
         let (late, _) = leash.start(Command::new("sleep").arg("60")).unwrap();
         assert!(!late.end().unwrap().success());
+    }
+
+    #[test]
+    fn a_socket_that_is_waited_for_ends_too() {
+        let leash = Leash::default();
+        let (here, _there) = UnixStream::pair().unwrap();
+        let mut output = here.try_clone().unwrap();
+        let _line = leash.hold_socket(here);
+        let waiting = std::thread::spawn(move || output.read(&mut [0; 8]).unwrap());
+        leash.end();
+        assert_eq!(waiting.join().unwrap(), 0);
+        // And one that comes after.
+        let (late, _there) = UnixStream::pair().unwrap();
+        let mut output = late.try_clone().unwrap();
+        let _line = leash.hold_socket(late);
+        assert_eq!(output.read(&mut [0; 8]).unwrap(), 0);
     }
 }

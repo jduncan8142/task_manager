@@ -134,8 +134,15 @@ pub fn run(
 fn live(whom: &Whom, setup: &Setup, at_ms: Option<u64>, redact: bool) -> io::Result<tui::Start> {
     let mut hosts = chosen(whom, setup)?;
     let open = hosts.len().min(tm_client::session::AT_ONCE);
-    let others = [Host::Local].into_iter().chain(own_list(setup)?);
-    for host in others {
+    // If it was needed for what was asked for, that has failed already.
+    let (list, list_error) = match own_list(setup) {
+        Ok(list) => (list, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
+    for mut host in [Host::Local].into_iter().chain(list) {
+        if let Host::Ssh { agentless, .. } = &mut host {
+            *agentless |= whom.agentless;
+        }
         if !hosts.iter().any(|other| other.name() == host.name()) {
             hosts.push(host);
         }
@@ -145,6 +152,7 @@ fn live(whom: &Whom, setup: &Setup, at_ms: Option<u64>, redact: bool) -> io::Res
         open,
         at_ms,
         redact,
+        list_error,
     })
 }
 
@@ -996,5 +1004,46 @@ pub fn state(process: &Proc) -> &'static str {
         Some(ProcState::Dead) => "dead",
         Some(ProcState::Unknown) => "unknown",
         None => "-",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tm_client::session::Ways;
+
+    use super::*;
+    use crate::clock::Clock;
+
+    #[test]
+    fn the_live_view_can_switch_to_the_hosts_of_the_list() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let list = dir.path().join("hosts");
+        let setup = Setup {
+            ways: Ways::find(|_| None),
+            hosts: Some(list.clone()),
+            ssh_config: None,
+            clock: Clock::standing(0, jiff::tz::TimeZone::UTC),
+        };
+        std::fs::write(&list, "web\nnas agentless\n").unwrap();
+        let mut whom = Whom::default();
+        let start = live(&whom, &setup, None, true).unwrap();
+        let named: Vec<_> = start.hosts.iter().map(Host::name).collect();
+        assert_eq!((named, start.open), (vec!["local", "web", "nas"], 1));
+        // Asked for without tmcore, that is for all of them.
+        whom.agentless = true;
+        let start = live(&whom, &setup, None, true).unwrap();
+        let probed = |host: &Host| matches!(host, Host::Ssh { agentless, .. } if *agentless);
+        assert!(start.hosts[1..].iter().all(probed));
+        // A slip in the list is said, and this machine shown all the same.
+        std::fs::write(&list, "web agentles\n").unwrap();
+        let start = live(&whom, &setup, None, true).unwrap();
+        assert_eq!(start.hosts, [Host::Local]);
+        assert!(
+            start
+                .list_error
+                .is_some_and(|error| error.contains("line 1"))
+        );
+        whom.hosts = vec!["web".into()];
+        assert!(live(&whom, &setup, None, true).is_err());
     }
 }

@@ -19,9 +19,9 @@ use tm_client::hosts::Host;
 use tm_client::session::Via;
 use tm_schema::EventKind;
 
-use super::app::{App, Graph, Key, Link, List, Over, Seat};
+use super::app::{App, Graph, Key, Link, List, Over, Seat, Standing};
 use super::worker::Period;
-use crate::format::{bytes, clean, cpu, duration, number, percent, share};
+use crate::format::{bytes, clean, cpu, duration, number, percent, share, width};
 use crate::status::{self, Status};
 use crate::users::Users;
 use crate::view::{self, By, Group, Moment, Proc, Waiting};
@@ -94,10 +94,8 @@ fn header(frame: &mut Frame, app: &App, paint: &Paint, area: Rect) {
     let seat = app.seat();
     let moment = app.moment().ok().flatten();
     let mut first = Vec::new();
-    // What a host that is lost was like is not how it is.
-    let lost = app.at_ms.is_none() && matches!(seat.link, Link::Down { .. });
-    match moment.map(status::of) {
-        Some((status, _)) if !lost => {
+    match status_now(app) {
+        Some((status, _)) => {
             let style = paint.status(status);
             first.push(Span::styled(" ● ", style));
             first.push(Span::styled(
@@ -142,6 +140,7 @@ fn header(frame: &mut Frame, app: &App, paint: &Paint, area: Rect) {
         third = vec![
             Span::raw("CPU "),
             Span::styled(percent(moment.cpu), BOLD),
+            Span::raw(worth(moment)),
             Span::raw(format!("   Load {}   Memory ", load.join(" "))),
         ];
         match machine.filter(|machine| machine.memory_total > 0) {
@@ -170,12 +169,6 @@ fn header(frame: &mut Frame, app: &App, paint: &Paint, area: Rect) {
             false => known.join("  "),
         };
         fourth.push(Span::raw(format!("Pressure {known}")));
-        if moment.oom_kills > 0 {
-            fourth.push(Span::styled(
-                format!("   OOM kills in cgroups: {}", moment.oom_kills),
-                paint.fg(Color::Red),
-            ));
-        }
     }
     let indent = |mut spans: Vec<Span<'static>>| {
         spans.insert(0, Span::raw(" "));
@@ -201,6 +194,25 @@ fn header(frame: &mut Frame, app: &App, paint: &Paint, area: Rect) {
     frame.render_widget(Paragraph::new(time), right);
 }
 
+/// The status of the time shown and why, if that is known: what a host
+/// that does not answer was like is not how it is.
+fn status_now(app: &App) -> Option<(Status, Vec<String>)> {
+    if app.at_ms.is_none() && app.standing(app.current) != Standing::Live {
+        return None;
+    }
+    app.moment().ok().flatten().map(status::of)
+}
+
+/// How many CPUs' worth the host's use of them is, where that is more
+/// than one.
+fn worth(moment: &Moment) -> String {
+    let worth = moment.cpu * f64::from(moment.cpus().unwrap_or(0));
+    match worth > 1.0 {
+        true => format!(" ({} CPUs)", number(worth, 1)),
+        false => String::new(),
+    }
+}
+
 /// What does not change about the host, from the moment shown or else the
 /// newest.
 fn machine<'a>(seat: &'a Seat, moment: Option<&'a Moment>) -> Option<&'a view::Machine> {
@@ -221,26 +233,20 @@ fn time(app: &App, paint: &Paint) -> Line<'static> {
         } else if let Ok(Some(moment)) = app.moment()
             && moment.summary
         {
-            let window = duration(moment.window_ms.next_multiple_of(1000));
+            let window = duration(moment.window_ms.div_ceil(1000).saturating_mul(1000));
             spans.push(Span::raw(format!(" (mean of {window})")));
         }
     } else {
-        match &seat.link {
-            Link::Idle | Link::Reaching => spans.push(Span::styled("REACHING", BOLD)),
-            Link::Up { via, .. } => {
-                spans.push(Span::styled("LIVE", paint.fg(Color::Green).patch(BOLD)));
-                if *via == Via::Agentless {
-                    spans.push(Span::raw(" (no tmcore)"));
-                }
-            }
-            Link::Down { .. } => {
-                spans.push(Span::styled("NO ANSWER", paint.fg(Color::Red).patch(BOLD)));
-            }
-        }
+        let standing = app.standing(app.current);
+        spans.push(match standing {
+            Standing::Reaching => Span::styled("REACHING", BOLD),
+            Standing::Live => Span::styled("LIVE", paint.fg(Color::Green).patch(BOLD)),
+            Standing::Lost => Span::styled("NO ANSWER", paint.fg(Color::Red).patch(BOLD)),
+        });
         if let Some(now) = &seat.now {
-            let since = match seat.link {
-                Link::Down { .. } => " since",
-                _ => "",
+            let since = match standing {
+                Standing::Live => "",
+                _ => " since",
             };
             spans.push(Span::raw(format!("{since} {}", app.clock.show(now.at_ms))));
         }
@@ -256,12 +262,17 @@ fn trouble(app: &App) -> Option<String> {
         let why = why.trim_end_matches('.');
         return Some(format!("{why}. Next try in {left} s"));
     }
+    if app.lost() {
+        return Some("The host has stopped answering".into());
+    }
     app.moment().err().map(clean)
 }
 
 /// One line of the graph.
 struct Curve {
     name: &'static str,
+    /// What it is drawn with where there is no color to tell it by.
+    mark: Marker,
     color: Color,
     dim: bool,
     points: Vec<(u64, f64)>,
@@ -278,7 +289,10 @@ fn graph(frame: &mut Frame, app: &App, paint: &Paint, area: Rect) {
     let (what, top, labels) = match app.graph {
         Graph::Memory => {
             let total = total.unwrap_or(0);
-            let labels = [0, total / 2, total].map(bytes);
+            let labels = match total {
+                0 => [String::new(), String::new(), String::new()],
+                _ => [0, total / 2, total].map(bytes),
+            };
             ("Memory", (total as f64).max(1.0), labels)
         }
         Graph::Pressure => {
@@ -297,27 +311,35 @@ fn graph(frame: &mut Frame, app: &App, paint: &Paint, area: Rect) {
     if known && curves.len() > 1 {
         for curve in &curves {
             let style = curve_style(paint, curve);
-            title.push(Span::styled(format!("─ {} ", curve.name), style));
+            let mark = match (paint.color, curve.mark) {
+                (false, Marker::Custom(mark)) => mark,
+                _ => '─',
+            };
+            title.push(Span::styled(format!("{mark} {} ", curve.name), style));
         }
     }
     let span = Line::from(format!(" {} ", app.span().name)).alignment(Alignment::Right);
     let block = Block::bordered().title(Line::from(title)).title(span);
 
     let x_of = |at_ms: u64| (at_ms as f64 - period.since_ms as f64) / 1000.0;
-    let mut pieces: Vec<(Style, Vec<(f64, f64)>)> = Vec::new();
+    let mut pieces: Vec<(Style, Marker, Vec<_>)> = Vec::new();
     for curve in &curves {
         let style = curve_style(paint, curve);
+        let mark = match paint.color {
+            true => Marker::Braille,
+            false => curve.mark,
+        };
         // What was not recorded is a gap, not a line across it.
         for piece in curve.points.chunk_by(|a, b| b.0 - a.0 <= gap_ms) {
             let piece = piece.iter().map(|(at_ms, y)| (x_of(*at_ms), y.min(top)));
-            pieces.push((style, piece.collect()));
+            pieces.push((style, mark, piece.collect()));
         }
     }
     let cursor = app
         .at_ms
         .map(|at_ms| [(x_of(at_ms), 0.0), (x_of(at_ms), top)]);
     let kills: Vec<_> = match &seat.past {
-        Some((_, Ok(past))) => (past.events.iter())
+        Some((_, Ok(past))) => (past.events.iter().flatten())
             .filter(|event| matches!(event.kind, EventKind::OomKill { .. }))
             .map(|event| (x_of(event.at_ms), top))
             .collect(),
@@ -325,9 +347,9 @@ fn graph(frame: &mut Frame, app: &App, paint: &Paint, area: Rect) {
     };
     let mut datasets: Vec<Dataset> = pieces
         .iter()
-        .map(|(style, data)| {
+        .map(|(style, mark, data)| {
             Dataset::default()
-                .marker(Marker::Braille)
+                .marker(*mark)
                 .graph_type(GraphType::Line)
                 .style(*style)
                 .data(data)
@@ -337,7 +359,6 @@ fn graph(frame: &mut Frame, app: &App, paint: &Paint, area: Rect) {
         Dataset::default()
             .marker(Marker::Braille)
             .graph_type(GraphType::Line)
-            .style(paint.fg(Color::White))
             .data(data)
     }));
     datasets.push(
@@ -394,23 +415,25 @@ fn middle(area: Rect) -> Option<Rect> {
 /// points that are next to each other.
 fn curves(app: &App, period: &Period, total: u64) -> (Vec<Curve>, u64) {
     let seat = app.seat();
-    let curve = |name, color, dim| Curve {
+    let curve = |name, mark, color, dim| Curve {
         name,
+        mark,
         color,
         dim,
         points: Vec::new(),
     };
     let used = |available: u64| total.saturating_sub(available) as f64;
     let mut pressure = [
-        curve("CPU", Color::Cyan, false),
-        curve("memory", Color::Magenta, false),
-        curve("I/O", Color::Yellow, false),
+        curve("CPU", Marker::Braille, Color::Cyan, false),
+        curve("memory", Marker::Custom('+'), Color::Magenta, false),
+        curve("I/O", Marker::Custom('o'), Color::Yellow, false),
     ];
-    // Every second, where the samples reach back that far.
+    // Every second, where the samples reach back that far, or nearly.
     let oldest = seat.samples.front().map(|sample| sample.at_ms);
     let recent = app.span() == super::app::SPANS[0];
-    if recent && oldest.is_some_and(|oldest| app.at_ms.is_none() || oldest <= period.since_ms) {
-        let mut line = curve("", Color::Cyan, false);
+    let reached = period.since_ms.saturating_add(SAMPLE_GAP_MS);
+    if recent && oldest.is_some_and(|oldest| app.at_ms.is_none() || oldest <= reached) {
+        let mut line = curve("", Marker::Braille, Color::Cyan, false);
         for sample in &seat.samples {
             let at_ms = sample.at_ms;
             if !(period.since_ms..=period.until_ms).contains(&at_ms) {
@@ -438,8 +461,8 @@ fn curves(app: &App, period: &Period, total: u64) -> (Vec<Curve>, u64) {
         return (Vec::new(), 0);
     };
     let step_ms = past.series.step_ms;
-    let mut highest = curve("highest", Color::Cyan, true);
-    let mut mean = curve("mean", Color::Cyan, false);
+    let mut highest = curve("highest", Marker::Custom('·'), Color::Cyan, true);
+    let mut mean = curve("mean", Marker::Braille, Color::Cyan, false);
     for point in &past.series.points {
         // In the middle of what it covers.
         let at_ms = point.at_ms.saturating_add(step_ms / 2);
@@ -545,7 +568,10 @@ fn tabs(frame: &mut Frame, app: &App, paint: &Paint, area: Rect) {
                     By::Id => "PID",
                     By::Name => "name",
                 };
-                spans.push(Span::raw(format!("  by {by}")));
+                // A summary has no others.
+                let summary = matches!(app.moment(), Ok(Some(moment)) if moment.summary);
+                let which = if summary { "busiest, " } else { "" };
+                spans.push(Span::raw(format!("  {which}by {by}")));
             }
             if !app.filter.is_empty() {
                 let filter = format!("   Filter: {}", clean(&app.filter));
@@ -593,10 +619,9 @@ fn headings(columns: &[(&'static str, bool)]) -> Row<'static> {
 
 fn processes(frame: &mut Frame, app: &App, paint: &Paint, area: Rect) {
     let moment = app.moment().ok().flatten();
-    let all = app.processes();
     // What reads and writes gives way to the command.
     let wide = area.width >= 90;
-    let rows = shown(app, &all).iter().map(|process| {
+    let rows = app.processes().into_iter().map(|process| {
         let (share, beside) = cpu(process.cpu, moment.and_then(Moment::cpus));
         let mut cells = vec![
             right(process.pid.to_string()),
@@ -655,8 +680,7 @@ fn group_cpu(group: &Group, cpus: Option<u32>) -> (String, String) {
 
 fn cgroups(frame: &mut Frame, app: &App, _: &Paint, area: Rect) {
     let moment = app.moment().ok().flatten();
-    let all = app.cgroups();
-    let rows = shown(app, &all).iter().map(|group| {
+    let rows = app.cgroups().into_iter().map(|group| {
         let (share, beside) = group_cpu(group, moment.and_then(Moment::cpus));
         let Waiting { cpu, memory, io } = &group.pressure;
         let pressure = [cpu, memory, io].into_iter().flatten().copied();
@@ -688,6 +712,24 @@ fn cgroups(frame: &mut Frame, app: &App, _: &Paint, area: Rect) {
 
 fn events(frame: &mut Frame, app: &App, _: &Paint, area: Rect) {
     let all = app.events();
+    if all.is_empty() {
+        let why = match (&app.seat().past, &app.seat().link) {
+            (Some((_, Err(why))), _) => clean(why),
+            (_, Link::Up { history: false, .. }) => "No history is recorded there".into(),
+            (Some((_, Ok(past))), _) => match &past.events {
+                Err(why) => clean(why),
+                Ok(events) if !events.is_empty() && !app.filter.is_empty() => String::new(),
+                Ok(_) => "None were recorded in the time of the graph".into(),
+            },
+            (None, _) => "…".into(),
+        };
+        let below = Rect {
+            y: area.y + 1.min(area.height),
+            height: area.height.saturating_sub(1),
+            ..area
+        };
+        frame.render_widget(Paragraph::new(format!(" {why}")), below);
+    }
     let rows = shown(app, &all).iter().map(|event| {
         let (kind, place) = view::event_words(event);
         Row::new([app.clock.show(event.at_ms), kind.to_owned(), clean(&place)])
@@ -707,14 +749,23 @@ fn over(frame: &mut Frame, app: &App, paint: &Paint) {
         Over::Nothing | Over::Filter(_) | Over::Time(..) => {}
         Over::Help => panel(frame, " Help ", help()),
         Over::Reasons => {
-            let moment = app.moment().ok().flatten();
-            let (status, why) = moment.map_or((Status::Ok, Vec::new()), status::of);
-            let mut lines = vec![Line::from(match moment {
-                Some(_) => Span::styled(status.word(), paint.status(status).patch(BOLD)),
-                None => Span::raw("Not known"),
-            })];
-            lines.extend(why.into_iter().map(Line::from));
+            let mut lines = match status_now(app) {
+                Some((status, why)) => {
+                    let word = Span::styled(status.word(), paint.status(status).patch(BOLD));
+                    let why = why.into_iter().map(Line::from);
+                    [Line::from(word)].into_iter().chain(why).collect()
+                }
+                None => vec![Line::from("Not known")],
+            };
             lines.extend(trouble(app).map(Line::from));
+            if let Link::Up { via, .. } = app.seat().link {
+                lines.push(Line::from(match via {
+                    Via::Recorder => "Read from its recorder",
+                    Via::Started => "Read by a tmcore started for this, as no recorder answers",
+                    Via::Ssh => "Read over ssh, by tmcore there",
+                    Via::Agentless => "Read over ssh, without tmcore: no history",
+                }));
+            }
             panel(frame, " Status ", lines);
         }
         Over::Details => {
@@ -733,16 +784,20 @@ fn panel(frame: &mut Frame, title: &'static str, lines: Vec<Line<'static>>) {
     // As many as they take once they are folded.
     let height: usize = lines
         .iter()
-        .map(|line| line.width().div_ceil(inside).max(1))
+        .map(|line| folded(&line.to_string(), inside))
         .sum();
     let height = u16::try_from(height + 2).unwrap_or(u16::MAX);
     let area = area.centered(
         Constraint::Length(width),
         Constraint::Length(height.min(area.height)),
     );
-    let block = Block::bordered()
+    let mut block = Block::bordered()
         .title(Span::styled(title, BOLD))
         .padding(ratatui::widgets::Padding::horizontal(1));
+    if height > area.height {
+        // There is more than fits.
+        block = block.title_bottom(Line::from(" … ").alignment(Alignment::Right));
+    }
     frame.render_widget(Clear, area);
     let text = Paragraph::new(lines)
         .block(block)
@@ -750,27 +805,46 @@ fn panel(frame: &mut Frame, title: &'static str, lines: Vec<Line<'static>>) {
     frame.render_widget(text, area);
 }
 
+/// Lines that `text` takes when it is folded between words, and within
+/// those that are longer than a line.
+fn folded(text: &str, inside: usize) -> usize {
+    let (mut lines, mut used) = (1, 0);
+    for word in text.split_inclusive(' ') {
+        let (long, whole) = (width(word.trim_end()), width(word));
+        if used > 0 && used + long > inside {
+            lines += 1;
+            used = 0;
+        }
+        lines += long.saturating_sub(1) / inside;
+        used = match long > inside {
+            true => long % inside + (whole - long),
+            false => used + whole,
+        };
+    }
+    lines
+}
+
 fn help() -> Vec<Line<'static>> {
-    const KEYS: [(&str, &str); 17] = [
+    const KEYS: [(&str, &str); 14] = [
         ("← →", "one step back or forward in time; [ ] for ten"),
         ("t", "go to a time: 14:05, 2026-11-28 14:05, 10m ago"),
         ("l, End", "back to now"),
         ("+ -", "a shorter or longer time in the graph"),
         ("g", "next graph: CPU, memory, pressure, each CPU"),
-        ("", ""),
         ("h", "hosts; n and p for the next and the one before"),
         ("r", "try a host that does not answer again now"),
         (
             "i",
             "why the status is what it is, or the host does not answer",
         ),
-        ("", ""),
         ("Tab, 1 2 3", "processes, cgroups, events"),
         ("s", "next order of the list"),
         ("/", "show only what has this in it; Enter on none for all"),
-        ("↑ ↓ PgUp PgDn", "pick a line"),
-        ("Enter", "all there is about it; Esc to let go"),
-        ("", ""),
+        ("↑ ↓ PgUp PgDn", "pick a line; Home for the first"),
+        (
+            "Enter",
+            "all there is about it; Esc to let go, then of the filter",
+        ),
         ("q, Ctrl-C", "quit"),
     ];
     let mut lines: Vec<Line> = KEYS
@@ -814,7 +888,6 @@ fn details(app: &App, paint: &Paint) -> Option<Vec<Line<'static>>> {
             let process = (moment.processes.iter())
                 .find(|process| (process.pid, process.start_ticks) == (*pid, *start_ticks))?;
             say("Name", clean(&process.name));
-            say("Command", clean(&process.command()));
             say("PID", pid.to_string());
             if process.ppid > 0 {
                 let parent = moment.processes.iter().find(|p| p.pid == process.ppid);
@@ -831,6 +904,8 @@ fn details(app: &App, paint: &Paint) -> Option<Vec<Line<'static>>> {
             }
             say("Threads", or_dash(process.threads.map(|n| n.to_string())));
             say("Cgroup", or_dash(process.cgroup.as_deref().map(clean)));
+            // The last, as it may be longer than there is room.
+            say("Command", clean(&process.command()));
         }
         Key::Cgroup(path) => {
             let group = moment.cgroups.iter().find(|group| group.path == *path)?;
@@ -861,8 +936,8 @@ fn hosts(frame: &mut Frame, app: &App, paint: &Paint, at: usize) {
     let from = (at + 1).saturating_sub(room);
     let seats = app.seats.iter().enumerate().skip(from).take(room);
     let rows = seats.map(|(index, seat)| {
-        let lost = matches!(seat.link, Link::Down { .. });
-        let now = seat.now.as_deref().filter(|_| !lost);
+        let standing = app.standing(index);
+        let now = (seat.now.as_deref()).filter(|_| standing == Standing::Live);
         let word = match now.map(status::of) {
             Some((status, _)) => Span::styled(format!("● {}", status.word()), paint.status(status)),
             None => Span::raw("○ -"),
@@ -873,7 +948,10 @@ fn hosts(frame: &mut Frame, app: &App, paint: &Paint, at: usize) {
         let link = match &seat.link {
             Link::Idle => String::new(),
             Link::Reaching => "reaching".into(),
-            Link::Up { .. } => now.map_or_else(String::new, |now| app.clock.show(now.at_ms)),
+            Link::Up { .. } if standing == Standing::Reaching => "reaching".into(),
+            Link::Up { .. } => {
+                (seat.now.as_ref()).map_or_else(String::new, |now| app.clock.show(now.at_ms))
+            }
             Link::Down { why, .. } => why.clone(),
         };
         Row::new([
@@ -899,9 +977,14 @@ fn hosts(frame: &mut Frame, app: &App, paint: &Paint, at: usize) {
         ("MEM%", true),
         ("SEEN", false),
     ];
+    let mut block = Block::bordered().title(Span::styled(" Hosts ", BOLD));
+    if let Some(error) = &app.list_error {
+        let error = format!(" {} ", clean(error));
+        block = block.title_bottom(Span::styled(error, paint.fg(Color::Red)));
+    }
     let table = Table::new(rows, widths)
         .header(headings(&columns))
-        .block(Block::bordered().title(Span::styled(" Hosts ", BOLD)));
+        .block(block);
     frame.render_widget(Clear, area);
     frame.render_widget(table, area);
 }
@@ -914,7 +997,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyCode;
 
-    use super::super::app::tests::{NOW, app, busy, press, ssh, timeline};
+    use super::super::app::tests::{NOW, app, busy, press, sampled, ssh, timeline, up};
     use super::super::worker::News;
     use super::*;
 
@@ -983,10 +1066,10 @@ mod tests {
         app.news(0, News::Past { period, found });
         let past = screen(&mut app, 100, 24);
         has(&past, "PAST  22:13:00 (mean of 60 s)");
-        has(&past, "─ highest ─ mean");
+        has(&past, "· highest ─ mean");
         has(&past, "•");
-        // All but the time, the graph and what is up.
-        for line in (2..4).chain(12..24) {
+        // All but the time, the graph, what is up, and that these are the busiest.
+        for line in (2..4).chain(13..24) {
             assert_eq!(live[line], past[line]);
         }
         app.news(
@@ -1013,6 +1096,72 @@ mod tests {
         assert!(!lost.concat().contains('\u{1b}'));
         press(&mut app, &[KeyCode::Char('h')]);
         has(&screen(&mut app, 100, 24), "web");
+    }
+
+    #[test]
+    fn a_host_that_is_reached_again_has_no_status_before_it_says_so() {
+        let mut app = app(vec![Host::Local]);
+        app.news(0, News::Now(Box::new(busy())));
+        app.news(0, News::Reaching);
+        let shown = screen(&mut app, 100, 24);
+        assert!(shown[0].starts_with(" ○ -"), "{shown:?}");
+        has(&shown, "REACHING since 22:13:19");
+        up(&mut app, 0);
+        let shown = screen(&mut app, 100, 24);
+        assert!(shown[0].starts_with(" ○ -"), "{shown:?}");
+        press(&mut app, &[KeyCode::Char('i')]);
+        has(&screen(&mut app, 100, 24), "Not known");
+        press(&mut app, &[KeyCode::Esc, KeyCode::Char('h')]);
+        has(&screen(&mut app, 100, 24), "○ -");
+    }
+
+    #[test]
+    fn a_few_seconds_back_the_graph_is_as_fine_as_live() {
+        let mut app = app(vec![Host::Local]);
+        sampled(
+            &mut app,
+            (0..300).map(|second| NOW - 299_900 + second * 1000),
+        );
+        let points = |app: &App| curves(app, &app.period(), 0).0[0].points.len();
+        assert_eq!(points(&app), 300);
+        press(&mut app, &[KeyCode::Left]);
+        assert_eq!(points(&app), 300);
+    }
+
+    #[test]
+    fn help_fits_a_terminal_of_the_usual_size() {
+        let mut app = app(vec![Host::Local]);
+        press(&mut app, &[KeyCode::Char('?')]);
+        let help = screen(&mut app, 80, 24);
+        has(&help, "is an OOM kill.");
+        assert!(!help.concat().contains("… ┘"));
+        assert_eq!(folded("a bc d", 4), 2);
+        assert_eq!(folded(&"x".repeat(9), 4), 3);
+    }
+
+    #[test]
+    fn a_long_command_line_hides_nothing_else() {
+        let mut app = app(vec![Host::Local]);
+        let mut moment = busy();
+        moment.processes[1].cmdline = vec!["x".repeat(4096)];
+        app.news(0, News::Now(Box::new(moment)));
+        press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        let shown = screen(&mut app, 80, 24);
+        has(&shown, "Cgroup");
+        has(&shown, "all of one CPU");
+    }
+
+    #[test]
+    fn a_summary_of_all_time_is_drawn() {
+        let mut app = app(vec![Host::Local]);
+        press(&mut app, &[KeyCode::Left]);
+        let at_ms = app.at_ms.unwrap();
+        let mut then = busy();
+        (then.at_ms, then.summary, then.window_ms) = (u64::MAX, true, u64::MAX);
+        let found = Ok(Box::new(then));
+        app.news(0, News::Then { at_ms, found });
+        has(&screen(&mut app, 100, 24), "(mean of ");
+        has(&screen(&mut app, 100, 24), "busiest, by CPU");
     }
 
     #[test]

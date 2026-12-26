@@ -15,7 +15,6 @@ use tm::clock::Clock;
 use tm::tui::worker::{Desk, News, Period, Watch, Worker};
 use tm::{Setup, Terminal};
 use tm_client::hosts::Host;
-use tm_client::leash::Leash;
 use tm_client::session::{Via, Ways};
 
 const TMCORE: &str = env!("CARGO_BIN_EXE_tmcore");
@@ -86,26 +85,24 @@ fn setup(dir: &Path) -> Setup {
 /// A worker of the live view, and the screen's end of it.
 struct Watched {
     desk: Arc<Desk>,
-    leash: Leash,
     news: mpsc::Receiver<(usize, News)>,
 }
 
 impl Watched {
     fn start(host: &str, setup: &Setup) -> Self {
-        let (desk, leash) = (Arc::new(Desk::default()), Leash::default());
+        let desk = Arc::new(Desk::default());
         let (sender, news) = mpsc::sync_channel(64);
         Worker {
             index: 7,
             host: Host::named(host, false).unwrap(),
             ways: setup.ways.clone(),
             redact: true,
-            leash: leash.clone(),
             desk: Arc::clone(&desk),
             news: sender,
         }
         .start()
         .unwrap();
-        Self { desk, leash, news }
+        Self { desk, news }
     }
 
     /// The first news that `wanted` makes something of.
@@ -125,7 +122,6 @@ impl Watched {
 impl Drop for Watched {
     fn drop(&mut self) {
         self.desk.quit();
-        self.leash.end();
     }
 }
 
@@ -419,6 +415,33 @@ fn a_list_that_cannot_be_read_is_an_error_and_not_an_empty_one() {
     assert!(err.contains("line 1") && err.contains("agentles"), "{err}");
     // This machine alone does not need it.
     assert_eq!(tm(&setup, &["overview"]).2, 0);
+}
+
+#[test]
+fn a_host_that_drops_sessions_is_not_reached_without_a_pause() {
+    let dir = TempDir::new().unwrap();
+    let setup = setup(dir.path());
+    let tried = dir.path().join("tried");
+    let script = format!("#!/bin/sh\necho >> '{}'\nexit 255\n", tried.display());
+    std::fs::write(&setup.ways.ssh, script).unwrap();
+    let watched = Watched::start("down", &setup);
+    watched.desk.watch(Watch::Live);
+    let down = |news| matches!(news, News::Down { .. }).then_some(());
+    let started = Instant::now();
+    let times = || std::fs::read(&tried).unwrap().len();
+    watched.until(down);
+    // Whatever else is wished meanwhile.
+    for at_ms in 0..30 {
+        watched.desk.watch(Watch::Past);
+        watched.desk.at(at_ms);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The first pause is a second long.
+    let before = times();
+    assert!(before <= 1 + started.elapsed().as_secs() as usize);
+    watched.desk.retry();
+    watched.until(down);
+    assert!(times() > before);
 }
 
 #[test]

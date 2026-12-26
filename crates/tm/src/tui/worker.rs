@@ -2,6 +2,7 @@
 //! Asks one host, on a thread of its own, for what the screen wants of
 //! it, and reaches it again when it is lost.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -18,12 +19,17 @@ use crate::view::{Beside, Machine, Moment};
 /// How long a question for something newer waits: how late the answer to
 /// a key can be while the host is watched live.
 const LIVE_WAIT_MS: u64 = 500;
+/// Least time between two rounds of questions of a host watched live,
+/// and between two snapshots of it: a host that has something new at once
+/// each time does not set the pace.
+const ROUND_EVERY: Duration = Duration::from_millis(400);
+const SNAPSHOT_EVERY: Duration = Duration::from_millis(900);
 /// Between two readings by the probe, each of which takes a second or
 /// more and starts some hundred programs there.
 const PROBE_EVERY: Duration = Duration::from_secs(3);
 /// Between two looks at a host that is not the one shown.
-const GLANCE_EVERY: Duration = Duration::from_secs(15);
-const PROBE_GLANCE_EVERY: Duration = Duration::from_secs(60);
+pub(super) const GLANCE_EVERY: Duration = Duration::from_secs(15);
+pub(super) const PROBE_GLANCE_EVERY: Duration = Duration::from_secs(60);
 /// Pauses before a lost host is reached again; the last from then on.
 const PAUSES: [Duration; 5] = [
     Duration::from_secs(1),
@@ -32,10 +38,11 @@ const PAUSES: [Duration; 5] = [
     Duration::from_secs(10),
     Duration::from_secs(30),
 ];
+/// How long a session lasts before the pauses start over. One answer is
+/// not enough: a host could give that each time.
+const SETTLED: Duration = Duration::from_secs(60);
 /// Most points of a timeline: more than a terminal has columns for.
 const POINTS: u32 = 240;
-/// Said of a host that is read by the probe.
-const NO_HISTORY: &str = "no history is recorded there";
 /// Most events of a period kept to be shown, the newest.
 const MAX_EVENTS: usize = 2000;
 
@@ -64,8 +71,8 @@ pub struct Period {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Timeline {
     pub series: Series,
-    /// Oldest first.
-    pub events: Vec<Event>,
+    /// Oldest first, or why they are not known.
+    pub events: Result<Vec<Event>, String>,
 }
 
 /// What a host had to say.
@@ -103,7 +110,11 @@ struct Wish {
     period: Option<Period>,
     /// Something was wished since the worker last looked.
     fresh: bool,
+    /// The host is to be reached again without waiting out the pause.
+    retry: bool,
     quit: bool,
+    /// Holds what the session talks through.
+    leash: Leash,
 }
 
 /// Where the screen leaves its wishes for a worker.
@@ -126,7 +137,13 @@ impl Desk {
     }
 
     pub fn watch(&self, watch: Watch) {
-        self.change(|wish| wish.watch = watch);
+        self.change(|wish| {
+            wish.watch = watch;
+            // Nobody waits for the answer any more.
+            if watch != Watch::Past {
+                wish.at_ms = None;
+            }
+        });
     }
 
     pub fn at(&self, at_ms: u64) {
@@ -137,13 +154,45 @@ impl Desk {
         self.change(|wish| wish.period = Some(period));
     }
 
-    /// Reaches a lost host again without waiting out the pause.
+    /// Reaches the host again: at once if it is lost, and if it is not,
+    /// by ending the session, which may be waiting for an answer that does
+    /// not come.
     pub fn retry(&self) {
-        self.change(|_| {});
+        self.end(|wish| wish.retry = true);
     }
 
     pub fn quit(&self) {
-        self.change(|wish| wish.quit = true);
+        self.end(|wish| wish.quit = true);
+    }
+
+    fn end(&self, why: impl FnOnce(&mut Wish)) {
+        let mut leash = Leash::default();
+        self.change(|wish| {
+            why(wish);
+            leash = wish.leash.clone();
+        });
+        leash.end();
+    }
+
+    /// What the next session is to be held by; `None` if there is to be
+    /// none.
+    fn begin(&self) -> Option<Leash> {
+        let mut wish = self.lock();
+        wish.retry = false;
+        wish.leash = Leash::default();
+        (!wish.quit).then(|| wish.leash.clone())
+    }
+
+    /// Waits until a lost host is to be reached again: after `pause`, or
+    /// when that is asked for. No other wish cuts it short, as a host that
+    /// takes sessions and drops them would then be reached without end.
+    fn pause(&self, pause: Duration) {
+        let wish = self.lock();
+        drop(
+            self.changed
+                .wait_timeout_while(wish, pause, |wish| !wish.retry && !wish.quit)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 
     /// Takes the wishes, waiting up to `most` for a new one.
@@ -185,7 +234,9 @@ impl Desk {
     /// another was asked since.
     fn put_back(&self, taken: &Wish) {
         let mut wish = self.lock();
-        wish.at_ms = wish.at_ms.or(taken.at_ms);
+        if wish.watch == Watch::Past {
+            wish.at_ms = wish.at_ms.or(taken.at_ms);
+        }
         wish.period = wish.period.or(taken.period);
     }
 }
@@ -195,7 +246,6 @@ pub struct Worker {
     pub host: Host,
     pub ways: Ways,
     pub redact: bool,
-    pub leash: Leash,
     pub desk: Arc<Desk>,
     pub news: SyncSender<(usize, News)>,
 }
@@ -208,7 +258,15 @@ impl Worker {
         thread::Builder::new()
             .name(format!("host {}", self.index))
             .spawn(move || {
-                let _ = self.run();
+                // One host's trouble is not the others'.
+                while catch_unwind(AssertUnwindSafe(|| self.run())).is_err() {
+                    let retry = PAUSES[PAUSES.len() - 1];
+                    let why = "tm failed on what this host said".into();
+                    if self.say(News::Down { why, retry }).is_err() {
+                        break;
+                    }
+                    self.desk.pause(retry);
+                }
             })
             .map(|_| ())
     }
@@ -223,63 +281,71 @@ impl Worker {
             if !self.desk.wanted() {
                 return Err(Over);
             }
+            let leash = self.desk.begin().ok_or(Over)?;
             self.say(News::Reaching)?;
-            let served = Session::open(&self.host, &self.ways, self.redact, &self.leash).and_then(
-                |session| {
-                    let (via, history) = (session.via(), session.has_history());
-                    if self.say(News::Reached { via, history }).is_err() {
-                        return Ok(());
-                    }
-                    self.serve(session, &mut failed)
-                },
-            );
+            let started = Instant::now();
+            let served = Session::open(&self.host, &self.ways, self.redact, &leash)
+                .and_then(|session| self.serve(session));
             // It ends without an error only when the screen does.
             let Err(error) = served else {
                 return Err(Over);
             };
+            if started.elapsed() >= SETTLED {
+                failed = 0;
+            }
             let retry = PAUSES[failed.min(PAUSES.len() - 1)];
             failed += 1;
             self.say(News::Down {
                 why: error.to_string(),
                 retry,
             })?;
-            let wish = self.desk.take(retry);
-            self.desk.put_back(&wish);
-            if wish.quit {
-                return Err(Over);
-            }
+            self.desk.pause(retry);
         }
     }
 
     /// Answers wishes for as long as the host does.
-    fn serve(&self, mut session: Session, failed: &mut usize) -> Result<(), Error> {
-        let probed = session.via() == Via::Agentless;
+    fn serve(&self, mut session: Session) -> Result<(), Error> {
+        let (via, history) = (session.via(), session.has_history());
+        if self.say(News::Reached { via, history }).is_err() {
+            return Ok(());
+        }
+        let probed = via == Via::Agentless;
         let (mut last_snapshot, mut last_sample) = (0, 0);
         let mut machine: Option<Machine> = None;
-        let mut pause = Duration::ZERO;
+        // When the host is next asked how it is, and for a snapshot.
+        let (mut next, mut next_snapshot) = (Instant::now(), Instant::now());
+        let mut watched = Watch::Not;
         loop {
-            let wish = self.desk.take(pause);
+            let wish = self
+                .desk
+                .take(next.saturating_duration_since(Instant::now()));
             if wish.quit {
                 return Ok(());
             }
-            let asked = self.questions(&mut session, &wish, &machine);
-            if let Err(error) = asked {
-                self.desk.put_back(&wish);
+            if let Err(error) = self.questions(&mut session, &wish, &machine) {
+                // What broke the protocol would break it again.
+                if matches!(error, Error::Io(_)) {
+                    self.desk.put_back(&wish);
+                }
                 return Err(error);
             }
-            if wish.at_ms.is_some() || wish.period.is_some() {
-                *failed = 0;
-            }
-            pause = match (wish.watch, probed) {
-                (Watch::Not | Watch::Past, _) => GLANCE_EVERY,
+            let now = Instant::now();
+            let every = match (wish.watch, probed) {
+                (Watch::Not | Watch::Past, _) => {
+                    (next, watched) = (now + GLANCE_EVERY, wish.watch);
+                    continue;
+                }
                 (Watch::Glance, false) => GLANCE_EVERY,
                 (Watch::Glance, true) => PROBE_GLANCE_EVERY,
-                (Watch::Live, false) => Duration::ZERO,
+                (Watch::Live, false) => ROUND_EVERY,
                 (Watch::Live, true) => PROBE_EVERY,
             };
-            if matches!(wish.watch, Watch::Not | Watch::Past) {
+            // A question of the past is not a reason to ask this sooner.
+            if wish.watch == watched && now < next {
                 continue;
             }
+            watched = wish.watch;
+            next = now + every;
             // The figures come every second, and set the pace.
             if wish.watch == Watch::Live
                 && let Some(new) = session.host_samples(last_sample, LIVE_WAIT_MS)?
@@ -291,52 +357,54 @@ impl Worker {
                     return Ok(());
                 }
             }
+            if Instant::now() < next_snapshot {
+                continue;
+            }
             if let Some(new) = session.snapshot_after(last_snapshot, 0)? {
+                next_snapshot = Instant::now() + SNAPSHOT_EVERY;
                 last_snapshot = new.number;
                 let moment = Moment::of_snapshot(new.snapshot);
                 machine.clone_from(&moment.machine);
-                *failed = 0;
                 if self.say(News::Now(Box::new(moment))).is_err() {
                     return Ok(());
                 }
+            }
+            if probed {
+                // From its end: a reading takes a while itself.
+                next = Instant::now() + every;
             }
         }
     }
 
     /// Answers the questions about the past. An error ends the session;
-    /// what the host itself refuses does not, and is said.
+    /// what the host refuses, or cannot be made anything of, does not, and
+    /// is said.
     fn questions(
         &self,
         session: &mut Session,
         wish: &Wish,
         machine: &Option<Machine>,
     ) -> Result<(), Error> {
-        // To ask it all the same would end the session.
-        let none = (!session.has_history()).then(|| NO_HISTORY.to_owned());
         if let Some(at_ms) = wish.at_ms {
-            let found = match &none {
-                Some(why) => Err(why.clone()),
-                None => refused(moment_at(session, at_ms, machine))?.map(Box::new),
-            };
+            let found = refused(moment_at(session, at_ms, machine))?.map(Box::new);
             // Nobody left to hear it: the next wish is to quit.
             let _ = self.say(News::Then { at_ms, found });
         }
         if let Some(period) = wish.period {
-            let found = match &none {
-                Some(why) => Err(why.clone()),
-                None => refused(timeline(session, period))?.map(Box::new),
-            };
+            let found = refused(timeline(session, period))?.map(Box::new);
             let _ = self.say(News::Past { period, found });
         }
         Ok(())
     }
 }
 
-/// What the host refuses is an answer; anything else is an error.
+/// What the host refuses is an answer, and so is one that breaks the
+/// limits; anything else is an error.
 fn refused<T>(result: Result<T, Error>) -> Result<Result<T, String>, Error> {
     match result {
         Ok(found) => Ok(Ok(found)),
         Err(Error::Remote { message, .. }) => Ok(Err(message)),
+        Err(Error::Invalid(why)) => Ok(Err(why)),
         Err(error) => Err(error),
     }
 }
@@ -355,10 +423,11 @@ fn timeline(session: &mut Session, period: Period) -> Result<Timeline, Error> {
     let Period { since_ms, until_ms } = period;
     let series = session.series(Some(since_ms), Some(until_ms), POINTS)?;
     // The figures are worth showing without them.
-    let events = refused(session.events(Some(since_ms), Some(until_ms)))?;
-    let mut events = events.unwrap_or_default();
-    events.retain(|event| (since_ms..=until_ms).contains(&event.at_ms));
-    events.drain(..events.len().saturating_sub(MAX_EVENTS));
+    let mut events = refused(session.events(Some(since_ms), Some(until_ms)))?;
+    if let Ok(events) = &mut events {
+        events.retain(|event| (since_ms..=until_ms).contains(&event.at_ms));
+        events.drain(..events.len().saturating_sub(MAX_EVENTS));
+    }
     Ok(Timeline { series, events })
 }
 
@@ -381,6 +450,31 @@ mod tests {
         desk.at(3);
         desk.put_back(&taken);
         assert_eq!(desk.take(Duration::ZERO).at_ms, Some(3));
+        // Nor once nobody looks at the past any more.
+        desk.at(4);
+        desk.watch(Watch::Live);
+        desk.put_back(&taken);
+        assert_eq!(desk.take(Duration::ZERO).at_ms, None);
+    }
+
+    #[test]
+    fn only_a_retry_cuts_a_pause_short() {
+        let desk = Desk::default();
+        desk.watch(Watch::Live);
+        desk.at(1);
+        let started = Instant::now();
+        desk.pause(Duration::from_millis(50));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        desk.retry();
+        desk.pause(Duration::from_secs(60));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        // Once for each session.
+        assert!(desk.begin().is_some());
+        let started = Instant::now();
+        desk.pause(Duration::from_millis(50));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        desk.quit();
+        assert!(desk.begin().is_none());
     }
 
     #[test]
