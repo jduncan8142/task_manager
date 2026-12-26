@@ -75,6 +75,7 @@ $tmcore query --at "10m ago"         # the machine as it was then
 $tmcore schema --history             # the JSON Schema of that answer
 $tmcore query --at 2026-11-28T21:05:00-06:00
 $tmcore events --since "1d ago"      # OOM kills and pressure spikes
+$tmcore series --since "1d ago"      # the host's CPU, memory and pressure over time
 $tmcore history --pretty             # how much is recorded, and where
 ```
 

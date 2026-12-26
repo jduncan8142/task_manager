@@ -17,6 +17,7 @@ mod backend;
 mod codec;
 mod rollup;
 mod segments;
+mod series;
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -26,7 +27,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tm_schema::limits::MAX_HISTORY_EVENTS;
-use tm_schema::{Event, HistoryPoint, Resolution, Rollup, Snapshot};
+use tm_schema::{Event, HistoryPoint, Resolution, Rollup, Series, Snapshot};
 
 use backend::Backend;
 pub use backend::{Tier, TierStats};
@@ -1105,6 +1106,24 @@ impl Reader {
             events.push(codec::parse(line)?);
         }
         Ok((events, text.len() as u64))
+    }
+
+    /// The host's figures from `since_ms` (or the oldest summary kept) to
+    /// `until_ms`, in at most `points`. See [`Series`].
+    pub fn series(
+        &self,
+        since_ms: Option<u64>,
+        until_ms: u64,
+        points: usize,
+    ) -> io::Result<Series> {
+        let since_ms = match since_ms {
+            Some(since_ms) => since_ms,
+            None => {
+                let oldest = self.backend.stats(Tier::Rollup)?.oldest_ms;
+                oldest.unwrap_or(until_ms).min(until_ms)
+            }
+        };
+        series::read(self.backend.as_ref(), since_ms, until_ms, points)
     }
 
     pub fn stats(&self) -> io::Result<StoreStats> {

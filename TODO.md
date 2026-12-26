@@ -144,7 +144,7 @@ Then:
 Carried from phase 3 (open boxes under its heading): the rest of the hardening step, back-off on system pressure and the stretched interval, CPU under 0.5% of a core, `below`'s footprint, socket tests (another user, write timeout, reader cap), reconnect and fan-out (here, with the front ends), what a summary keeps for each app, control characters and events read through a map, redaction in every sink, the flaky size-limit test, fuzz targets. Per-caller filtering, tier 2 of the probe, aarch64 hardware and static-pie, and signed builds wait for the phases they name.
 
 - [x] `tm` subcommands: overview, top, ps, cgroups, events, history, hosts (ADR 0013); several hosts at once, tm's own host list, a tmcore started when no recorder runs, command lines masked again
-- [ ] `history.series`: the host's figures over a period in one answer, for a timeline to scrub along
+- [x] `history.series`: the host's figures over a period in one answer, for a timeline to scrub along (ADR 0014)
 - [ ] ratatui TUI: live, time scrub, host switch, reconnect
 - [ ] Exit check: live, time scrub and several hosts in a terminal
 

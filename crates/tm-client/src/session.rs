@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tm_collect::redact::redact;
 use tm_schema::limits::MAX_PATH_CHARS;
 use tm_schema::protocol::NumberedSnapshot;
-use tm_schema::{Event, HistoryPoint, Snapshot};
+use tm_schema::{Event, HistoryPoint, Series, Snapshot};
 
 use crate::hosts::Host;
 use crate::leash::{Leash, Reach};
@@ -258,6 +258,17 @@ impl Session {
         until_ms: Option<u64>,
     ) -> Result<Vec<Event>, Error> {
         self.with_history()?.history_events(since_ms, until_ms)
+    }
+
+    /// The host's figures over a period: see [`Client::history_series`].
+    pub fn series(
+        &mut self,
+        since_ms: Option<u64>,
+        until_ms: Option<u64>,
+        points: u32,
+    ) -> Result<Series, Error> {
+        self.with_history()?
+            .history_series(since_ms, until_ms, points)
     }
 
     pub fn history_info(&mut self) -> Result<HistoryInfo, Error> {

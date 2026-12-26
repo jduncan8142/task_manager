@@ -2523,6 +2523,175 @@ fn a_damaged_event_record_is_counted_and_the_rest_are_read() {
     assert_eq!(log.events.len(), 2);
 }
 
+/// Records three minutes, nothing for one, and another: with a processor
+/// use of 0.1 to 0.3 and 0.5.
+fn four_minutes(dir: &TempDir) {
+    let mut store = store(dir);
+    for minute in [0, 1, 2, 4u32] {
+        for step in 1..=12 {
+            let at_ms = T0 + (u64::from(minute) * 60 + step * 5) * SECOND - 1;
+            let mut snapshot = snapshot(at_ms);
+            snapshot.cpu.usage = f64::from(minute + 1) / 10.0;
+            snapshot.memory.available = u64::from(minute + 1) << 30;
+            store.record(&mut snapshot).unwrap();
+        }
+    }
+    store.flush().unwrap();
+}
+
+#[test]
+fn a_series_has_a_point_for_each_minute_recorded_and_none_for_the_others() {
+    let dir = TempDir::new().unwrap();
+    four_minutes(&dir);
+
+    let series = reader(&dir)
+        .series(Some(T0), T0 + 10 * 60 * SECOND, 100)
+        .unwrap();
+
+    assert_eq!(series.step_ms, 60 * SECOND);
+    assert_eq!(series.damaged_records, 0);
+    let points: Vec<_> = series
+        .points
+        .iter()
+        .map(|point| ((point.at_ms - T0) / SECOND, point.cpu_usage.avg))
+        .collect();
+    assert_eq!(points, [(0, 0.1), (60, 0.2), (120, 0.3), (240, 0.5)]);
+    assert!(series.points.iter().all(|point| point.samples == 12));
+    // Without a beginning, from the oldest there is.
+    let all = reader(&dir)
+        .series(None, T0 + 10 * 60 * SECOND, 100)
+        .unwrap();
+    assert_eq!(all.points, series.points);
+    // Only what is in the period, and nothing for one that ends first.
+    let part = reader(&dir).series(Some(T0 + 61 * SECOND), T0 + 179 * SECOND, 100);
+    assert_eq!(part.unwrap().points, series.points[1..3]);
+    let none = reader(&dir).series(Some(T0 + HOUR), T0, 100).unwrap();
+    assert_eq!(none.points, []);
+}
+
+#[test]
+fn a_series_of_fewer_points_merges_the_minutes_of_each() {
+    let dir = TempDir::new().unwrap();
+    four_minutes(&dir);
+
+    let series = reader(&dir)
+        .series(Some(T0), T0 + 10 * 60 * SECOND - 1, 3)
+        .unwrap();
+
+    assert_eq!(series.step_ms, 5 * 60 * SECOND);
+    let [point] = &series.points[..] else {
+        panic!("{series:?}");
+    };
+    assert_eq!((point.at_ms, point.samples), (T0, 48));
+    // The mean of all samples, the extremes of any.
+    assert_eq!(
+        point.cpu_usage,
+        Stat {
+            min: 0.1,
+            avg: 0.275,
+            max: 0.5
+        }
+    );
+    assert_eq!(
+        point.memory_available,
+        ByteStat {
+            min: 1 << 30,
+            avg: 11 << 28,
+            max: 5 << 30
+        }
+    );
+    assert_eq!(point.pressure, RollupPressure::default());
+}
+
+/// A summary of a window, as the store writes it.
+fn window(start_ms: u64, end_ms: u64, samples: u32, cpu: f64, waiting: Option<f64>) -> Rollup {
+    let mut snapshot = snapshot(end_ms);
+    snapshot.cpu.usage = cpu;
+    let mut rollup = summarize(&[snapshot]).unwrap();
+    (rollup.start_ms, rollup.end_ms, rollup.samples) = (start_ms, end_ms, samples);
+    rollup.pressure.io = waiting.map(|avg| Stat {
+        min: 0.0,
+        avg,
+        max: 0.9,
+    });
+    rollup
+}
+
+fn series_of(windows: &[Rollup], since_ms: u64, until_ms: u64, points: usize) -> Series {
+    let dir = TempDir::new().unwrap();
+    drop(store(&dir));
+    let mut backend = open_backend(&dir.path().join("history"), true).unwrap();
+    for window in windows {
+        let payload = codec::encode(std::slice::from_ref(window)).unwrap();
+        backend
+            .append(Tier::Rollup, window.start_ms, window.end_ms, &payload)
+            .unwrap();
+    }
+    let reader = reader(&dir);
+    reader.series(Some(since_ms), until_ms, points).unwrap()
+}
+
+#[test]
+fn a_series_weighs_means_by_samples_and_pressure_by_those_that_have_it() {
+    let minute = 60 * SECOND;
+    let windows = [
+        window(T0, T0 + minute, 30, 0.1, Some(0.2)),
+        window(T0 + minute, T0 + 2 * minute, 10, 0.5, None),
+        window(T0 + 2 * minute, T0 + 3 * minute, 10, 0.5, Some(0.6)),
+    ];
+    let series = series_of(&windows, T0, T0 + 10 * minute - 1, 3);
+    assert_eq!(series.points.len(), 1);
+    let point = &series.points[0];
+    assert_eq!((point.samples, point.cpu_usage.avg), (50, 0.26));
+    let io = point.pressure.io.as_ref().unwrap();
+    assert_eq!((io.min, io.avg, io.max), (0.0, 0.3, 0.9));
+    assert_eq!(point.pressure.cpu, None);
+}
+
+#[test]
+fn a_summary_is_in_the_step_its_middle_is_in_whatever_the_period() {
+    // Windows begin with the last snapshot of the minute before.
+    let minute = 60 * SECOND;
+    let windows = [
+        window(T0 - 2 * SECOND, T0 + 58 * SECOND, 12, 0.1, None),
+        window(T0 + 58 * SECOND, T0 + 118 * SECOND, 12, 0.9, None),
+    ];
+    let shown = |since_ms, until_ms| {
+        let series = series_of(&windows, since_ms, until_ms, 100);
+        let points = series.points.iter();
+        points
+            .map(|point| (point.at_ms - T0, point.cpu_usage.avg))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown(T0, T0 + 57 * SECOND), [(0, 0.1)]);
+    // The second reaches into this period, and is not of its last step.
+    assert_eq!(shown(T0, T0 + 59 * SECOND), [(0, 0.1)]);
+    assert_eq!(shown(T0, T0 + minute), [(0, 0.1), (minute, 0.9)]);
+    assert_eq!(shown(T0 + minute, T0 + HOUR), [(minute, 0.9)]);
+}
+
+#[test]
+fn a_damaged_summary_is_counted_and_the_rest_of_a_series_is_read() {
+    let dir = TempDir::new().unwrap();
+    four_minutes(&dir);
+    let path = fs::read_dir(dir.path().join("history/rollup"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut bytes = fs::read(&path).unwrap();
+    // Inside the first record's payload, just after its header.
+    bytes[30] ^= 0x55;
+    bytes[31] ^= 0x55;
+    fs::write(&path, bytes).unwrap();
+
+    let series = reader(&dir).series(Some(T0), T0 + HOUR, 100).unwrap();
+
+    assert_eq!(series.damaged_records, 1);
+    assert_eq!(series.points.len(), 3);
+}
+
 #[test]
 fn snapshots_taken_less_often_are_not_stale_between_readings() {
     let dir = TempDir::new().unwrap();

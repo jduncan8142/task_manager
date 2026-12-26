@@ -37,9 +37,9 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tm_schema::protocol::{
     AtParams, EventList, EventsParams, Hello, HostNotice, HostSamples, LiveParams,
-    NumberedSnapshot, PROTOCOL_VERSION, SnapshotNotice, SubscribeParams, method,
+    NumberedSnapshot, PROTOCOL_VERSION, SeriesParams, SnapshotNotice, SubscribeParams, method,
 };
-use tm_schema::{Event, HistoryPoint, SCHEMA_VERSION};
+use tm_schema::{Event, HistoryPoint, SCHEMA_VERSION, Series};
 
 /// Longest line read from a server, newline included. A snapshot of a
 /// crowded machine is tens of megabytes as JSON (the writer keeps one of
@@ -457,6 +457,26 @@ impl Client {
             self.conn.checked(check::event(event))?;
         }
         Ok(events)
+    }
+
+    /// The host's figures over a period, in at most `points`. Each end is
+    /// optional, as in [`Client::history_events`].
+    pub fn history_series(
+        &mut self,
+        since_ms: Option<u64>,
+        until_ms: Option<u64>,
+        points: u32,
+    ) -> Result<Series, Error> {
+        let series: Series = self.conn.call(
+            method::HISTORY_SERIES,
+            json!(SeriesParams {
+                since_ms,
+                until_ms,
+                points: Some(points),
+            }),
+        )?;
+        self.conn.checked(check::series(&series))?;
+        Ok(series)
     }
 
     /// What the history holds, as `tmcore history` prints it, as the JSON

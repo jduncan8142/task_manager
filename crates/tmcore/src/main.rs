@@ -25,7 +25,7 @@ use tm_schema::text::{TerminalSafe, printable};
 use tm_schema::{Mode, Snapshot, when};
 use tm_store::{Cut, Reader, Rebuilt, Removed, Store, StoreStats};
 
-use cli::{AtArgs, Command, EventsArgs, HistoryArgs, QueryArgs, RunArgs, StoreArgs};
+use cli::{AtArgs, Command, EventsArgs, HistoryArgs, QueryArgs, RunArgs, SeriesArgs, StoreArgs};
 
 fn main() -> ExitCode {
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -42,7 +42,7 @@ fn main() -> ExitCode {
     if reader {
         if !matches!(
             command,
-            Command::QueryAt(_) | Command::Events(_) | Command::History(_)
+            Command::QueryAt(_) | Command::Events(_) | Command::Series(_) | Command::History(_)
         ) {
             return usage_error("a reader answers questions about history only");
         }
@@ -85,17 +85,14 @@ fn main() -> ExitCode {
                 Err(Ended::Failed(error)) => Err(error),
             },
         },
-        Command::Events(args) => {
-            let now_ms = wall_ms();
-            let end = |typed: &Option<String>, default: u64| match typed {
-                Some(text) => when::parse(text, now_ms),
-                None => Ok(default),
-            };
-            match (end(&args.since, 0), end(&args.until, now_ms)) {
-                (Ok(since_ms), Ok(until_ms)) => events(&args, since_ms, until_ms),
-                (Err(message), _) | (_, Err(message)) => return usage_error(&message),
-            }
-        }
+        Command::Events(args) => match period(&args) {
+            Ok((since_ms, until_ms)) => events(&args, since_ms.unwrap_or(0), until_ms),
+            Err(message) => return usage_error(&message),
+        },
+        Command::Series(args) => match period(&args.period) {
+            Ok((since_ms, until_ms)) => series(&args, since_ms, until_ms),
+            Err(message) => return usage_error(&message),
+        },
         Command::History(args) => history(&args),
     };
     match result {
@@ -136,6 +133,23 @@ fn query_at(args: &AtArgs, at_ms: u64) -> io::Result<()> {
         )
     })?;
     print_json(&point, args.pretty)
+}
+
+/// The period typed: where it begins, if that was said, and its end.
+fn period(args: &EventsArgs) -> Result<(Option<u64>, u64), String> {
+    let now_ms = wall_ms();
+    let end = |typed: &Option<String>| {
+        let parsed = typed.as_ref().map(|text| when::parse(text, now_ms));
+        parsed.transpose()
+    };
+    Ok((end(&args.since)?, end(&args.until)?.unwrap_or(now_ms)))
+}
+
+/// Prints the host's figures over a period.
+fn series(args: &SeriesArgs, since_ms: Option<u64>, until_ms: u64) -> io::Result<()> {
+    let reader = Reader::open(&history_dir(args.period.state_dir.as_deref())?)?;
+    let series = reader.series(since_ms, until_ms, args.points)?;
+    print_json(&series, args.period.pretty)
 }
 
 /// Prints the events recorded in a period, oldest first.
