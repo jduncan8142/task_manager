@@ -36,8 +36,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tm_schema::protocol::{
-    AtParams, EventsParams, Hello, HostNotice, HostSamples, LiveParams, NumberedSnapshot,
-    PROTOCOL_VERSION, SnapshotNotice, SubscribeParams, method,
+    AtParams, EventList, EventsParams, Hello, HostNotice, HostSamples, LiveParams,
+    NumberedSnapshot, PROTOCOL_VERSION, SnapshotNotice, SubscribeParams, method,
 };
 use tm_schema::{Event, HistoryPoint, SCHEMA_VERSION};
 
@@ -353,17 +353,14 @@ impl Client {
 
     /// A session with the program `command` runs, called `name` in errors.
     fn run(mut command: Command, name: &'static str, leash: &Leash) -> Result<Self, Error> {
-        let mut child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| {
-                io::Error::new(error.kind(), format!("{name} did not start: {error}"))
-            })?;
-        let pipes = (child.stdout.take(), child.stdin.take(), child.stderr.take());
-        let child = leash.hold(child);
-        let (Some(input), Some(output), Some(stderr)) = pipes else {
+            .stderr(Stdio::piped());
+        let (child, pipes) = leash.start(&mut command).map_err(|error| {
+            io::Error::new(error.kind(), format!("{name} did not start: {error}"))
+        })?;
+        let (Some(output), Some(input), Some(stderr)) = pipes else {
             return Err(Error::Io(io::Error::other(format!(
                 "{name} started without pipes"
             ))));
@@ -445,14 +442,14 @@ impl Client {
     }
 
     /// The events recorded between the two times, each end optional. How
-    /// many there may be is bounded by [`MAX_LINE_BYTES`]: a history keeps
-    /// a week of them.
+    /// many there may be is bounded (`MAX_HISTORY_EVENTS`): a history keeps
+    /// a week of them, and a flood of them answers with the oldest.
     pub fn history_events(
         &mut self,
         since_ms: Option<u64>,
         until_ms: Option<u64>,
     ) -> Result<Vec<Event>, Error> {
-        let events: Vec<Event> = self.conn.call(
+        let EventList(events) = self.conn.call(
             method::HISTORY_EVENTS,
             json!(EventsParams { since_ms, until_ms }),
         )?;
@@ -522,6 +519,18 @@ pub(crate) fn keep_the_end(
     (kept, reading.ok())
 }
 
+/// Up to two seconds for a standard error to close: something the program
+/// started may still hold it after the program has ended.
+pub(crate) fn wait_a_little(reader: thread::JoinHandle<()>) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !reader.is_finished() && std::time::Instant::now() < until {
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if reader.is_finished() {
+        let _ = reader.join();
+    }
+}
+
 impl Conn {
     fn new(
         input: Box<dyn Read + Send>,
@@ -554,16 +563,9 @@ impl Conn {
     /// The end of the session, with what ssh (or the tmcore started here)
     /// said, if it said anything.
     fn ended(&mut self) -> Error {
-        // It is ending: what it said last may still be on its way. Up to
-        // two seconds for its standard error to close.
+        // It is ending: what it said last may still be on its way.
         if let Some(reader) = self.stderr_reader.take() {
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while !reader.is_finished() && std::time::Instant::now() < until {
-                thread::sleep(std::time::Duration::from_millis(10));
-            }
-            if reader.is_finished() {
-                let _ = reader.join();
-            }
+            wait_a_little(reader);
         }
         let said = self
             .stderr

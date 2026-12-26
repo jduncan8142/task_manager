@@ -55,7 +55,12 @@ impl Table {
                 if index > 0 {
                     line.push_str("  ");
                 }
-                let room = " ".repeat(widths[index] - width(cell));
+                let room = match align {
+                    // Nothing comes after it: one long cell must not make
+                    // every line as long.
+                    Align::Left if index + 1 == row.len() => String::new(),
+                    _ => " ".repeat(widths[index] - width(cell)),
+                };
                 match align {
                     Align::Left => line.extend([cell.as_str(), &room]),
                     Align::Right => line.extend([&room, cell.as_str()]),

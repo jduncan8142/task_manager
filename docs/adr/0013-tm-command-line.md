@@ -14,11 +14,13 @@ author's). Builds on [0010](0010-client.md) and
    (`tm_client::session`), for every front end. This machine: the
    recorder's socket, or if none answers a `tmcore stdio` started for the
    session, from beside the program or an absolute entry of `$PATH`, if
-   only this user or root can have put it there.
+   only this user or root (or a group they let write there) can have put
+   it there.
    Another: tmcore over ssh, or the probe where the host has none.
 2. **Many hosts at once** (`session::each`): up to 32 at a time, each
    with 60 seconds from when it is asked. One that has not answered by
-   then has its ssh ended, and the next takes its place. One that fails
+   then has its ssh ended, with what that started (a `ProxyCommand`), and
+   the next takes its place. One that fails
    is said on standard error, the others are printed, and the exit
    status is 1.
 3. **tm's own list of hosts** is a text file, a host a line, with

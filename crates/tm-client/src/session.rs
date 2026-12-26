@@ -69,7 +69,7 @@ impl Ways {
         let ssh = on_path
             .iter()
             .map(|dir| dir.join("ssh"))
-            .find(|path| path.is_file())
+            .find(|path| runs(path))
             .unwrap_or_else(|| "/usr/bin/ssh".into());
         Self {
             socket,
@@ -80,18 +80,29 @@ impl Ways {
 }
 
 /// Whether `path` is a program that nobody but this user and root can
-/// have put there or can change: it and its directory belong to one of
-/// them, and are not for everybody to write to. (A `tm` copied to `/tmp`
-/// does not run the `tmcore` someone else left beside it.)
+/// have put there or can change: it and its directory, wherever links
+/// lead, belong to one of them, and are not for everybody to write to. (A
+/// `tm` copied to `/tmp` does not run the `tmcore` someone else left
+/// beside it.) Members of a group that may write there are trusted, as
+/// the history store trusts them with the directories above it: where
+/// each user has a group of their own, that is what files are made with.
 fn trusted(path: &Path) -> bool {
     let own = rustix::process::geteuid().as_raw();
     let ours = |found: &std::fs::Metadata| {
         (found.uid() == own || found.uid() == 0) && found.mode() & 0o002 == 0
     };
-    let file = std::fs::metadata(path);
+    let Ok(path) = path.canonicalize() else {
+        return false;
+    };
+    let file = std::fs::metadata(&path);
     let dir = path.parent().map(std::fs::metadata);
     matches!((file, dir), (Ok(file), Some(Ok(dir)))
         if file.is_file() && file.mode() & 0o111 != 0 && ours(&file) && ours(&dir))
+}
+
+/// Whether `path` is a file that somebody may run.
+fn runs(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.mode() & 0o111 != 0)
 }
 
 /// How a host is answering.
@@ -389,12 +400,9 @@ mod tests {
             if host.name()[1..].parse::<usize>().unwrap() < AT_ONCE {
                 let sender = sender.lock().unwrap().clone();
                 let mut sleep = std::process::Command::new("sleep");
-                let mut child = sleep
-                    .arg("60")
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()?;
-                let mut output = child.stdout.take().unwrap();
-                let _running = leash.hold(child);
+                sleep.arg("60").stdout(std::process::Stdio::piped());
+                let (_running, (_, output, _)) = leash.start(&mut sleep)?;
+                let mut output = output.unwrap();
                 io::Read::read_to_end(&mut output, &mut Vec::new())?;
                 let _ = sender.send(());
             }
@@ -424,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn programs_are_found_only_where_nobody_else_could_have_put_them() {
+    fn a_tmcore_is_run_only_from_where_nobody_else_could_have_put_it() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::TempDir::new().unwrap();
         let (tmcore, ssh) = (dir.path().join("tmcore"), dir.path().join("ssh"));
@@ -437,7 +445,9 @@ mod tests {
         let here = || ways(format!("bin:.:{}", dir.path().display()));
         // Not a program.
         assert_eq!(here().tmcore, None);
+        assert_eq!(here().ssh, Path::new("/usr/bin/ssh"));
         mode(&tmcore, 0o755);
+        mode(&ssh, 0o755);
         assert_eq!(here().tmcore, Some(tmcore.clone()));
         assert_eq!(here().ssh, ssh);
         // For everybody to write to: the file, then its directory.
@@ -446,6 +456,10 @@ mod tests {
         mode(&tmcore, 0o755);
         mode(dir.path(), 0o1777);
         assert_eq!(here().tmcore, None);
+        // Nor through a link in a directory of our own.
+        let own = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink(&tmcore, own.path().join("tmcore")).unwrap();
+        assert_eq!(ways(own.path().display().to_string()).tmcore, None);
         // Relative entries are passed over.
         let relative = ways("bin:.".into());
         assert_eq!(relative.tmcore, None);

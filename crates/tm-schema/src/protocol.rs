@@ -10,7 +10,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{Capabilities, HostSample, Mode, Snapshot, bounded, limits};
+use crate::{Capabilities, Event, HostSample, Mode, Snapshot, bounded, limits};
 
 /// The version of the protocol this model describes. Version 0 is
 /// unstable, as schema version 0 is.
@@ -206,6 +206,16 @@ pub struct EventsParams {
     pub until_ms: Option<u64>,
 }
 
+/// The answer to `history.events`, oldest first: at most 262,144; a longer
+/// list is refused when read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct EventList(
+    #[serde(deserialize_with = "bounded::history_events")]
+    #[schemars(length(max = limits::MAX_HISTORY_EVENTS))]
+    pub Vec<Event>,
+);
+
 /// The JSON Schema of every parameter and result type, pretty-printed: an
 /// object whose `$defs` hold each by name.
 pub fn protocol_schema_string() -> String {
@@ -222,6 +232,7 @@ pub fn protocol_schema_string() -> String {
         snapshot_notice: SnapshotNotice,
         at_params: AtParams,
         events_params: EventsParams,
+        events: EventList,
     }
     let schema = schemars::schema_for!(Protocol);
     serde_json::to_string_pretty(&schema).expect("a JSON Schema always serializes")

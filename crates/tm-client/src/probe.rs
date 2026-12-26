@@ -21,7 +21,7 @@ use tm_collect::{HostFacts, MAX_FILE_BYTES, MemSource, Options, Sampler};
 use tm_schema::{Mode, Snapshot};
 
 use crate::leash::Reach;
-use crate::{Error, SSH_OPTIONS, Target, check, keep_the_end, quoted_end};
+use crate::{Error, SSH_OPTIONS, Target, check, keep_the_end, quoted_end, wait_a_little};
 
 /// The script, as `sh -s` on the host reads it.
 pub const SCRIPT: &str = include_str!("probe.sh");
@@ -81,17 +81,16 @@ pub fn snapshot(host: &str, reach: &Reach) -> Result<Snapshot, Error> {
     let Target::Ssh(host) = Target::ssh(host)? else {
         return Err(Error::Invalid("not a host".into()));
     };
-    let mut child = Command::new(&reach.ssh)
+    let mut command = Command::new(&reach.ssh);
+    command
         .args(SSH_OPTIONS)
         .arg("--")
         .arg(&host)
         .args(["sh", "-s"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    let child = reach.leash.hold(child);
+        .stderr(Stdio::piped());
+    let (child, pipes) = reach.leash.start(&mut command)?;
     let (Some(mut stdin), Some(stdout), Some(stderr)) = pipes else {
         return Err(Error::Io(io::Error::other("ssh started without pipes")));
     };
@@ -116,7 +115,7 @@ pub fn snapshot(host: &str, reach: &Reach) -> Result<Snapshot, Error> {
     // Ends the reading thread too, if it still reads.
     let status = child.end()?;
     if let Some(saying) = saying {
-        let _ = saying.join();
+        wait_a_little(saying);
     }
     let said = {
         let kept = said.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -479,5 +478,20 @@ mod tests {
         let me = std::process::id();
         assert!(snapshot.processes.iter().any(|process| process.pid == me));
         assert!(snapshot.interval_ms >= 900, "{}", snapshot.interval_ms);
+    }
+
+    #[test]
+    fn a_program_that_keeps_ssh_s_standard_error_does_not_hold_up_the_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let ssh = dir.path().join("ssh");
+        // In a session of its own, as a connection shared by several is.
+        let script = "#!/bin/sh\nsetsid sleep 15 >/dev/null &\necho no route >&2\n";
+        std::fs::write(&ssh, script).unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let error = snapshot("web", &Reach::by(&ssh)).unwrap_err().to_string();
+        assert!(error.contains("no route"), "{error}");
+        assert!(started.elapsed().as_secs() < 12);
     }
 }

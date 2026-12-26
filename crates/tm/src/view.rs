@@ -236,14 +236,20 @@ impl Beside {
         };
         let machine = session.snapshot().ok();
         let events = session.events(Some(rollup.start_ms), Some(rollup.end_ms));
-        let mut events = events.unwrap_or_default();
-        // Asked for to the second.
-        events.retain(|event| (rollup.start_ms..=rollup.end_ms).contains(&event.at_ms));
+        let events = in_window(events.unwrap_or_default(), rollup.start_ms, rollup.end_ms);
         Self {
             machine: machine.and_then(|snapshot| Moment::of_snapshot(snapshot).machine),
             oom_kills: oom_kills(&events),
         }
     }
+}
+
+/// Those of `events`, asked for to the second, that are of a window. The
+/// snapshot taken at its very start is the last of the one before, and so
+/// are that snapshot's events.
+fn in_window(mut events: Vec<Event>, start_ms: u64, end_ms: u64) -> Vec<Event> {
+    events.retain(|event| event.at_ms > start_ms && event.at_ms <= end_ms);
+    events
 }
 
 /// In how many cgroups the kernel killed for memory.
@@ -450,6 +456,19 @@ pub(crate) mod tests {
             read: None,
             write: None,
         }
+    }
+
+    #[test]
+    fn an_event_is_of_one_window_only() {
+        let kill = |at_ms| Event {
+            at_ms,
+            kind: EventKind::OomKill {
+                cgroup: "/a".into(),
+            },
+        };
+        let all = || vec![kill(10), kill(20), kill(30)];
+        assert_eq!(in_window(all(), 0, 20), [kill(10), kill(20)]);
+        assert_eq!(in_window(all(), 20, 40), [kill(30)]);
     }
 
     #[test]

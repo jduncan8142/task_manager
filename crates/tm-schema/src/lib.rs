@@ -115,6 +115,8 @@ pub mod limits {
     pub const MAX_VERSIONS: usize = 16;
     /// Most host samples in one answer to `live.host`.
     pub const MAX_HOST_SAMPLES: usize = 1024;
+    /// Most events in one answer to `history.events`.
+    pub const MAX_HISTORY_EVENTS: usize = 262_144;
 }
 
 /// Major version of the data model. Bumped only for breaking changes.
@@ -560,6 +562,7 @@ pub(crate) mod bounded {
         rollup_entries: limits::MAX_ROLLUP_ENTRIES, "entries";
         versions: limits::MAX_VERSIONS, "versions";
         host_samples: limits::MAX_HOST_SAMPLES, "host samples";
+        history_events: limits::MAX_HISTORY_EVENTS, "recorded events";
     }
 }
 
@@ -1290,6 +1293,7 @@ mod tests {
             rollup_entries: limits::MAX_ROLLUP_ENTRIES, "entries";
             versions: limits::MAX_VERSIONS, "versions";
             host_samples: limits::MAX_HOST_SAMPLES, "host samples";
+            history_events: limits::MAX_HISTORY_EVENTS, "recorded events";
         }
     }
 
@@ -1311,7 +1315,7 @@ mod tests {
                 Some((name, rest.split_once(',')?.0))
             })
             .collect();
-        assert_eq!(limit_of.len(), 9, "{limit_of:?}");
+        assert_eq!(limit_of.len(), 10, "{limit_of:?}");
         // (lists, unbounded) in a source, before its tests.
         let lists = |source: &str| {
             let source = source.split("#[cfg(test)]").next().unwrap();

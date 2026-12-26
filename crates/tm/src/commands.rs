@@ -119,7 +119,8 @@ pub fn run(
 pub fn chosen(whom: &Whom, setup: &Setup) -> io::Result<Vec<Host>> {
     // Not read for this machine alone: a slip in it is no reason not to
     // show that.
-    let list = if whom.all || !whom.hosts.is_empty() {
+    let others = whom.hosts.iter().any(|name| name != Host::Local.name());
+    let list = if whom.all || others {
         own_list(setup)?
     } else {
         Vec::new()
