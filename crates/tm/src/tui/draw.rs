@@ -253,6 +253,7 @@ fn time(app: &App, paint: &Paint) -> Line<'static> {
 fn trouble(app: &App) -> Option<String> {
     if let Link::Down { why, again } = &app.seat().link {
         let left = again.saturating_duration_since(Instant::now()).as_secs();
+        let why = why.trim_end_matches('.');
         return Some(format!("{why}. Next try in {left} s"));
     }
     app.moment().err().map(clean)

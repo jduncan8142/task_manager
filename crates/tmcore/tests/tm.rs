@@ -222,6 +222,31 @@ fn the_live_view_reaches_a_host_again_once_it_answers() {
     watched.desk.retry();
     assert_eq!(watched.until(reached), (Via::Agentless, false));
     watched.until(|news| matches!(news, News::Now(_)).then_some(()));
+    // It has no history: that is the answer, and not the end of the session.
+    watched.desk.watch(Watch::Past);
+    watched.desk.at(1_700_000_000_000);
+    let period = Period {
+        since_ms: 1_700_000_000_000,
+        until_ms: 1_700_003_600_000,
+    };
+    watched.desk.period(period);
+    let mut said = Vec::new();
+    watched.until(|news| {
+        match news {
+            News::Then { found, .. } => said.push(found.unwrap_err()),
+            News::Past { found, .. } => said.push(found.unwrap_err()),
+            News::Down { why, .. } => panic!("lost: {why}"),
+            _ => {}
+        }
+        (said.len() == 2).then_some(())
+    });
+    assert_eq!(said, ["no history is recorded there"; 2]);
+    watched.desk.watch(Watch::Live);
+    watched.until(|news| match news {
+        News::Now(_) => Some(()),
+        News::Down { why, .. } => panic!("lost: {why}"),
+        _ => None,
+    });
 }
 
 /// What `tm` prints, on standard output and standard error, and its status.
@@ -394,4 +419,15 @@ fn a_list_that_cannot_be_read_is_an_error_and_not_an_empty_one() {
     assert!(err.contains("line 1") && err.contains("agentles"), "{err}");
     // This machine alone does not need it.
     assert_eq!(tm(&setup, &["overview"]).2, 0);
+}
+
+#[test]
+fn the_live_view_is_refused_where_there_is_no_terminal() {
+    let dir = TempDir::new().unwrap();
+    let setup = setup(dir.path());
+    for args in [&[][..], &["live"]] {
+        let (out, err, status) = tm(&setup, args);
+        assert_eq!((out.as_str(), status), ("", 1));
+        assert!(err.contains("needs a terminal"), "{err}");
+    }
 }

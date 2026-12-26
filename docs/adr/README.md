@@ -22,3 +22,4 @@ Each record states the context, the decision, and what follows from it.
 | [0012](0012-builds.md) | Builds for musl and aarch64 | Accepted (2026-12-21) |
 | [0013](0013-tm-command-line.md) | `tm`, the command line | Accepted (2026-12-26) |
 | [0014](0014-history-series.md) | The host's figures over a period | Accepted (2026-12-26) |
+| [0015](0015-live-view.md) | `tm live`, the view of the terminal | Accepted (2026-12-26) |

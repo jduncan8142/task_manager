@@ -34,6 +34,8 @@ const PAUSES: [Duration; 5] = [
 ];
 /// Most points of a timeline: more than a terminal has columns for.
 const POINTS: u32 = 240;
+/// Said of a host that is read by the probe.
+const NO_HISTORY: &str = "no history is recorded there";
 /// Most events of a period kept to be shown, the newest.
 const MAX_EVENTS: usize = 2000;
 
@@ -309,13 +311,21 @@ impl Worker {
         wish: &Wish,
         machine: &Option<Machine>,
     ) -> Result<(), Error> {
+        // To ask it all the same would end the session.
+        let none = (!session.has_history()).then(|| NO_HISTORY.to_owned());
         if let Some(at_ms) = wish.at_ms {
-            let found = refused(moment_at(session, at_ms, machine))?.map(Box::new);
+            let found = match &none {
+                Some(why) => Err(why.clone()),
+                None => refused(moment_at(session, at_ms, machine))?.map(Box::new),
+            };
             // Nobody left to hear it: the next wish is to quit.
             let _ = self.say(News::Then { at_ms, found });
         }
         if let Some(period) = wish.period {
-            let found = refused(timeline(session, period))?.map(Box::new);
+            let found = match &none {
+                Some(why) => Err(why.clone()),
+                None => refused(timeline(session, period))?.map(Box::new),
+            };
             let _ = self.say(News::Past { period, found });
         }
         Ok(())

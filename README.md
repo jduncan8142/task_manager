@@ -37,6 +37,8 @@ come from `scripts/build-release.sh`, which needs zig and
 ### In a terminal: `tm`
 
 ```sh
+tm                                   # the live view, now or back in time
+tm live --host web --host nas        # the same, with other machines
 tm overview                          # how this machine is doing
 tm top --by memory                   # what uses the most
 tm ps firefox                        # processes by name or command line
@@ -55,6 +57,12 @@ nothing behind (no history then). Hosts that `--all` stands for are
 listed in `~/.config/tm/hosts`, one a line, with `agentless` after
 those to read with the script without looking for tmcore. `--json` prints a line of
 JSON for each host. The exit status is 1 if a host could not be asked.
+
+In the live view, `←` and `→` (or `[` and `]` for more at a time) move
+through recorded history and `l` goes back to now, `t` takes a time, `+`
+and `-` change the length of the graph from five minutes to seven days,
+`n`, `p` and `h` change hosts, and `?` lists the other keys. A host that
+is lost is reached again by itself.
 
 CPU% is of the whole machine, with the CPUs' worth beside it where that
 is more than one, and `!` for a process that uses all of one CPU.
