@@ -6,13 +6,17 @@ use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tempfile::TempDir;
 use tm::clock::Clock;
+use tm::tui::worker::{Desk, News, Period, Watch, Worker};
 use tm::{Setup, Terminal};
-use tm_client::session::Ways;
+use tm_client::hosts::Host;
+use tm_client::leash::Leash;
+use tm_client::session::{Via, Ways};
 
 const TMCORE: &str = env!("CARGO_BIN_EXE_tmcore");
 
@@ -77,6 +81,147 @@ fn setup(dir: &Path) -> Setup {
         ssh_config: Some(dir.join("ssh_config")),
         clock: Clock::local(),
     }
+}
+
+/// A worker of the live view, and the screen's end of it.
+struct Watched {
+    desk: Arc<Desk>,
+    leash: Leash,
+    news: mpsc::Receiver<(usize, News)>,
+}
+
+impl Watched {
+    fn start(host: &str, setup: &Setup) -> Self {
+        let (desk, leash) = (Arc::new(Desk::default()), Leash::default());
+        let (sender, news) = mpsc::sync_channel(64);
+        Worker {
+            index: 7,
+            host: Host::named(host, false).unwrap(),
+            ways: setup.ways.clone(),
+            redact: true,
+            leash: leash.clone(),
+            desk: Arc::clone(&desk),
+            news: sender,
+        }
+        .start()
+        .unwrap();
+        Self { desk, leash, news }
+    }
+
+    /// The first news that `wanted` makes something of.
+    fn until<T>(&self, mut wanted: impl FnMut(News) -> Option<T>) -> T {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let (index, news) = self.news.recv_timeout(left).expect("no such news");
+            assert_eq!(index, 7);
+            if let Some(found) = wanted(news) {
+                return found;
+            }
+        }
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.desk.quit();
+        self.leash.end();
+    }
+}
+
+fn reached(news: News) -> Option<(Via, bool)> {
+    match news {
+        News::Reached { via, history } => Some((via, history)),
+        _ => None,
+    }
+}
+
+#[test]
+fn the_live_view_follows_a_recorder_asks_it_about_the_past_and_outlives_it() {
+    let dir = TempDir::new().unwrap();
+    let recorder = Recorder::start(dir.path());
+    let setup = setup(dir.path());
+    let watched = Watched::start("local", &setup);
+    // Not reached before it is wanted.
+    let quiet = watched.news.recv_timeout(Duration::from_millis(300));
+    assert!(quiet.is_err());
+    watched.desk.watch(Watch::Live);
+    assert_eq!(watched.until(reached), (Via::Recorder, true));
+    let mut sampled = 0;
+    let now = watched.until(|news| match news {
+        News::Samples(samples) => {
+            sampled += samples.len();
+            None
+        }
+        News::Now(moment) if sampled >= 3 => Some(moment),
+        _ => None,
+    });
+    assert!(!now.processes.is_empty());
+
+    // Written every ten seconds: asked until it has been.
+    watched.desk.watch(Watch::Past);
+    let at_ms = now.at_ms;
+    let started = Instant::now();
+    let then = loop {
+        watched.desk.at(at_ms);
+        let found = watched.until(|news| match news {
+            News::Then { at_ms: of, found } if of == at_ms => Some(found),
+            _ => None,
+        });
+        match found {
+            Ok(moment) => break moment,
+            Err(why) => assert!(started.elapsed() < Duration::from_secs(25), "{why}"),
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert!(then.at_ms <= at_ms);
+    let period = Period {
+        since_ms: at_ms - 3_600_000,
+        until_ms: at_ms,
+    };
+    watched.desk.period(period);
+    let past = watched.until(|news| match news {
+        News::Past { period: of, found } if of == period => Some(found),
+        _ => None,
+    });
+    assert_eq!(past.unwrap().series.step_ms, 60_000);
+
+    // The recorder goes: the view goes on with a tmcore of its own.
+    watched.desk.watch(Watch::Live);
+    drop(recorder);
+    let mut lost = false;
+    let via = watched.until(|news| {
+        lost |= matches!(news, News::Down { .. });
+        reached(news)
+    });
+    assert!(lost);
+    assert_eq!(via.0, Via::Started);
+    watched.until(|news| matches!(news, News::Now(_)).then_some(()));
+}
+
+#[test]
+fn the_live_view_reaches_a_host_again_once_it_answers() {
+    let dir = TempDir::new().unwrap();
+    let setup = setup(dir.path());
+    let watched = Watched::start("down", &setup);
+    watched.desk.watch(Watch::Live);
+    let (why, _) = watched.until(|news| match news {
+        News::Down { why, retry } => Some((why, retry)),
+        _ => None,
+    });
+    assert!(why.contains("No route to host"), "{why}");
+    // It is up again, with nothing installed.
+    let script = "#!/bin/sh\ncase \"$*\" in\n\
+                  *' sh -s') exec sh -s ;;\n\
+                  esac\n\
+                  echo 'sh: tmcore: not found' >&2; exit 127\n";
+    let new = dir.path().join("ssh.new");
+    std::fs::write(&new, script).unwrap();
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::rename(&new, &setup.ways.ssh).unwrap();
+    watched.desk.retry();
+    assert_eq!(watched.until(reached), (Via::Agentless, false));
+    watched.until(|news| matches!(news, News::Now(_)).then_some(()));
 }
 
 /// What `tm` prints, on standard output and standard error, and its status.

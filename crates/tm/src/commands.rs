@@ -18,7 +18,7 @@ use crate::status::{self, Status};
 use crate::table::{Align, Table};
 use crate::users::Users;
 use crate::view::{self, Beside, By, Moment, Proc};
-use crate::{Setup, Terminal};
+use crate::{Setup, Terminal, tui};
 
 /// How long one host may take. Reaching one takes ssh up to 15 s, a host
 /// without tmcore is reached twice, and the probe takes a second or two
@@ -48,6 +48,20 @@ pub fn run(
                 env!("CARGO_PKG_VERSION"),
                 tm_schema::SCHEMA_VERSION
             )?;
+            return Ok(true);
+        }
+        Command::Live {
+            whom,
+            at_ms,
+            redact,
+        } => {
+            if !terminal.interactive {
+                return Err(io::Error::other(
+                    "the live view needs a terminal; tm --help has the commands that do not",
+                ));
+            }
+            let start = live(&whom, setup, at_ms, redact)?;
+            tui::run(start, setup, terminal.color)?;
             return Ok(true);
         }
         Command::Ask(ask) => ask,
@@ -113,6 +127,25 @@ pub fn run(
         What::Hosts { .. } => {}
     }
     Ok(page.all_answered)
+}
+
+/// What the live view starts with: the hosts asked for, reached at once,
+/// and after them those of tm's own list, to switch to.
+fn live(whom: &Whom, setup: &Setup, at_ms: Option<u64>, redact: bool) -> io::Result<tui::Start> {
+    let mut hosts = chosen(whom, setup)?;
+    let open = hosts.len().min(tm_client::session::AT_ONCE);
+    let others = [Host::Local].into_iter().chain(own_list(setup)?);
+    for host in others {
+        if !hosts.iter().any(|other| other.name() == host.name()) {
+            hosts.push(host);
+        }
+    }
+    Ok(tui::Start {
+        hosts,
+        open,
+        at_ms,
+        redact,
+    })
 }
 
 /// The hosts a command is for, once each.
@@ -257,7 +290,7 @@ impl Page<'_> {
                 },
                 Some(at_ms) => {
                     let point = session.at(at_ms)?;
-                    let beside = Beside::of(&point, session);
+                    let beside = Beside::of(&point, None, session);
                     Answer {
                         point: Point::Then(Box::new(point)),
                         beside,

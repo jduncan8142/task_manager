@@ -13,6 +13,7 @@ mod commands;
 pub mod format;
 pub mod status;
 mod table;
+pub mod tui;
 pub mod users;
 pub mod view;
 
@@ -54,6 +55,9 @@ pub struct Terminal {
     /// Its width, if it is one: lines are cut to it.
     pub width: Option<usize>,
     pub color: bool,
+    /// Whether the live view can be shown: both ends of the process are
+    /// this terminal.
+    pub interactive: bool,
 }
 
 /// Runs `tm` with `args` (without the program's name) and returns its

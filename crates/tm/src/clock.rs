@@ -68,6 +68,12 @@ impl Clock {
             .map_or_else(String::new, |at| at.strftime("%H:%M").to_string())
     }
 
+    /// `11-14 14:05`.
+    pub fn day_and_minute(&self, at_ms: u64) -> String {
+        self.zoned(at_ms)
+            .map_or_else(String::new, |at| at.strftime("%m-%d %H:%M").to_string())
+    }
+
     /// Reads a time: the forms `tmcore` takes, `HH:MM[:SS]` for the last
     /// time the clock here showed that, and `YYYY-MM-DD HH:MM[:SS]`.
     pub fn parse(&self, text: &str) -> Result<u64, String> {

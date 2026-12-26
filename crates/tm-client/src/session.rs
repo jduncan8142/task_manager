@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tm_collect::redact::redact;
 use tm_schema::limits::MAX_PATH_CHARS;
-use tm_schema::protocol::NumberedSnapshot;
+use tm_schema::protocol::{HostSamples, NumberedSnapshot};
 use tm_schema::{Event, HistoryPoint, Series, Snapshot};
 
 use crate::hosts::Host;
@@ -225,6 +225,15 @@ impl Session {
             self.mask(&mut numbered.snapshot);
         }
         Ok(numbered)
+    }
+
+    /// The host's own figures newer than `after`, waiting up to `wait_ms`
+    /// for some; `None` from the probe, which has none between snapshots.
+    pub fn host_samples(&mut self, after: u64, wait_ms: u64) -> Result<Option<HostSamples>, Error> {
+        match &mut self.reached {
+            Reached::Client(client) => client.live_host(after, wait_ms).map(Some),
+            Reached::Agentless { .. } => Ok(None),
+        }
     }
 
     /// The host as it is now.
