@@ -55,8 +55,9 @@ the limits and checks are the author's). Builds on
 
 ## Consequences
 
-- No reconnecting and no fan-out to many hosts yet: one `Client` is one
-  session. Both are the front ends' (phase 4), over many clients.
+- No reconnecting and no fan-out to many hosts here: one `Client` is one
+  session. Both are over many clients: [0013](0013-tm-command-line.md)
+  and, for reconnecting, [0015](0015-live-view.md).
 - No timeout on a read: over ssh, `ServerAliveInterval` ends a session
   whose other end has gone; a server that is there and does not answer
   holds the call. On the local socket the server is this user's own.

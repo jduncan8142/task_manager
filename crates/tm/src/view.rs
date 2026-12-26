@@ -8,8 +8,8 @@ use std::cmp::Ordering;
 use tm_client::Error;
 use tm_client::session::Session;
 use tm_schema::{
-    Cgroup, CpuCore, Event, EventKind, HistoryPoint, ProcState, Process, PsiResource, Rollup,
-    RollupCgroup, RollupProcess, Snapshot,
+    Cgroup, CpuCore, Event, EventKind, HistoryPoint, Pressure, ProcState, Process, PsiResource,
+    Rollup, RollupCgroup, RollupProcess, Snapshot,
 };
 
 use crate::format::share;
@@ -34,6 +34,19 @@ pub struct Waiting {
     pub cpu: Option<f64>,
     pub memory: Option<f64>,
     pub io: Option<f64>,
+}
+
+impl Waiting {
+    pub fn of(pressure: &Option<Pressure>) -> Self {
+        let some = |resource: &Option<PsiResource>| Some(resource.as_ref()?.some.as_ref()?.avg10);
+        pressure
+            .as_ref()
+            .map_or_else(Self::default, |pressure| Self {
+                cpu: some(&pressure.cpu),
+                memory: some(&pressure.memory),
+                io: some(&pressure.io),
+            })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,17 +136,6 @@ impl By {
 
 impl Moment {
     pub fn of_snapshot(snapshot: Snapshot) -> Self {
-        let waiting = |pressure: &Option<tm_schema::Pressure>| {
-            let some =
-                |resource: &Option<PsiResource>| Some(resource.as_ref()?.some.as_ref()?.avg10);
-            pressure
-                .as_ref()
-                .map_or_else(Waiting::default, |pressure| Waiting {
-                    cpu: some(&pressure.cpu),
-                    memory: some(&pressure.memory),
-                    io: some(&pressure.io),
-                })
-        };
         let (host, memory) = (snapshot.host, &snapshot.memory);
         let oom_kills = oom_kills(&snapshot.events);
         Self {
@@ -157,7 +159,7 @@ impl Moment {
             load15: Some(snapshot.cpu.load15),
             memory_available: memory.available,
             swap_used: memory.swap_total.saturating_sub(memory.swap_free),
-            pressure: waiting(&snapshot.pressure),
+            pressure: Waiting::of(&snapshot.pressure),
             oom_kills,
             processes: snapshot.processes.into_iter().map(Proc::from).collect(),
             cgroups: snapshot
@@ -165,7 +167,7 @@ impl Moment {
                 .into_iter()
                 .filter(|cgroup| cgroup.path != "/")
                 .map(|cgroup| Group {
-                    pressure: waiting(&cgroup.pressure),
+                    pressure: Waiting::of(&cgroup.pressure),
                     ..Group::from(cgroup)
                 })
                 .collect(),
@@ -228,17 +230,20 @@ pub struct Beside {
 
 impl Beside {
     /// Asks `session` for what `point` leaves out: nothing for a
-    /// snapshot. What cannot be had is left out here too, rather than the
-    /// summary with it.
-    pub fn of(point: &HistoryPoint, session: &mut Session) -> Self {
+    /// snapshot, and not for the machine if it is `known`. What cannot be
+    /// had is left out here too, rather than the summary with it.
+    pub fn of(point: &HistoryPoint, known: Option<Machine>, session: &mut Session) -> Self {
         let Some(rollup) = point.rollup.as_ref().filter(|_| point.snapshot.is_none()) else {
             return Self::default();
         };
-        let machine = session.snapshot().ok();
+        let machine = known.or_else(|| {
+            let snapshot = session.snapshot().ok()?;
+            Moment::of_snapshot(snapshot).machine
+        });
         let events = session.events(Some(rollup.start_ms), Some(rollup.end_ms));
         let events = in_window(events.unwrap_or_default(), rollup.start_ms, rollup.end_ms);
         Self {
-            machine: machine.and_then(|snapshot| Moment::of_snapshot(snapshot).machine),
+            machine,
             oom_kills: oom_kills(&events),
         }
     }
@@ -357,29 +362,49 @@ fn largest<T: PartialOrd>(a: Option<T>, b: Option<T>) -> Ordering {
 }
 
 pub fn sort_processes(processes: &mut [Proc], by: By) {
-    processes.sort_by(|a, b| {
-        match by {
-            By::Cpu => largest(a.cpu, b.cpu).then(largest(Some(a.memory), Some(b.memory))),
-            By::Memory => largest(Some(a.memory), Some(b.memory)),
-            By::Read => largest(a.read, b.read),
-            By::Write => largest(a.write, b.write),
-            By::Id => Ordering::Equal,
-            By::Name => a.name.cmp(&b.name),
-        }
-        .then(a.pid.cmp(&b.pid))
-    });
+    processes.sort_by(|a, b| order_of_processes(a, b, by));
+}
+
+pub fn order_of_processes(a: &Proc, b: &Proc, by: By) -> Ordering {
+    match by {
+        By::Cpu => largest(a.cpu, b.cpu).then(largest(Some(a.memory), Some(b.memory))),
+        By::Memory => largest(Some(a.memory), Some(b.memory)),
+        By::Read => largest(a.read, b.read),
+        By::Write => largest(a.write, b.write),
+        By::Id => Ordering::Equal,
+        By::Name => a.name.cmp(&b.name),
+    }
+    .then(a.pid.cmp(&b.pid))
 }
 
 pub fn sort_cgroups(cgroups: &mut [Group], by: By) {
-    cgroups.sort_by(|a, b| {
-        match by {
-            By::Cpu => largest(a.cpu, b.cpu).then(largest(a.memory, b.memory)),
-            By::Memory => largest(a.memory, b.memory),
-            _ => Ordering::Equal,
-        }
-        // By its parts, so that `/a/b` comes before `/a-b`.
-        .then_with(|| a.path.split('/').cmp(b.path.split('/')))
-    });
+    cgroups.sort_by(|a, b| order_of_cgroups(a, b, by));
+}
+
+pub fn order_of_cgroups(a: &Group, b: &Group, by: By) -> Ordering {
+    match by {
+        By::Cpu => largest(a.cpu, b.cpu).then(largest(a.memory, b.memory)),
+        By::Memory => largest(a.memory, b.memory),
+        _ => Ordering::Equal,
+    }
+    .then_with(|| by_parts(&a.path, &b.path))
+}
+
+/// Paths by their parts, so that `/a/b` comes before `/a-b`: as if `/`
+/// came before every other character. What they have in common is passed
+/// over in blocks, as a host may send many that differ at the end.
+fn by_parts(a: &str, b: &str) -> Ordering {
+    const BLOCK: usize = 64;
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let same = (a.chunks(BLOCK).zip(b.chunks(BLOCK)))
+        .take_while(|(a, b)| a == b)
+        .count()
+        * BLOCK;
+    fn rest(path: &[u8], from: usize) -> impl Iterator<Item = (bool, u8)> {
+        let rest = path.get(from..).unwrap_or_default();
+        rest.iter().map(|byte| (*byte != b'/', *byte))
+    }
+    rest(a, same).cmp(rest(b, same))
 }
 
 /// An event in words: its kind and what it is about.
@@ -409,6 +434,21 @@ pub fn event_words(event: &Event) -> (&'static str, String) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn paths_are_in_order_of_their_parts() {
+        let long = "/x".repeat(100);
+        let mut paths = ["/a-b", "/a/b", "/a", "/", "/a/b/c", "/a/b-c", "/b"].map(String::from);
+        for path in &mut paths {
+            path.insert_str(0, &long);
+        }
+        let mut by_split = paths.clone();
+        by_split.sort_by(|a, b| a.split('/').cmp(b.split('/')));
+        paths.sort_by(|a, b| by_parts(a, b));
+        assert_eq!(paths, by_split);
+        assert_eq!(by_parts(&long, &long), Ordering::Equal);
+        assert_eq!(by_parts(&"/".repeat(64), &"/".repeat(128)), Ordering::Less);
+    }
 
     /// A quiet machine of four CPUs with 8 GiB.
     pub(crate) fn moment() -> Moment {

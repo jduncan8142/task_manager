@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tm_collect::redact::redact;
 use tm_schema::limits::MAX_PATH_CHARS;
-use tm_schema::protocol::NumberedSnapshot;
+use tm_schema::protocol::{HostSamples, NumberedSnapshot};
 use tm_schema::{Event, HistoryPoint, Series, Snapshot};
 
 use crate::hosts::Host;
@@ -195,6 +195,14 @@ impl Session {
         self.via
     }
 
+    /// How far apart the host's own figures are; 0 from the probe.
+    pub fn host_ms(&self) -> u64 {
+        match &self.reached {
+            Reached::Client(client) => client.hello().intervals.host_ms,
+            Reached::Agentless { .. } => 0,
+        }
+    }
+
     /// Whether there is a history to ask.
     pub fn has_history(&self) -> bool {
         match &self.reached {
@@ -225,6 +233,15 @@ impl Session {
             self.mask(&mut numbered.snapshot);
         }
         Ok(numbered)
+    }
+
+    /// The host's own figures newer than `after`, waiting up to `wait_ms`
+    /// for some; `None` from the probe, which has none between snapshots.
+    pub fn host_samples(&mut self, after: u64, wait_ms: u64) -> Result<Option<HostSamples>, Error> {
+        match &mut self.reached {
+            Reached::Client(client) => client.live_host(after, wait_ms).map(Some),
+            Reached::Agentless { .. } => Ok(None),
+        }
     }
 
     /// The host as it is now.
@@ -302,7 +319,7 @@ impl Session {
 /// none answers, or the one that does has no room.
 fn local(ways: &Ways, reach: &Reach) -> Result<(Reached, Via), Error> {
     let refused = match &ways.socket {
-        Some(socket) => match Client::connect(&Target::Local(socket.clone())) {
+        Some(socket) => match Client::connect_via(&Target::Local(socket.clone()), reach) {
             Ok(client) => return Ok((Reached::Client(Box::new(client)), Via::Recorder)),
             Err(error @ Error::Io(_)) | Err(error @ Error::Remote { .. }) => Some(error),
             Err(error) => return Err(error),

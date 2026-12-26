@@ -64,9 +64,28 @@ pub fn share(part: u64, whole: u64) -> f64 {
     }
 }
 
+/// Most characters in a row that take no column: more marks than any
+/// script puts on one letter. A terminal may stack them over its other
+/// lines.
+const MAX_MARKS: usize = 4;
+
 /// Text of a host with everything escaped that is not simply seen.
 pub fn clean(text: &str) -> String {
-    printable(text)
+    let text = printable(text);
+    if text.is_ascii() {
+        return text;
+    }
+    let mut clean = String::with_capacity(text.len());
+    let mut marks = 0;
+    for c in text.chars() {
+        marks = if c.width() == Some(0) { marks + 1 } else { 0 };
+        if marks > MAX_MARKS || (marks > 0 && clean.is_empty()) {
+            clean.extend(c.escape_unicode());
+        } else {
+            clean.push(c);
+        }
+    }
+    clean
 }
 
 /// Columns `text` takes.
@@ -136,6 +155,16 @@ mod tests {
         assert_eq!(bytes((1 << 20) - 1), "1.0 MiB");
         assert_eq!(bytes(3 << 29), "1.5 GiB");
         assert_eq!(bytes(u64::MAX), "16.0 EiB");
+    }
+
+    #[test]
+    fn marks_are_not_heaped_on_a_letter() {
+        assert_eq!(clean("Tie\u{302}\u{301}ng"), "Tie\u{302}\u{301}ng");
+        let heap = clean(&format!("a{}", "\u{301}".repeat(500)));
+        assert_eq!(heap.matches('\u{301}').count(), MAX_MARKS);
+        // Nor on what stands before the text.
+        assert!(clean("\u{301}a").is_ascii());
+        assert!(!clean("a\u{34f}\u{2800}").contains(['\u{34f}', '\u{2800}']));
     }
 
     #[test]

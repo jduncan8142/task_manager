@@ -321,7 +321,7 @@ impl Client {
                     )));
                 }
                 let output = stream.try_clone()?;
-                Self::over(Box::new(stream), Box::new(output))
+                Self::over(Box::new(output), Box::new(reach.leash.hold_socket(stream)))
             }
             Target::Ssh(host) => {
                 // A `Target::Ssh` made without `Target::ssh`.

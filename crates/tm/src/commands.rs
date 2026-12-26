@@ -18,7 +18,7 @@ use crate::status::{self, Status};
 use crate::table::{Align, Table};
 use crate::users::Users;
 use crate::view::{self, Beside, By, Moment, Proc};
-use crate::{Setup, Terminal};
+use crate::{Setup, Terminal, tui};
 
 /// How long one host may take. Reaching one takes ssh up to 15 s, a host
 /// without tmcore is reached twice, and the probe takes a second or two
@@ -48,6 +48,20 @@ pub fn run(
                 env!("CARGO_PKG_VERSION"),
                 tm_schema::SCHEMA_VERSION
             )?;
+            return Ok(true);
+        }
+        Command::Live {
+            whom,
+            at_ms,
+            redact,
+        } => {
+            if !terminal.interactive {
+                return Err(io::Error::other(
+                    "the live view needs a terminal; tm --help has the commands that do not",
+                ));
+            }
+            let start = live(&whom, setup, at_ms, redact)?;
+            tui::run(start, setup, terminal.color)?;
             return Ok(true);
         }
         Command::Ask(ask) => ask,
@@ -113,6 +127,33 @@ pub fn run(
         What::Hosts { .. } => {}
     }
     Ok(page.all_answered)
+}
+
+/// What the live view starts with: the hosts asked for, reached at once,
+/// and after them those of tm's own list, to switch to.
+fn live(whom: &Whom, setup: &Setup, at_ms: Option<u64>, redact: bool) -> io::Result<tui::Start> {
+    let mut hosts = chosen(whom, setup)?;
+    let open = hosts.len().min(tm_client::session::AT_ONCE);
+    // If it was needed for what was asked for, that has failed already.
+    let (list, list_error) = match own_list(setup) {
+        Ok(list) => (list, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
+    for mut host in [Host::Local].into_iter().chain(list) {
+        if let Host::Ssh { agentless, .. } = &mut host {
+            *agentless |= whom.agentless;
+        }
+        if !hosts.iter().any(|other| other.name() == host.name()) {
+            hosts.push(host);
+        }
+    }
+    Ok(tui::Start {
+        hosts,
+        open,
+        at_ms,
+        redact,
+        list_error,
+    })
 }
 
 /// The hosts a command is for, once each.
@@ -257,7 +298,7 @@ impl Page<'_> {
                 },
                 Some(at_ms) => {
                     let point = session.at(at_ms)?;
-                    let beside = Beside::of(&point, session);
+                    let beside = Beside::of(&point, None, session);
                     Answer {
                         point: Point::Then(Box::new(point)),
                         beside,
@@ -963,5 +1004,46 @@ pub fn state(process: &Proc) -> &'static str {
         Some(ProcState::Dead) => "dead",
         Some(ProcState::Unknown) => "unknown",
         None => "-",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tm_client::session::Ways;
+
+    use super::*;
+    use crate::clock::Clock;
+
+    #[test]
+    fn the_live_view_can_switch_to_the_hosts_of_the_list() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let list = dir.path().join("hosts");
+        let setup = Setup {
+            ways: Ways::find(|_| None),
+            hosts: Some(list.clone()),
+            ssh_config: None,
+            clock: Clock::standing(0, jiff::tz::TimeZone::UTC),
+        };
+        std::fs::write(&list, "web\nnas agentless\n").unwrap();
+        let mut whom = Whom::default();
+        let start = live(&whom, &setup, None, true).unwrap();
+        let named: Vec<_> = start.hosts.iter().map(Host::name).collect();
+        assert_eq!((named, start.open), (vec!["local", "web", "nas"], 1));
+        // Asked for without tmcore, that is for all of them.
+        whom.agentless = true;
+        let start = live(&whom, &setup, None, true).unwrap();
+        let probed = |host: &Host| matches!(host, Host::Ssh { agentless, .. } if *agentless);
+        assert!(start.hosts[1..].iter().all(probed));
+        // A slip in the list is said, and this machine shown all the same.
+        std::fs::write(&list, "web agentles\n").unwrap();
+        let start = live(&whom, &setup, None, true).unwrap();
+        assert_eq!(start.hosts, [Host::Local]);
+        assert!(
+            start
+                .list_error
+                .is_some_and(|error| error.contains("line 1"))
+        );
+        whom.hosts = vec!["web".into()];
+        assert!(live(&whom, &setup, None, true).is_err());
     }
 }

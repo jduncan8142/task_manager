@@ -118,7 +118,7 @@ Then:
 - [x] Subscribe/stream (`subscribe`, and `live.*` with `after`/`wait_ms`)
 - [x] `tm-client`: local, SSH, host registry from `~/.ssh/config` (ADR 0010; `examples/query.rs`)
   - [x] Multi-host fan-out and the project's own host list (ADR 0013)
-  - [ ] Reconnect (with the TUI, phase 4)
+  - [x] Reconnect (in the live view, ADR 0015)
 - [x] Agentless probe script + parsing (ADR 0011: `tm_client::probe`, a POSIX script read by `sh -s` over ssh, parsed into the collectors)
   - [ ] Tier 2, a static binary copied to the host's cache directory (PLAN.md section 5)
 - [x] musl + aarch64 builds (ADR 0012: `scripts/build-release.sh`, zig for C and the cross links; x86_64 musl is static-pie; tests pass on x86_64 musl, aarch64 builds answer under qemu)
@@ -145,8 +145,8 @@ Carried from phase 3 (open boxes under its heading): the rest of the hardening s
 
 - [x] `tm` subcommands: overview, top, ps, cgroups, events, history, hosts (ADR 0013); several hosts at once, tm's own host list, a tmcore started when no recorder runs, command lines masked again
 - [x] `history.series`: the host's figures over a period in one answer, for a timeline to scrub along (ADR 0014)
-- [ ] ratatui TUI: live, time scrub, host switch, reconnect
-- [ ] Exit check: live, time scrub and several hosts in a terminal
+- [x] ratatui TUI: live, time scrub, host switch, reconnect (`tm live`, ADR 0015)
+- [x] Exit check: live, time scrub and several hosts in a terminal (docs/spikes/phase4-exit.md)
 
 ## Phase 5 — Analysis + MCP
 - [ ] `tm-analyze`: PSI-first triage with evidence

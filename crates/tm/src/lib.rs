@@ -3,9 +3,10 @@
 //! process.
 //!
 //! Everything it shows comes from a monitored host and is untrusted: text
-//! is escaped where it is put into a table ([`format::clean`]) or a JSON
-//! answer ([`tm_schema::text::TerminalSafe`]), and nowhere is it printed
-//! without either.
+//! is escaped where it is put into a table or on the screen of the live
+//! view ([`format::clean`]) or into a JSON answer
+//! ([`tm_schema::text::TerminalSafe`]), and nowhere is it printed without
+//! either.
 
 pub mod args;
 pub mod clock;
@@ -13,6 +14,7 @@ mod commands;
 pub mod format;
 pub mod status;
 mod table;
+pub mod tui;
 pub mod users;
 pub mod view;
 
@@ -54,6 +56,9 @@ pub struct Terminal {
     /// Its width, if it is one: lines are cut to it.
     pub width: Option<usize>,
     pub color: bool,
+    /// Whether the live view can be shown: both ends of the process are
+    /// this terminal.
+    pub interactive: bool,
 }
 
 /// Runs `tm` with `args` (without the program's name) and returns its

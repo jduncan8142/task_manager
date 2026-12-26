@@ -16,9 +16,17 @@ workspace = true
 # none bundled.
 jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 lexopt = "0.3.2"
-rustix = { version = "1.1.6", default-features = false, features = ["std", "termios"] }
+# The live view. Without the defaults: no calendar or macros.
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
+rustix = { version = "1.1.6", default-features = false, features = ["event", "std", "termios"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# The live view puts the terminal back when it is told to end.
+signal-hook = "0.4.6"
 tm-client = { path = "../tm-client" }
 tm-schema = { path = "../tm-schema" }
 unicode-width = "0.2.3"
+
+[dev-dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "pty", "std", "termios"] }
+tempfile = "3.27.0"

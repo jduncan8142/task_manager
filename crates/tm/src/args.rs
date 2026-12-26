@@ -7,9 +7,12 @@ use crate::clock::Clock;
 use crate::view::By;
 
 pub const USAGE: &str = "\
-Usage: tm <command> [options]
+Usage: tm [<command>] [options]
 
 Commands:
+  live               The live view, which is also what tm shows without a
+                     command: a graph over time, the processes, cgroups
+                     and events, now or back in time; ? there for keys
   overview           How each host is doing
   top                The processes that use the most
   ps [PATTERN]       Every process, or those with PATTERN in their name
@@ -28,7 +31,7 @@ Which hosts (this machine if none is named):
   --agentless        Read the hosts reached over ssh with the probe,
                      without looking for tmcore there
 
-Options for overview, top, ps and cgroups:
+Options for live, overview, top, ps and cgroups:
   --at <WHEN>        As it was then, from recorded history: \"14:05\",
                      \"2026-11-28 14:05\", \"10m ago\" (s, m, h or d),
                      \"@<unix seconds>\", or a time with an offset
@@ -44,7 +47,7 @@ Options for events:
   --until <WHEN>     Newest wanted (default now)
 
 Other options:
-  --json             Print JSON, a line for each host
+  --json             Print JSON, a line for each host (not live)
   --no-redact        Do not mask what looks like a secret in command
                      lines (what a recorder masked stays masked)
   -V, --version      Print version information
@@ -68,6 +71,12 @@ pub struct Whom {
 pub enum Command {
     Help,
     Version,
+    /// The live view.
+    Live {
+        whom: Whom,
+        at_ms: Option<u64>,
+        redact: bool,
+    },
     /// A command that asks hosts.
     Ask(Ask),
 }
@@ -114,20 +123,25 @@ const MOST: usize = 15;
 const DAY_MS: u64 = 86_400_000;
 
 pub fn parse(mut parser: lexopt::Parser, clock: &Clock) -> Result<Command, lexopt::Error> {
-    let name = match parser.next()? {
-        None => return Err("missing command".into()),
-        Some(Short('h') | Long("help")) => return Ok(Command::Help),
-        Some(Short('V') | Long("version")) => return Ok(Command::Version),
-        Some(Value(name)) => name.string()?,
-        Some(other) => return Err(other.unexpected()),
+    // Options without a command are those of the live view.
+    let options = parser.raw_args()?.peek().is_none_or(|first| {
+        let first = first.as_encoded_bytes();
+        first.len() > 1 && first[0] == b'-' && first != b"--"
+    });
+    let name = match options {
+        true => "live".to_owned(),
+        false => parser.value()?.string()?,
     };
     let known = [
-        "overview", "top", "ps", "cgroups", "events", "history", "hosts",
+        "live", "overview", "top", "ps", "cgroups", "events", "history", "hosts",
     ];
     if !known.contains(&name.as_str()) {
         return Err(format!("unknown command {name:?}").into());
     }
-    let moment = matches!(name.as_str(), "overview" | "top" | "ps" | "cgroups");
+    let moment = matches!(
+        name.as_str(),
+        "live" | "overview" | "top" | "ps" | "cgroups"
+    );
     let list = matches!(name.as_str(), "top" | "ps" | "cgroups");
     let mut whom = Whom::default();
     let (mut json, mut redact, mut check) = (false, true, false);
@@ -138,7 +152,7 @@ pub fn parse(mut parser: lexopt::Parser, clock: &Clock) -> Result<Command, lexop
             Long("host") => whom.hosts.push(parser.value()?.string()?),
             Long("all") => whom.all = true,
             Long("agentless") => whom.agentless = true,
-            Long("json") => json = true,
+            Long("json") if name != "live" => json = true,
             Long("no-redact") => redact = false,
             Long("check") if name == "hosts" => check = true,
             Long("at") if moment => at_ms = Some(time(&mut parser, clock)?),
@@ -159,9 +173,17 @@ pub fn parse(mut parser: lexopt::Parser, clock: &Clock) -> Result<Command, lexop
             }
             Short('n') if list => most = Some(parser.value()?.parse::<usize>()?),
             Short('h') | Long("help") => return Ok(Command::Help),
+            Short('V') | Long("version") => return Ok(Command::Version),
             Value(value) if name == "ps" && pattern.is_none() => pattern = Some(value.string()?),
             other => return Err(other.unexpected()),
         }
+    }
+    if name == "live" {
+        return Ok(Command::Live {
+            whom,
+            at_ms,
+            redact,
+        });
     }
     let most = |default: usize| Some(most.unwrap_or(default)).filter(|most| *most > 0);
     let what = match name.as_str() {
@@ -267,8 +289,9 @@ mod tests {
     #[test]
     fn what_does_not_belong_to_a_command_is_refused() {
         for bad in [
-            &[][..],
-            &["nonsense"],
+            &["nonsense"][..],
+            &["live", "--json"],
+            &["live", "web"],
             &["top", "ssh"],
             &["ps", "a", "b"],
             &["history", "--at", "now"],
@@ -283,7 +306,30 @@ mod tests {
         ] {
             assert!(parsed(bad).is_err(), "{bad:?}");
         }
+        let live = |hosts: &[&str], at_ms| {
+            Ok(Command::Live {
+                whom: Whom {
+                    hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+                    ..Whom::default()
+                },
+                at_ms,
+                redact: true,
+            })
+        };
+        assert_eq!(parsed(&[]), live(&[], None));
+        let typed = ["live", "--host", "web", "--at", "5m ago"];
+        assert_eq!(parsed(&typed), live(&["web"], Some(NOW - 300_000)));
         assert_eq!(parsed(&["top", "--help"]), Ok(Command::Help));
         assert_eq!(parsed(&["-V"]), Ok(Command::Version));
+        // Options alone are those of the live view.
+        let Ok(Command::Live { whom, at_ms, .. }) = parsed(&["--host", "web", "--at", "5m ago"])
+        else {
+            panic!("not the live view");
+        };
+        assert_eq!(
+            (whom.hosts, at_ms),
+            (vec!["web".into()], Some(NOW - 300_000))
+        );
+        assert!(parsed(&["--json"]).is_err());
     }
 }

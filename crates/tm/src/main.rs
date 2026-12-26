@@ -15,6 +15,7 @@ fn main() -> ExitCode {
             .flatten()
             .map(|size| usize::from(size.ws_col))
             .filter(|width| *width > 0),
+        interactive: out.is_terminal() && io::stdin().is_terminal(),
         color: out.is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|no| no.is_empty()),
     };
     let status = tm::run(
