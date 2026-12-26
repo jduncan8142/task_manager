@@ -23,4 +23,5 @@ tm-store = { path = "../tm-store" }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tm = { path = "../tm" }
 tm-client = { path = "../tm-client" }

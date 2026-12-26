@@ -156,12 +156,10 @@ struct Counted(Arc<AtomicUsize>);
 
 impl Counted {
     fn new(clients: &Arc<AtomicUsize>) -> Option<Self> {
-        clients
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |now| {
-                (now < MAX_CLIENTS).then_some(now + 1)
-            })
-            .ok()
-            .map(|_| Self(Arc::clone(clients)))
+        // Counted first, and uncounted again (by the drop) if that is one
+        // too many. Clients are accepted one at a time, by one thread.
+        let counted = Self(Arc::clone(clients));
+        (clients.fetch_add(1, Ordering::AcqRel) < MAX_CLIENTS).then_some(counted)
     }
 }
 

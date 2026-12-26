@@ -8,6 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
+use tm_client::leash::Reach;
 use tm_client::{Client, Notice, Target};
 
 const TMCORE: &str = env!("CARGO_BIN_EXE_tmcore");
@@ -83,13 +84,13 @@ fn a_host_is_reached_through_ssh() {
     .unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
     let target = Target::ssh("some-host").unwrap();
-    let mut client = Client::connect_via(&target, &ssh).unwrap();
+    let mut client = Client::connect_via(&target, &Reach::by(&ssh)).unwrap();
     assert_eq!(client.hello().intervals.snapshot_ms, 1000);
     let snapshot = client.live_snapshot(0, 10_000).unwrap().unwrap();
     assert!(!snapshot.snapshot.processes.is_empty());
     drop(client);
 
-    let refused = Client::connect_via(&Target::ssh("other-host").unwrap(), &ssh);
+    let refused = Client::connect_via(&Target::ssh("other-host").unwrap(), &Reach::by(&ssh));
     let Err(error) = refused else {
         panic!("ssh's exit ends the session");
     };
@@ -115,9 +116,9 @@ fn a_host_with_nothing_installed_is_read_by_the_probe() {
     .unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
     // tmcore is not found there: the probe answers.
-    let snapshot = tm_client::probe::live_snapshot("bare-host", &ssh).unwrap();
+    let snapshot = tm_client::probe::live_snapshot("bare-host", &Reach::by(&ssh)).unwrap();
     // A host that refuses the key is not probed: that is the answer.
-    let refused = tm_client::probe::live_snapshot("locked-host", &ssh).unwrap_err();
+    let refused = tm_client::probe::live_snapshot("locked-host", &Reach::by(&ssh)).unwrap_err();
     assert!(
         refused.to_string().contains("Permission denied"),
         "{refused}"
@@ -135,5 +136,5 @@ fn a_host_with_nothing_installed_is_read_by_the_probe() {
     assert_eq!(snapshot.host.cpus, ours.host.cpus);
     assert_eq!(snapshot.memory.total, ours.memory.total);
     assert!(snapshot.processes.iter().any(|p| p.pid == 1));
-    assert!(tm_client::probe::snapshot("-oProxyCommand=x", &ssh).is_err());
+    assert!(tm_client::probe::snapshot("-oProxyCommand=x", &Reach::by(&ssh)).is_err());
 }

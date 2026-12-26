@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
+use tm_schema::limits::MAX_HISTORY_EVENTS;
 use tm_schema::{Event, HistoryPoint, Resolution, Rollup, Snapshot};
 
 use backend::Backend;
@@ -1055,7 +1056,8 @@ impl Reader {
     /// out and counted, so that one bad minute does not hide a week.
     ///
     /// A period that holds more than a reader should take into memory at
-    /// once (tens of megabytes of events) is answered with the events of
+    /// once (tens of megabytes of events, or [`MAX_HISTORY_EVENTS`]) is
+    /// answered with the events of
     /// the records that start earliest, marked as cut short.
     pub fn events(&self, from_ms: u64, to_ms: u64) -> io::Result<EventLog> {
         self.events_within(from_ms, to_ms, MAX_EVENT_QUERY_BYTES)
@@ -1078,12 +1080,13 @@ impl Reader {
                     return Ok(false);
                 }
                 left -= cost;
-                log.events.extend(
-                    events
-                        .into_iter()
-                        .filter(|event| (from_ms..=to_ms).contains(&event.at_ms)),
-                );
-                Ok(true)
+                let mut wanted = events
+                    .into_iter()
+                    .filter(|event| (from_ms..=to_ms).contains(&event.at_ms));
+                let room = MAX_HISTORY_EVENTS - log.events.len();
+                log.events.extend(wanted.by_ref().take(room));
+                log.truncated = wanted.next().is_some();
+                Ok(!log.truncated)
             })?;
         log.events.sort_by_key(|event| event.at_ms);
         Ok(log)

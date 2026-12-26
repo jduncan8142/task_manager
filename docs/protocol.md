@@ -94,7 +94,8 @@ all clients, and a third question is answered `-32004`. A history the server has
 of is `-32002`, and so is a time nothing was recorded around. Answers
 from history carry the redaction the recorder applied when it recorded
 them. If the reader fails partway through its answer, the session is
-ended, since the line cannot be mended. `history.events` does not say
+ended, since the line cannot be mended. `history.events` answers with at
+most 262,144 events, those recorded first, and does not say
 when its answer was cut short or left out damaged records (the
 command line does, on standard error).
 

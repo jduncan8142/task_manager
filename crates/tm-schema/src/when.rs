@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Parses the time given to `query --at`.
+//! Parses the time given to `--at` and the like.
 
 const FORMS: &str = "use \"now\", \"5m ago\" (s, m, h or d), \"@<unix seconds>\", \
 or an RFC 3339 time with an offset such as 2026-11-28T21:05:00-06:00";

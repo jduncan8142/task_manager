@@ -68,6 +68,11 @@ pub fn history_point(point: &HistoryPoint) -> Result<(), Error> {
     if let Some(snapshot) = &point.snapshot {
         self::snapshot(snapshot)?;
     }
+    if point.snapshot.is_none() && point.rollup.is_none() {
+        return Err(Error::Invalid(
+            "an answer from history with nothing in it".into(),
+        ));
+    }
     if let Some(rollup) = &point.rollup {
         version("rollup", rollup.schema_version)?;
         for process in &rollup.processes {
@@ -142,7 +147,7 @@ fn json_bytes(text: &str) -> usize {
 
 /// Text of at most `most` characters, and the ellipsis a writer adds
 /// where it cut.
-fn text(what: &str, value: &str, most: usize) -> Result<(), Error> {
+pub(crate) fn text(what: &str, value: &str, most: usize) -> Result<(), Error> {
     let most = most + 1;
     // Bytes first: no text of more bytes than four times the characters
     // allowed can be within them, and counting bytes is free.

@@ -14,7 +14,10 @@
 //! escapes them when it shows them.
 
 pub mod check;
+pub mod hosts;
+pub mod leash;
 pub mod probe;
+pub mod session;
 pub mod ssh_config;
 
 use std::collections::VecDeque;
@@ -23,17 +26,18 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, Command, Stdio};
+use std::process::{ChildStderr, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use leash::{Leash, Reach, Running};
 use serde::de::{DeserializeOwned, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tm_schema::protocol::{
-    AtParams, EventsParams, Hello, HostNotice, HostSamples, LiveParams, NumberedSnapshot,
-    PROTOCOL_VERSION, SnapshotNotice, SubscribeParams, method,
+    AtParams, EventList, EventsParams, Hello, HostNotice, HostSamples, LiveParams,
+    NumberedSnapshot, PROTOCOL_VERSION, SnapshotNotice, SubscribeParams, method,
 };
 use tm_schema::{Event, HistoryPoint, SCHEMA_VERSION};
 
@@ -50,6 +54,8 @@ pub const MAX_LINE_BYTES: usize = 128 << 20;
 pub const MAX_NOTICES: usize = 4;
 /// Most of the server's text quoted in an [`Error`].
 const MAX_QUOTED_CHARS: usize = 300;
+/// What ssh is called in errors.
+const SSH: &str = "ssh";
 /// What is kept of what ssh writes on its standard error: the end.
 const SSH_STDERR_BYTES: usize = 4096;
 /// The options every ssh is run with: no terminal, no prompts (keys and
@@ -137,6 +143,8 @@ pub enum Error {
     /// The server broke the protocol: a line that is not JSON-RPC, too
     /// long, or an answer to something not asked. The session is over.
     Protocol(String),
+    /// The host was reached, and its shell has no `tmcore`.
+    NoTmcore(String),
     /// What the server sent breaks the limits of the schema, or what was
     /// asked for cannot be sent.
     Invalid(String),
@@ -148,7 +156,7 @@ impl fmt::Display for Error {
             Self::Io(error) => write!(f, "{error}"),
             Self::Remote { code, message } => write!(f, "the server answered {code}: {message}"),
             Self::Protocol(why) => write!(f, "the server broke the protocol: {why}"),
-            Self::Invalid(why) => write!(f, "{why}"),
+            Self::NoTmcore(why) | Self::Invalid(why) => write!(f, "{why}"),
         }
     }
 }
@@ -173,6 +181,15 @@ pub(crate) fn quoted(text: &str) -> String {
         shown.push('\u{2026}');
     }
     shown
+}
+
+/// As [`quoted`], keeping the end: what a program said last is why it
+/// ended, and a host's login banner can come before it.
+pub(crate) fn quoted_end(text: &str) -> String {
+    match text.char_indices().rev().nth(MAX_QUOTED_CHARS - 1) {
+        Some((from, _)) if from > 0 => format!("\u{2026}{}", quoted(&text[from..])),
+        _ => quoted(text),
+    }
 }
 
 /// Something a subscription sent.
@@ -266,8 +283,10 @@ pub struct Client {
 struct Conn {
     input: BufReader<Box<dyn Read + Send>>,
     output: Option<Box<dyn Write + Send>>,
-    child: Option<Child>,
-    /// The end of what ssh wrote on its standard error, and the thread
+    child: Option<Running>,
+    /// What the child is called in errors.
+    program: &'static str,
+    /// The end of what it wrote on its standard error, and the thread
     /// that reads it.
     stderr: Option<Arc<Mutex<Vec<u8>>>>,
     stderr_reader: Option<thread::JoinHandle<()>>,
@@ -281,13 +300,13 @@ struct Conn {
 impl Client {
     /// Connects and says `hello`; a host through the system's `ssh`.
     pub fn connect(target: &Target) -> Result<Self, Error> {
-        Self::connect_via(target, Path::new("ssh"))
+        Self::connect_via(target, &Reach::by("ssh"))
     }
 
-    /// As [`Client::connect`], with `ssh` the program that reaches a host:
-    /// it is run as `ssh <options> -- HOST tmcore stdio`, the options
-    /// being those of [`SSH_OPTIONS`].
-    pub fn connect_via(target: &Target, ssh: &Path) -> Result<Self, Error> {
+    /// As [`Client::connect`], with the program and the choices of
+    /// `reach`: a host is reached with `ssh <options> -- HOST tmcore
+    /// stdio`, the options being those of [`SSH_OPTIONS`].
+    pub fn connect_via(target: &Target, reach: &Reach) -> Result<Self, Error> {
         match target {
             Target::Local(path) => {
                 let stream = UnixStream::connect(path)?;
@@ -302,43 +321,61 @@ impl Client {
                     )));
                 }
                 let output = stream.try_clone()?;
-                Self::over(Box::new(stream), Box::new(output), None)
+                Self::over(Box::new(stream), Box::new(output))
             }
             Target::Ssh(host) => {
                 // A `Target::Ssh` made without `Target::ssh`.
                 Target::ssh(host)?;
-                let mut child = Command::new(ssh)
+                let mut command = Command::new(&reach.ssh);
+                command
                     .args(SSH_OPTIONS)
                     .arg("--")
                     .arg(host)
-                    .args(["tmcore", "stdio"])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()?;
-                let pipes = (child.stdout.take(), child.stdin.take(), child.stderr.take());
-                let (Some(input), Some(output), Some(stderr)) = pipes else {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::Io(io::Error::other("ssh started without pipes")));
-                };
-                let (said, reader) = keep_the_end(stderr);
-                let mut conn = Conn::new(Box::new(input), Box::new(output), Some(child));
-                conn.stderr = Some(said);
-                conn.stderr_reader = reader;
-                Self::begin(conn)
+                    .args(["tmcore", "stdio"]);
+                if !reach.redact {
+                    command.arg("--no-redact");
+                }
+                Self::run(command, SSH, &reach.leash)
             }
         }
     }
 
-    /// A session over any pair of streams; `child`, if given, is ended
-    /// with the session.
-    pub fn over(
-        input: Box<dyn Read + Send>,
-        output: Box<dyn Write + Send>,
-        child: Option<Child>,
-    ) -> Result<Self, Error> {
-        Self::begin(Conn::new(input, output, child))
+    /// A session with a `tmcore stdio` started on this machine, which
+    /// passes it on to a recorder or samples for as long as it lasts.
+    pub fn start(tmcore: &Path, reach: &Reach) -> Result<Self, Error> {
+        let mut command = Command::new(tmcore);
+        command.arg("stdio");
+        if !reach.redact {
+            command.arg("--no-redact");
+        }
+        Self::run(command, "tmcore", &reach.leash)
+    }
+
+    /// A session with the program `command` runs, called `name` in errors.
+    fn run(mut command: Command, name: &'static str, leash: &Leash) -> Result<Self, Error> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (child, pipes) = leash.start(&mut command).map_err(|error| {
+            io::Error::new(error.kind(), format!("{name} did not start: {error}"))
+        })?;
+        let (Some(output), Some(input), Some(stderr)) = pipes else {
+            return Err(Error::Io(io::Error::other(format!(
+                "{name} started without pipes"
+            ))));
+        };
+        let (said, reader) = keep_the_end(stderr);
+        let mut conn = Conn::new(Box::new(input), Box::new(output), Some(child));
+        conn.program = name;
+        conn.stderr = Some(said);
+        conn.stderr_reader = reader;
+        Self::begin(conn)
+    }
+
+    /// A session over any pair of streams.
+    pub fn over(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>) -> Result<Self, Error> {
+        Self::begin(Conn::new(input, output, None))
     }
 
     fn begin(mut conn: Conn) -> Result<Self, Error> {
@@ -405,14 +442,14 @@ impl Client {
     }
 
     /// The events recorded between the two times, each end optional. How
-    /// many there may be is bounded by [`MAX_LINE_BYTES`]: a history keeps
-    /// a week of them.
+    /// many there may be is bounded (`MAX_HISTORY_EVENTS`): a history keeps
+    /// a week of them, and a flood of them answers with the oldest.
     pub fn history_events(
         &mut self,
         since_ms: Option<u64>,
         until_ms: Option<u64>,
     ) -> Result<Vec<Event>, Error> {
-        let events: Vec<Event> = self.conn.call(
+        let EventList(events) = self.conn.call(
             method::HISTORY_EVENTS,
             json!(EventsParams { since_ms, until_ms }),
         )?;
@@ -482,16 +519,29 @@ pub(crate) fn keep_the_end(
     (kept, reading.ok())
 }
 
+/// Up to two seconds for a standard error to close: something the program
+/// started may still hold it after the program has ended.
+pub(crate) fn wait_a_little(reader: thread::JoinHandle<()>) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !reader.is_finished() && std::time::Instant::now() < until {
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if reader.is_finished() {
+        let _ = reader.join();
+    }
+}
+
 impl Conn {
     fn new(
         input: Box<dyn Read + Send>,
         output: Box<dyn Write + Send>,
-        child: Option<Child>,
+        child: Option<Running>,
     ) -> Self {
         Self {
             input: BufReader::with_capacity(64 << 10, input),
             output: Some(output),
             child,
+            program: SSH,
             stderr: None,
             stderr_reader: None,
             next_id: 1,
@@ -510,18 +560,12 @@ impl Conn {
         result
     }
 
-    /// The end of the session, with what ssh said, if it said anything.
+    /// The end of the session, with what ssh (or the tmcore started here)
+    /// said, if it said anything.
     fn ended(&mut self) -> Error {
-        // ssh is ending: what it said last may still be on its way. Up to
-        // two seconds for its standard error to close.
+        // It is ending: what it said last may still be on its way.
         if let Some(reader) = self.stderr_reader.take() {
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while !reader.is_finished() && std::time::Instant::now() < until {
-                thread::sleep(std::time::Duration::from_millis(10));
-            }
-            if reader.is_finished() {
-                let _ = reader.join();
-            }
+            wait_a_little(reader);
         }
         let said = self
             .stderr
@@ -532,7 +576,17 @@ impl Conn {
             })
             .filter(|said| !said.is_empty());
         let message = match said {
-            Some(said) => format!("the session ended; ssh said: {}", quoted(&said)),
+            Some(said) => {
+                let message = format!(
+                    "the session ended; {} said: {}",
+                    self.program,
+                    quoted_end(&said)
+                );
+                if self.program == SSH && probe::tmcore_missing(&said) {
+                    return Error::NoTmcore(message);
+                }
+                message
+            }
             None => "the server ended the session".to_owned(),
         };
         Error::Io(io::Error::new(io::ErrorKind::UnexpectedEof, message))
@@ -592,7 +646,7 @@ impl Conn {
         let answered = self.answer(id, name);
         if matches!(
             answered,
-            Err(Error::Protocol(_) | Error::Invalid(_) | Error::Io(_))
+            Err(Error::Protocol(_) | Error::Invalid(_) | Error::Io(_) | Error::NoTmcore(_))
         ) {
             self.output = None;
         }
@@ -704,10 +758,7 @@ impl Drop for Conn {
     fn drop(&mut self) {
         // Closing what the server reads ends the session.
         drop(self.output.take());
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        drop(self.child.take());
     }
 }
 
@@ -749,7 +800,6 @@ mod tests {
         let client = Client::over(
             Box::new(Cursor::new(server_says.as_bytes().to_vec())),
             Box::new(written.clone()),
-            None,
         );
         (client, written)
     }
