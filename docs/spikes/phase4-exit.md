@@ -22,7 +22,8 @@ release builds of the branch of ADR 0015, in a terminal emulated by
 A first run found a fault: a question about the past ended the session of
 a host without history. It was mended, with what three reviews found, and
 the run above is of the build after (the table of the last line, which
-those did not change, is of the first).
+those did not change, is of the first). What a second review found was
+mended after it, and is covered by tests.
 
 The cost: `tm` watching this machine live from its recorder for 30
 seconds, at 120 by 40, took 0.039 s of CPU over all its threads (0.13% of

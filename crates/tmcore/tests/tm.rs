@@ -127,7 +127,7 @@ impl Drop for Watched {
 
 fn reached(news: News) -> Option<(Via, bool)> {
     match news {
-        News::Reached { via, history } => Some((via, history)),
+        News::Reached { via, history, .. } => Some((via, history)),
         _ => None,
     }
 }
@@ -415,6 +415,43 @@ fn a_list_that_cannot_be_read_is_an_error_and_not_an_empty_one() {
     assert!(err.contains("line 1") && err.contains("agentles"), "{err}");
     // This machine alone does not need it.
     assert_eq!(tm(&setup, &["overview"]).2, 0);
+}
+
+#[test]
+fn a_bad_answer_about_the_past_is_said_and_the_host_reached_again() {
+    let dir = TempDir::new().unwrap();
+    let _recorder = Recorder::start(dir.path());
+    let setup = setup(dir.path());
+    // A server whose answers from history lack a field.
+    let script = format!(
+        "#!/bin/sh\nXDG_RUNTIME_DIR='{}' '{TMCORE}' stdio | sed -u 's/\"requested_ms\"/\"r\"/'\n",
+        dir.path().display()
+    );
+    std::fs::write(&setup.ways.ssh, script).unwrap();
+    let watched = Watched::start("odd", &setup);
+    watched.desk.watch(Watch::Live);
+    let now = watched.until(|news| match news {
+        News::Now(moment) => Some(moment),
+        _ => None,
+    });
+    watched.desk.watch(Watch::Past);
+    let started = Instant::now();
+    // Refused in good order until something is written.
+    loop {
+        watched.desk.at(now.at_ms);
+        let why = watched.until(|news| match news {
+            News::Then { found, .. } => Some(found.unwrap_err()),
+            _ => None,
+        });
+        if why.contains("requested_ms") {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(25), "{why}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(watched.until(reached).1);
+    watched.desk.watch(Watch::Live);
+    watched.until(|news| matches!(news, News::Now(_)).then_some(()));
 }
 
 #[test]

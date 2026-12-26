@@ -146,6 +146,8 @@ pub struct Seat {
     since: Instant,
     /// How far the host's clock is ahead of the one here.
     ahead_ms: i64,
+    /// How far apart its own figures are.
+    host_ms: u64,
     pub samples: VecDeque<Sample>,
     /// The time asked about last that was answered.
     pub then: Option<(u64, Found<Moment>)>,
@@ -155,10 +157,12 @@ pub struct Seat {
 }
 
 /// How far a clock that shows `there_ms` is ahead of one that shows
-/// `here_ms`; 0 if that is not to be minded, or cannot be.
-fn ahead(there_ms: u64, here_ms: u64) -> i64 {
+/// `here_ms`; 0 if that is not to be minded, as what it said may be up to
+/// `age_ms` old, or cannot be.
+fn ahead(there_ms: u64, here_ms: u64, age_ms: u64) -> i64 {
     let differ = there_ms.abs_diff(here_ms);
-    if !(CLOCKS_DIFFER_MS..CLOCKS_AT_MOST_MS).contains(&differ) {
+    let least = CLOCKS_DIFFER_MS.saturating_add(age_ms);
+    if !(least..CLOCKS_AT_MOST_MS).contains(&differ) {
         return 0;
     }
     let differ = i64::try_from(differ).unwrap_or(0);
@@ -210,7 +214,7 @@ impl Seat {
 
     fn sampled(&mut self, now_ms: u64, new: impl IntoIterator<Item = Sample>) {
         for sample in new {
-            self.ahead_ms = ahead(sample.at_ms, now_ms);
+            self.ahead_ms = ahead(sample.at_ms, now_ms, self.host_ms);
             // The clock there may have been set back.
             if (self.samples.back()).is_some_and(|last| sample.at_ms <= last.at_ms) {
                 self.samples.clear();
@@ -283,6 +287,7 @@ impl App {
                 heard: None,
                 since: Instant::now(),
                 ahead_ms: 0,
+                host_ms: 0,
                 samples: VecDeque::new(),
                 then: None,
                 past: None,
@@ -517,20 +522,40 @@ impl App {
         let Some(seat) = self.seats.get_mut(index) else {
             return;
         };
-        if index == self.current && !matches!(news, News::Samples(_) | News::Past { .. }) {
+        if index == self.current
+            && !matches!(news, News::Samples(_) | News::Same | News::Past { .. })
+        {
             self.order = None;
         }
         match news {
             News::Reaching => {
                 seat.link = Link::Reaching;
                 seat.heard = None;
+                seat.since = Instant::now();
             }
-            News::Reached { via, history } => {
+            News::Reached {
+                via,
+                history,
+                host_ms,
+            } => {
                 seat.link = Link::Up { via, history };
                 seat.since = Instant::now();
-                // It may be a history that was not there before.
-                seat.asked = None;
+                seat.host_ms = host_ms;
+                // What the session before left unanswered is asked again.
+                // Not what it did answer: that may be what ended it.
+                let answered = seat.past.as_ref().map(|(period, _)| *period);
+                if seat.asked.map(|(period, _)| period) != answered {
+                    seat.asked = None;
+                }
+                let then = seat.then.as_ref().map(|(of, _)| *of);
+                if index == self.current
+                    && let Some(at_ms) = self.at_ms
+                    && then != Some(at_ms)
+                {
+                    self.asks.push(Ask::At(index, at_ms));
+                }
             }
+            News::Same => seat.heard = seat.heard.map(|_| Instant::now()),
             News::Down { why, retry } => {
                 seat.link = Link::Down {
                     why: clean(&why),
@@ -590,15 +615,18 @@ impl App {
         }
     }
 
-    /// Ends a session that has stopped answering, to begin another.
+    /// Ends a session that has stopped answering, or does not begin to, to
+    /// begin another.
     fn give_up(&mut self) {
         let waiting = self.waiting();
         for (index, seat) in self.seats.iter_mut().enumerate() {
-            if !matches!(seat.link, Link::Up { .. }) {
+            if !matches!(seat.link, Link::Up { .. } | Link::Reaching) {
                 continue;
             }
+            let reaching = seat.link == Link::Reaching;
             let shown = index == self.current;
             let silent = match (shown, self.at_ms) {
+                _ if reaching => seat.since,
                 (true, Some(_)) if !waiting => continue,
                 (true, Some(_)) => seat.since,
                 _ => seat.heard.unwrap_or(seat.since).max(seat.since),
@@ -642,6 +670,8 @@ impl App {
             return;
         }
         self.asks.push(Ask::Watch(self.current, Watch::Glance));
+        // In the past it was not asked how it is.
+        self.seats[self.current].since = Instant::now();
         self.current = index;
         self.picked = None;
         self.top = 0;
@@ -812,7 +842,7 @@ impl App {
             KeyCode::Char('p') => {
                 self.show_host((self.current + self.seats.len() - 1) % self.seats.len());
             }
-            KeyCode::Char('r') if self.lost() => {
+            KeyCode::Char('r') if self.lost() || self.seat().link == Link::Reaching => {
                 self.seats[self.current].since = Instant::now();
                 self.asks.push(Ask::Retry(self.current));
             }
@@ -892,8 +922,8 @@ impl App {
         match code {
             KeyCode::Esc => {}
             KeyCode::Enter if typed.trim().is_empty() => {}
-            KeyCode::Enter => match self.clock.parse(&typed) {
-                Ok(at_ms) if at_ms >= self.clock.now_ms() => self.go_live(),
+            KeyCode::Enter => match self.clock.parse_at(&typed, self.now_ms()) {
+                Ok(at_ms) if at_ms >= self.now_ms() => self.go_live(),
                 Ok(at_ms) => self.go_to(at_ms),
                 Err(wrong) => self.over = Over::Time(typed, Some(clean(&wrong))),
             },
@@ -942,7 +972,12 @@ pub(super) mod tests {
 
     pub(crate) fn up(app: &mut App, index: usize) {
         let (via, history) = (Via::Recorder, true);
-        app.news(index, News::Reached { via, history });
+        let reached = News::Reached {
+            via,
+            history,
+            host_ms: 1000,
+        };
+        app.news(index, reached);
     }
 
     /// The host's own figures at these times.
@@ -1114,6 +1149,62 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_host_that_does_not_begin_to_answer_is_tried_again() {
+        let mut app = app(vec![Host::Local, ssh("web")]);
+        app.news(0, News::Reaching);
+        app.asks();
+        press(&mut app, &[KeyCode::Char('r')]);
+        assert_eq!(app.asks(), [Ask::Retry(0)]);
+        app.seats[0].since = ago(100);
+        app.tick();
+        assert_eq!(app.asks(), [Ask::Retry(0)]);
+    }
+
+    #[test]
+    fn a_host_left_in_the_past_keeps_its_session() {
+        let mut app = app(vec![Host::Local, ssh("web")]);
+        up(&mut app, 1);
+        app.news(0, News::Now(Box::new(busy())));
+        press(&mut app, &[KeyCode::Left]);
+        let at_ms = app.at_ms.unwrap();
+        let found = Ok(Box::new(busy()));
+        app.news(0, News::Then { at_ms, found });
+        (app.seats[0].heard, app.seats[0].since) = (Some(ago(200)), ago(200));
+        app.tick();
+        press(&mut app, &[KeyCode::Char('n')]);
+        assert!(!app.asks().contains(&Ask::Retry(0)));
+    }
+
+    #[test]
+    fn what_a_lost_session_left_is_asked_again_and_what_it_answered_is_not() {
+        let mut app = app(vec![Host::Local]);
+        press(&mut app, &[KeyCode::Left]);
+        let (at_ms, period) = (app.at_ms.unwrap(), app.period());
+        app.asks();
+        up(&mut app, 0);
+        app.tick();
+        assert_eq!(app.asks(), [Ask::At(0, at_ms), Ask::Period(0, period)]);
+        let bad = || "not to be made sense of".to_owned();
+        app.news(
+            0,
+            News::Then {
+                at_ms,
+                found: Err(bad()),
+            },
+        );
+        app.news(
+            0,
+            News::Past {
+                period,
+                found: Err(bad()),
+            },
+        );
+        up(&mut app, 0);
+        app.tick();
+        assert_eq!(app.asks(), []);
+    }
+
+    #[test]
     fn what_another_visit_to_the_past_found_is_not_shown_again() {
         let mut app = app(vec![Host::Local]);
         app.news(0, News::Now(Box::new(busy())));
@@ -1140,18 +1231,22 @@ pub(super) mod tests {
     #[test]
     fn now_is_what_the_clock_of_the_host_says() {
         let mut app = app(vec![Host::Local]);
-        let mut said = |at_ms| {
-            sampled(&mut app, [at_ms].into_iter());
+        let said = |app: &mut App, at_ms| {
+            sampled(app, [at_ms].into_iter());
             let until_ms = app.period().until_ms;
             app.tick();
             until_ms
         };
-        assert_eq!(said(NOW - 3000), NOW);
-        assert_eq!(said(NOW - 360_000), NOW - 360_000);
-        assert_eq!(said(NOW + 360_000), NOW + 360_000);
+        assert_eq!(said(&mut app, NOW - 3000), NOW);
+        assert_eq!(said(&mut app, NOW - 360_000), NOW - 360_000);
+        assert_eq!(said(&mut app, NOW + 360_000), NOW + 360_000);
+        // Not a clock, but figures that are further apart.
+        app.seats[0].host_ms = 60_000;
+        sampled(&mut app, [NOW - 50_000].into_iter());
+        assert_eq!(app.period().until_ms, NOW);
         // No clock at all.
-        assert_eq!(said(0), NOW);
-        assert_eq!(said(u64::MAX), NOW);
+        assert_eq!(said(&mut app, 0), NOW);
+        assert_eq!(said(&mut app, u64::MAX), NOW);
     }
 
     #[test]
@@ -1197,7 +1292,7 @@ pub(super) mod tests {
         // Its timeline is asked for once it has been reached.
         up(&mut app, 1);
         app.tick();
-        assert!(matches!(app.asks()[..], [Ask::Period(1, _)]));
+        assert!(matches!(app.asks()[..], [Ask::At(1, _), Ask::Period(1, _)]));
         app.tick();
         assert_eq!(app.asks(), []);
         press(&mut app, &[KeyCode::Char('n'), KeyCode::Char('n')]);

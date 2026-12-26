@@ -82,7 +82,11 @@ pub enum News {
     Reached {
         via: Via,
         history: bool,
+        /// How far apart the host's own figures are.
+        host_ms: u64,
     },
+    /// It answers, and has nothing new.
+    Same,
     /// Lost, or not reached; it is tried again after `retry`.
     Down {
         why: String,
@@ -229,16 +233,6 @@ impl Desk {
         }
         !wish.quit
     }
-
-    /// Puts back a question that a lost host did not answer, unless
-    /// another was asked since.
-    fn put_back(&self, taken: &Wish) {
-        let mut wish = self.lock();
-        if wish.watch == Watch::Past {
-            wish.at_ms = wish.at_ms.or(taken.at_ms);
-        }
-        wish.period = wish.period.or(taken.period);
-    }
 }
 
 pub struct Worker {
@@ -306,7 +300,12 @@ impl Worker {
     /// Answers wishes for as long as the host does.
     fn serve(&self, mut session: Session) -> Result<(), Error> {
         let (via, history) = (session.via(), session.has_history());
-        if self.say(News::Reached { via, history }).is_err() {
+        let reached = News::Reached {
+            via,
+            history,
+            host_ms: session.host_ms(),
+        };
+        if self.say(reached).is_err() {
             return Ok(());
         }
         let probed = via == Via::Agentless;
@@ -322,13 +321,10 @@ impl Worker {
             if wish.quit {
                 return Ok(());
             }
-            if let Err(error) = self.questions(&mut session, &wish, &machine) {
-                // What broke the protocol would break it again.
-                if matches!(error, Error::Io(_)) {
-                    self.desk.put_back(&wish);
-                }
-                return Err(error);
+            if wish.retry {
+                return Err(Error::Io(std::io::Error::other("ended to try again")));
             }
+            self.questions(&mut session, &wish, &machine)?;
             let now = Instant::now();
             let every = match (wish.watch, probed) {
                 (Watch::Not | Watch::Past, _) => {
@@ -344,23 +340,29 @@ impl Worker {
             if wish.watch == watched && now < next {
                 continue;
             }
+            if wish.watch != watched && wish.watch == Watch::Live {
+                // The newest, though it may have been said before.
+                (last_snapshot, next_snapshot) = (0, now);
+            }
             watched = wish.watch;
             next = now + every;
+            let mut same = true;
             // The figures come every second, and set the pace.
             if wish.watch == Watch::Live
                 && let Some(new) = session.host_samples(last_sample, LIVE_WAIT_MS)?
                 && let Some(newest) = new.samples.last()
             {
                 last_sample = newest.number;
+                same = false;
                 let samples = new.samples.into_iter().map(|new| new.sample);
                 if self.say(News::Samples(samples.collect())).is_err() {
                     return Ok(());
                 }
             }
-            if Instant::now() < next_snapshot {
-                continue;
-            }
-            if let Some(new) = session.snapshot_after(last_snapshot, 0)? {
+            if Instant::now() >= next_snapshot
+                && let Some(new) = session.snapshot_after(last_snapshot, 0)?
+            {
+                same = false;
                 next_snapshot = Instant::now() + SNAPSHOT_EVERY;
                 last_snapshot = new.number;
                 let moment = Moment::of_snapshot(new.snapshot);
@@ -369,6 +371,9 @@ impl Worker {
                     return Ok(());
                 }
             }
+            if same && self.say(News::Same).is_err() {
+                return Ok(());
+            }
             if probed {
                 // From its end: a reading takes a while itself.
                 next = Instant::now() + every;
@@ -376,35 +381,64 @@ impl Worker {
         }
     }
 
-    /// Answers the questions about the past. An error ends the session;
-    /// what the host refuses, or cannot be made anything of, does not, and
-    /// is said.
+    /// Answers the questions about the past. What the host refuses is
+    /// said. So is what cannot be made anything of, but that also ends the
+    /// session, as the client then takes nothing more. A question that a
+    /// broken connection leaves is asked again by the screen.
     fn questions(
         &self,
         session: &mut Session,
         wish: &Wish,
         machine: &Option<Machine>,
     ) -> Result<(), Error> {
+        // To ask a session without one is no fault of the host's.
+        let known = session.has_history();
+        let none = "no history is recorded there";
         if let Some(at_ms) = wish.at_ms {
-            let found = refused(moment_at(session, at_ms, machine))?.map(Box::new);
+            let found = match known {
+                true => refused(moment_at(session, at_ms, machine)),
+                false => Ok(Err(none.to_owned())),
+            };
             // Nobody left to hear it: the next wish is to quit.
-            let _ = self.say(News::Then { at_ms, found });
+            let say = |found| drop(self.say(News::Then { at_ms, found }));
+            answer(found, say)?;
         }
         if let Some(period) = wish.period {
-            let found = refused(timeline(session, period))?.map(Box::new);
-            let _ = self.say(News::Past { period, found });
+            let found = match known {
+                true => refused(timeline(session, period)),
+                false => Ok(Err(none.to_owned())),
+            };
+            let say = |found| drop(self.say(News::Past { period, found }));
+            answer(found, say)?;
         }
         Ok(())
     }
 }
 
-/// What the host refuses is an answer, and so is one that breaks the
-/// limits; anything else is an error.
+/// Says what was found, or that it was nothing to be made sense of.
+fn answer<T>(
+    found: Result<Result<T, String>, Error>,
+    say: impl FnOnce(Result<Box<T>, String>),
+) -> Result<(), Error> {
+    match found {
+        Ok(found) => {
+            say(found.map(Box::new));
+            Ok(())
+        }
+        Err(error) => {
+            if !matches!(error, Error::Io(_)) {
+                say(Err(error.to_string()));
+            }
+            Err(error)
+        }
+    }
+}
+
+/// What the host refuses is an answer; anything else is an error.
 fn refused<T>(result: Result<T, Error>) -> Result<Result<T, String>, Error> {
     match result {
         Ok(found) => Ok(Ok(found)),
         Err(Error::Remote { message, .. }) => Ok(Err(message)),
-        Err(Error::Invalid(why)) => Ok(Err(why)),
         Err(error) => Err(error),
     }
 }
@@ -423,7 +457,11 @@ fn timeline(session: &mut Session, period: Period) -> Result<Timeline, Error> {
     let Period { since_ms, until_ms } = period;
     let series = session.series(Some(since_ms), Some(until_ms), POINTS)?;
     // The figures are worth showing without them.
-    let mut events = refused(session.events(Some(since_ms), Some(until_ms)))?;
+    let mut events = match refused(session.events(Some(since_ms), Some(until_ms))) {
+        Ok(events) => events,
+        Err(error @ Error::Io(_)) => return Err(error),
+        Err(error) => Err(error.to_string()),
+    };
     if let Ok(events) = &mut events {
         events.retain(|event| (since_ms..=until_ms).contains(&event.at_ms));
         events.drain(..events.len().saturating_sub(MAX_EVENTS));
@@ -444,16 +482,9 @@ mod tests {
         let taken = desk.take(Duration::ZERO);
         assert_eq!((taken.watch, taken.at_ms), (Watch::Past, Some(2)));
         assert_eq!(desk.take(Duration::ZERO).at_ms, None);
-        // Not answered: asked again, unless there is a newer question.
-        desk.put_back(&taken);
-        assert_eq!(desk.take(Duration::ZERO).at_ms, Some(2));
-        desk.at(3);
-        desk.put_back(&taken);
-        assert_eq!(desk.take(Duration::ZERO).at_ms, Some(3));
-        // Nor once nobody looks at the past any more.
+        // Nobody waits for it once the past is left.
         desk.at(4);
         desk.watch(Watch::Live);
-        desk.put_back(&taken);
         assert_eq!(desk.take(Duration::ZERO).at_ms, None);
     }
 

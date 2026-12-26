@@ -127,5 +127,5 @@ fn it_ends_when_the_window_is_closed() {
     let mut shown = Shown::start();
     shown.terminal = File::open("/dev/null").unwrap();
     // Not by a panic on the way out.
-    assert_eq!(shown.ended().signal(), None);
+    assert_eq!(shown.ended().code(), Some(1));
 }

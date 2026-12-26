@@ -36,16 +36,18 @@ mockups; the rest is the author's). Builds on
    stays on the screen, with NO ANSWER and since when, and no status until
    it says how it is again. A question that a broken connection left is
    asked again.
-   - A host watched live that says nothing for 10 seconds (45 by the
-     probe) is shown as lost too, and after 90 its session is ended and
-     another begun.
-6. **What a host refuses, an answer that breaks the limits, or a host
-   without history** is said, and does not end its session.
+   - A host watched live that answers nothing for 10 seconds (45 by the
+     probe) is shown as lost too. After 90, or if it has not begun to
+     answer by then, its session is ended and another begun.
+6. **What a host refuses, or a host without history,** is said, and does
+   not end its session. An answer that breaks the limits is said too and
+   not asked for again, but the session is over, and another begun.
 7. **ratatui with crossterm**, without its default features. Colors are
    the terminal's own; with `NO_COLOR` there are none, and lines of a
    graph differ by what they are drawn with.
 8. **Now is what the host's clock says** where that is more than ten
-   seconds from this machine's.
+   seconds from this machine's, for a time that is typed too. `--at` goes
+   by this machine's: no host has been reached yet.
 
 ## Consequences
 

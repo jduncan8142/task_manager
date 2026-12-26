@@ -195,6 +195,14 @@ impl Session {
         self.via
     }
 
+    /// How far apart the host's own figures are; 0 from the probe.
+    pub fn host_ms(&self) -> u64 {
+        match &self.reached {
+            Reached::Client(client) => client.hello().intervals.host_ms,
+            Reached::Agentless { .. } => 0,
+        }
+    }
+
     /// Whether there is a history to ask.
     pub fn has_history(&self) -> bool {
         match &self.reached {
