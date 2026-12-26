@@ -17,7 +17,7 @@ Each record states the context, the decision, and what follows from it.
 | [0007](0007-footprint-budget.md) | The recorder's CPU budget | Accepted in part (2026-12-21; decision 3 awaits the maintainer) |
 | [0008](0008-protocol.md) | The protocol and `tmcore stdio` | Accepted (2026-12-21) |
 | [0009](0009-socket.md) | The recorder's socket | Accepted (2026-12-21) |
-| [0010](0010-client.md) | `tm-client` | Accepted (2026-12-21) |
+| [0010](0010-client.md) | `tm-client` | Accepted (2026-12-21); fan-out and the project's own host list added by 0013 |
 | [0011](0011-agentless-probe.md) | The agentless probe | Accepted (2026-12-21) |
 | [0012](0012-builds.md) | Builds for musl and aarch64 | Accepted (2026-12-21) |
 | [0013](0013-tm-command-line.md) | `tm`, the command line | Accepted (2026-12-26) |

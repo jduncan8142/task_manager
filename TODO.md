@@ -136,7 +136,7 @@ Then:
   - The GUI mockups, which are not in the repository, assume totals per app (CPU, memory, threads, disk, network), and figures per device as well, for any minute of the week
 - [x] Bound and validate snapshots read from another host (sizes, counts, `schema_version`, 128 MiB line cap): `tm_client::check`, ADR 0010
   - [x] Control characters: passed on as they come, as in local snapshots, for front ends to escape when they show them (the author's reading, told to the maintainer 2026-12-21); `tm` escapes them with what tmcore uses (`tm_schema::text`)
-  - [ ] Events read through a map in `tm-schema`: a large unknown field costs a reader more than its bytes (ADR 0010)
+  - [x] Events are read a field at a time: an unknown one is passed over and not kept (it cost a reader many times its bytes, ADR 0010)
 - [ ] Every sink re-applies redaction to data it did not collect (`tm` does, through `tm-client`'s sessions, ADR 0013; export and MCP to come)
 
 ## Phase 4 — CLI/TUI

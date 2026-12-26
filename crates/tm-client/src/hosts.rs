@@ -88,6 +88,9 @@ pub fn parse(text: &str) -> Result<Vec<Host>, Error> {
             (Some(word), _) => return Err(bad(format!("{} is not understood", quoted(word)))),
         };
         let host = Host::named(name, agentless).map_err(|error| bad(error.to_string()))?;
+        if agentless && host == Host::Local {
+            return Err(bad("this machine is not read by the probe".into()));
+        }
         if !found.iter().any(|known| known.name() == host.name()) {
             found.push(host);
         }
@@ -148,7 +151,12 @@ mod tests {
 
     #[test]
     fn a_line_that_names_no_host_is_an_error_with_its_number() {
-        for bad in ["web\n-oProxyCommand=x", "web\nnas agentles", "web\na b c"] {
+        for bad in [
+            "web\n-oProxyCommand=x",
+            "web\nnas agentles",
+            "web\na b c",
+            "web\nlocal agentless",
+        ] {
             let error = parse(bad).unwrap_err().to_string();
             assert!(error.starts_with("line 2: "), "{bad:?} gave {error}");
         }

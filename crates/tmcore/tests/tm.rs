@@ -56,9 +56,9 @@ fn setup(dir: &Path) -> Setup {
         format!(
             "#!/bin/sh\n\
              case \"$*\" in\n\
-             *' -- web tmcore stdio') exec env -u XDG_RUNTIME_DIR -u RUNTIME_DIRECTORY XDG_STATE_HOME='{}' '{TMCORE}' stdio --interval 1 ;;\n\
+             *' -- web tmcore stdio'*) exec env -u XDG_RUNTIME_DIR -u RUNTIME_DIRECTORY XDG_STATE_HOME='{}' '{TMCORE}' stdio --interval 1 --no-redact ;;\n\
              *' -- nas sh -s') exec sh -s ;;\n\
-             *' -- nas tmcore stdio') echo 'sh: 1: tmcore: not found' >&2; exit 127 ;;\n\
+             *' -- nas tmcore stdio'*) echo 'sh: 1: tmcore: not found' >&2; exit 127 ;;\n\
              esac\n\
              echo 'ssh: connect to host down port 22: No route to host' >&2\n\
              exit 255\n",
@@ -193,6 +193,52 @@ fn several_hosts_answer_together_and_one_that_is_down_is_said() {
     assert_eq!(err.matches("no history").count(), 2, "{err}");
 }
 
+/// A process with a secret on its command line, ended when dropped.
+struct Secret(Child);
+
+impl Secret {
+    fn start() -> Self {
+        let mut sh = Command::new("sh");
+        // `read` waits on the pipe, so nothing else is started.
+        sh.args(["-c", "read x", "tm-test", "--password=hunter2"]);
+        Self(sh.stdin(Stdio::piped()).spawn().unwrap())
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_secret_is_masked_here_whatever_the_host_does_unless_asked_not_to() {
+    let dir = TempDir::new().unwrap();
+    let setup = setup(dir.path());
+    let _secret = Secret::start();
+    // `web` runs tmcore without masking; `nas` is read by the probe; and
+    // a tmcore is started here.
+    for host in ["web", "nas", "local"] {
+        let (out, err, status) = tm(&setup, &["ps", "tm-test", "--host", host]);
+        assert_eq!((err.as_str(), status), ("", 0), "{host}");
+        assert!(out.contains("--password=***"), "{host}: {out}");
+        assert!(!out.contains("hunter2"), "{host}: {out}");
+        let (out, _, _) = tm(&setup, &["ps", "tm-test", "--host", host, "--no-redact"]);
+        assert!(out.contains("--password=hunter2"), "{host}: {out}");
+    }
+}
+
+#[test]
+fn an_agentless_host_that_is_down_does_not_answer_a_check() {
+    let dir = TempDir::new().unwrap();
+    let setup = setup(dir.path());
+    std::fs::write(dir.path().join("hosts"), "down agentless\n").unwrap();
+    let (out, _, status) = tm(&setup, &["hosts", "--check", "--host", "down"]);
+    assert_eq!(status, 1);
+    assert!(out.contains("No route to host"), "{out}");
+}
+
 #[test]
 fn a_list_that_cannot_be_read_is_an_error_and_not_an_empty_one() {
     let dir = TempDir::new().unwrap();
@@ -201,4 +247,6 @@ fn a_list_that_cannot_be_read_is_an_error_and_not_an_empty_one() {
     let (out, err, status) = tm(&setup, &["overview", "--all"]);
     assert_eq!((out.as_str(), status), ("", 1));
     assert!(err.contains("line 1") && err.contains("agentles"), "{err}");
+    // This machine alone does not need it.
+    assert_eq!(tm(&setup, &["overview"]).2, 0);
 }

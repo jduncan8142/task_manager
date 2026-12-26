@@ -26,7 +26,21 @@ pub fn bytes(bytes: u64) -> String {
 
 /// A fraction as `12.3%`.
 pub fn percent(fraction: f64) -> String {
-    format!("{:.1}%", fraction * 100.0)
+    // No share here is of more than its whole. What another host says
+    // may be, and must not take the room of what stands beside it.
+    if fraction >= 10.0 {
+        return ">999%".into();
+    }
+    format!("{:.1}%", fraction.max(0.0) * 100.0)
+}
+
+/// A number that has no unit (load, CPUs' worth), in few columns whatever
+/// it is.
+pub fn number(value: f64, decimals: usize) -> String {
+    if value >= 1e6 {
+        return ">999999".into();
+    }
+    format!("{:.decimals$}", value.max(0.0))
 }
 
 /// `5 s`, `1.5 s`, `3 min`, `2 h 5 min`, `6 d 4 h`.
@@ -90,7 +104,7 @@ pub fn cpu(of_one: Option<f64>, cpus: Option<u32>) -> (String, String) {
     let Some(of_one) = of_one else {
         return ("-".into(), String::new());
     };
-    let worth = format!("{of_one:.1}");
+    let worth = number(of_one, 1);
     match cpus.filter(|cpus| *cpus > 0) {
         None => ("-".into(), worth),
         Some(cpus) => {
@@ -122,6 +136,15 @@ mod tests {
         assert_eq!(bytes((1 << 20) - 1), "1.0 MiB");
         assert_eq!(bytes(3 << 29), "1.5 GiB");
         assert_eq!(bytes(u64::MAX), "16.0 EiB");
+    }
+
+    #[test]
+    fn numbers_that_cannot_be_take_no_more_room_than_others() {
+        assert_eq!(percent(1e300), ">999%");
+        assert_eq!(percent(-1e300), "0.0%");
+        assert_eq!(number(1e300, 2), ">999999");
+        assert_eq!(number(1.25, 2), "1.25");
+        assert_eq!(cpu(Some(1e300), Some(4)).1, ">999999");
     }
 
     #[test]

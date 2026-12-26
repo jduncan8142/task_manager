@@ -46,7 +46,7 @@ pub fn of(moment: &Moment) -> (Status, Vec<String>) {
     if moment.oom_kills > 0 {
         found.push((
             Status::Degraded,
-            format!("out of memory: {} killed", moment.oom_kills),
+            format!("OOM kills in cgroups: {}", moment.oom_kills),
         ));
     }
     if let Some(available) = moment.memory_available_share() {
@@ -99,7 +99,7 @@ mod tests {
         moment.oom_kills = 2;
         let (status, why) = of(&moment);
         assert_eq!(status, Status::Degraded);
-        assert_eq!(why[0], "out of memory: 2 killed");
+        assert_eq!(why[0], "OOM kills in cgroups: 2");
         assert_eq!(why[1], "memory 97.0%");
         assert_eq!(why.len(), 4);
     }

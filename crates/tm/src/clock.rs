@@ -5,7 +5,7 @@
 use std::time::SystemTime;
 
 use jiff::civil::{Date, Time};
-use jiff::tz::TimeZone;
+use jiff::tz::{AmbiguousOffset, TimeZone};
 use jiff::{Timestamp, ZonedDateTime};
 use tm_schema::when;
 
@@ -82,15 +82,19 @@ impl Clock {
     }
 
     fn local_time(&self, text: &str, now_ms: u64) -> Option<u64> {
-        // A time that a change of the clocks skipped or showed twice is
-        // read as jiff's "compatible" does: the one after the gap, the
-        // first of the two.
         let at = |date: Date, time: Time| {
-            let at = date
-                .to_datetime(time)
-                .to_zoned_datetime(self.zone.clone())
-                .ok()?;
-            u64::try_from(at.timestamp().as_millisecond()).ok()
+            let shown = date.to_datetime(time);
+            let read = || self.zone.to_ambiguous_zoned_datetime(shown);
+            let ms = |at: ZonedDateTime| u64::try_from(at.timestamp().as_millisecond()).ok();
+            // Shown twice, as the clocks went back: the last that has
+            // been. Never shown, as they went forward: the one after.
+            if let AmbiguousOffset::Fold { .. } = read().offset()
+                && let Some(later) = read().later().ok().and_then(ms)
+                && later <= now_ms
+            {
+                return Some(later);
+            }
+            ms(read().compatible().ok()?)
         };
         if let Some((date, time)) = text.split_once([' ', 'T']) {
             return at(Date::strptime("%Y-%m-%d", date).ok()?, time_of_day(time)?);
@@ -141,6 +145,20 @@ mod tests {
         // The forms with a zone, or none needed, are as in tmcore.
         assert_eq!(clock.parse("2023-11-14T22:13:20Z"), Ok(NOW));
         assert_eq!(clock.parse("5m ago"), Ok(NOW - 300_000));
+    }
+
+    #[test]
+    fn a_time_the_clock_showed_twice_is_the_last_of_the_two_that_has_been() {
+        // 2023-11-05: at 2:00 (07:00 UTC) the clocks went back to 1:00.
+        const TURNED: u64 = 1_699_167_600_000;
+        const MINUTE: u64 = 60_000;
+        let parse = |now_ms| {
+            let zone = TimeZone::posix("CST6CDT,M3.2.0,M11.1.0").unwrap();
+            Clock::standing(now_ms, zone).parse("01:30").unwrap()
+        };
+        assert_eq!(parse(TURNED + 45 * MINUTE), TURNED + 30 * MINUTE);
+        // Before it is 1:30 again, it is the first.
+        assert_eq!(parse(TURNED + 15 * MINUTE), TURNED - 30 * MINUTE);
     }
 
     #[test]

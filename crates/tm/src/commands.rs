@@ -13,11 +13,11 @@ use tm_schema::text::{TerminalSafe, printable};
 use tm_schema::{Cgroup, Event, HistoryPoint, Process, RollupCgroup, RollupProcess, Snapshot};
 
 use crate::args::{self, Ask, Command, What, Whom};
-use crate::format::{bytes, clean, clip, cpu, duration, percent, share};
+use crate::format::{bytes, clean, clip, cpu, duration, number, percent, share};
 use crate::status::{self, Status};
 use crate::table::{Align, Table};
 use crate::users::Users;
-use crate::view::{self, By, Machine, Moment, Proc};
+use crate::view::{self, Beside, By, Moment, Proc};
 use crate::{Setup, Terminal};
 
 /// How long one host may take. Reaching one takes ssh up to 15 s, a host
@@ -117,7 +117,13 @@ pub fn run(
 
 /// The hosts a command is for, once each.
 pub fn chosen(whom: &Whom, setup: &Setup) -> io::Result<Vec<Host>> {
-    let list = own_list(setup)?;
+    // Not read for this machine alone: a slip in it is no reason not to
+    // show that.
+    let list = if whom.all || !whom.hosts.is_empty() {
+        own_list(setup)?
+    } else {
+        Vec::new()
+    };
     let mut chosen: Vec<Host> = Vec::new();
     if whom.all {
         chosen.push(Host::Local);
@@ -180,8 +186,8 @@ fn read_ssh_config(path: &Path) -> io::Result<String> {
 /// A host's state as it came, now or then, and how it is shown.
 struct Answer {
     point: Point,
-    /// The machine of a summary, which does not say itself.
-    machine: Option<Machine>,
+    /// What a summary does not say itself.
+    beside: Beside,
 }
 
 enum Point {
@@ -193,7 +199,7 @@ impl Answer {
     fn moment(&self) -> Result<Moment, Error> {
         match &self.point {
             Point::Now(snapshot) => Ok(Moment::of_snapshot((**snapshot).clone())),
-            Point::Then(point) => Moment::from_history((**point).clone(), || self.machine.clone()),
+            Point::Then(point) => Moment::from_history((**point).clone(), self.beside.clone()),
         }
     }
 
@@ -234,8 +240,8 @@ impl Page<'_> {
         ask: impl Fn(&mut Session) -> Result<T, Error> + Send + Sync + 'static,
     ) -> Answers<T> {
         let ways = self.setup.ways.clone();
-        let answers = each(asked, HOST_TIME, move |host| {
-            ask(&mut Session::open(host, &ways, redact)?)
+        let answers = each(asked, HOST_TIME, move |host, leash| {
+            ask(&mut Session::open(host, &ways, redact, leash)?)
         });
         asked.iter().cloned().zip(answers).collect()
     }
@@ -246,18 +252,14 @@ impl Page<'_> {
             Ok(match at_ms {
                 None => Answer {
                     point: Point::Now(Box::new(session.snapshot()?)),
-                    machine: None,
+                    beside: Beside::default(),
                 },
                 Some(at_ms) => {
                     let point = session.at(at_ms)?;
-                    let machine = point
-                        .snapshot
-                        .is_none()
-                        .then(|| view::machine_of(session))
-                        .flatten();
+                    let beside = Beside::of(&point, session);
                     Answer {
                         point: Point::Then(Box::new(point)),
-                        machine,
+                        beside,
                     }
                 }
             })
@@ -374,7 +376,9 @@ impl Page<'_> {
             let Some(answer) = self.answered(&host, answer)? else {
                 continue;
             };
-            let moment = answer.moment().map_err(io::Error::other)?;
+            let Some(moment) = self.answered(&host, answer.moment())? else {
+                continue;
+            };
             let (status, why) = status::of(&moment);
             if self.json {
                 self.line(&overview_json(&host, &answer, status, &why))?;
@@ -396,7 +400,7 @@ impl Page<'_> {
                             .filter(|machine| machine.swap_total > 0)
                             .map(|machine| percent(share(moment.swap_used, machine.swap_total))),
                     ),
-                    format!("{:.2}", moment.load1),
+                    number(moment.load1, 2),
                     or_dash(moment.cpus().map(|cpus| cpus.to_string())),
                     if moment.summary {
                         "-".into()
@@ -412,7 +416,7 @@ impl Page<'_> {
         if rows { self.table(&table) } else { Ok(()) }
     }
 
-    /// One host's overview, and the processes that use the most.
+    /// One host's overview.
     fn one_host(&mut self, moment: &Moment, status: Status, why: &[String]) -> io::Result<()> {
         let machine = moment.machine.as_ref();
         let mut lines: Vec<(&str, String)> = Vec::new();
@@ -441,7 +445,7 @@ impl Page<'_> {
         let load = [Some(moment.load1), moment.load5, moment.load15]
             .into_iter()
             .flatten()
-            .map(|load| format!("{load:.2}"))
+            .map(|load| number(load, 2))
             .collect::<Vec<_>>()
             .join(" ");
         let cpus = machine.map_or(String::new(), |machine| {
@@ -507,7 +511,9 @@ impl Page<'_> {
         full: bool,
         many: bool,
     ) -> io::Result<()> {
-        let mut moment = answer.moment().map_err(io::Error::other)?;
+        let Some(mut moment) = self.answered(host, answer.moment())? else {
+            return Ok(());
+        };
         view::sort_processes(&mut moment.processes, by);
         if let Some(pattern) = pattern {
             moment.processes.retain(|process| process.matches(pattern));
@@ -620,7 +626,9 @@ impl Page<'_> {
         most: Option<usize>,
         many: bool,
     ) -> io::Result<()> {
-        let mut moment = answer.moment().map_err(io::Error::other)?;
+        let Some(mut moment) = self.answered(host, answer.moment())? else {
+            return Ok(());
+        };
         view::sort_cgroups(&mut moment.cgroups, by);
         moment.cgroups.truncate(most.unwrap_or(usize::MAX));
         if self.json {
@@ -831,6 +839,10 @@ impl Page<'_> {
         let asked: Vec<Host> = known.iter().map(|(host, _)| host.clone()).collect();
         let answers = check.then(|| {
             self.ask(&asked, redact, |session| {
+                // Reaching for the probe has not tried it.
+                if session.via() == Via::Agentless {
+                    session.snapshot()?;
+                }
                 Ok((session.via(), session.has_history()))
             })
         });

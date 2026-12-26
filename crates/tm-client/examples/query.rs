@@ -13,8 +13,7 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use std::path::Path;
-
+use tm_client::leash::Reach;
 use tm_client::{Client, Target, probe, ssh_config};
 
 fn main() -> ExitCode {
@@ -54,9 +53,9 @@ fn main() -> ExitCode {
             _ => return usage(),
         };
         let snapshot = if agentless {
-            probe::snapshot(&host, Path::new("ssh"))
+            probe::snapshot(&host, &Reach::by("ssh"))
         } else {
-            probe::live_snapshot(&host, Path::new("ssh"))
+            probe::live_snapshot(&host, &Reach::by("ssh"))
         };
         return match snapshot.and_then(|snapshot| {
             let json = serde_json::to_string(&snapshot).map_err(std::io::Error::other)?;

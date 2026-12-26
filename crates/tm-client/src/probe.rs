@@ -12,7 +12,6 @@
 //! passed over.
 
 use std::io::{self, Read, Write};
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -21,7 +20,8 @@ use std::time::Duration;
 use tm_collect::{HostFacts, MAX_FILE_BYTES, MemSource, Options, Sampler};
 use tm_schema::{Mode, Snapshot};
 
-use crate::{Error, SSH_OPTIONS, Target, check, keep_the_end, quoted};
+use crate::leash::Reach;
+use crate::{Error, SSH_OPTIONS, Target, check, keep_the_end, quoted_end};
 
 /// The script, as `sh -s` on the host reads it.
 pub const SCRIPT: &str = include_str!("probe.sh");
@@ -49,13 +49,13 @@ pub struct Probed {
     pub cgroups_cut: bool,
 }
 
-/// A live snapshot of `host`, through `ssh` (see
-/// [`crate::Client::connect_via`] for how it is run): from `tmcore stdio`
+/// A live snapshot of `host`, reached as
+/// [`crate::Client::connect_via`] does: from `tmcore stdio`
 /// if the host has tmcore, otherwise by the probe. Only a host where
 /// tmcore is not found is probed; any other failure is the answer.
-pub fn live_snapshot(host: &str, ssh: &Path) -> Result<Snapshot, Error> {
+pub fn live_snapshot(host: &str, reach: &Reach) -> Result<Snapshot, Error> {
     let target = Target::ssh(host)?;
-    let from_tmcore = crate::Client::connect_via(&target, ssh).and_then(|mut client| {
+    let from_tmcore = crate::Client::connect_via(&target, reach).and_then(|mut client| {
         let wait = client.hello().limits.max_wait_ms.min(10_000);
         client
             .live_snapshot(0, wait)?
@@ -63,30 +63,25 @@ pub fn live_snapshot(host: &str, ssh: &Path) -> Result<Snapshot, Error> {
             .ok_or_else(|| Error::Invalid("no snapshot yet".into()))
     });
     match from_tmcore {
-        Err(error) if without_tmcore(&error) => snapshot(host, ssh),
+        Err(Error::NoTmcore(_)) => snapshot(host, reach),
         answered => answered,
     }
 }
 
-/// Whether connecting failed because the host has no `tmcore`.
-pub(crate) fn without_tmcore(error: &Error) -> bool {
-    matches!(error, Error::Io(error) if tmcore_missing(&error.to_string()))
+/// Whether the shell on the host said, in a line of what ssh wrote on its
+/// standard error, that it has no `tmcore`.
+pub(crate) fn tmcore_missing(said: &str) -> bool {
+    said.lines().any(|line| {
+        line.contains("tmcore") && (line.contains("not found") || line.contains("No such file"))
+    })
 }
 
-/// Whether the shell on the host said it has no `tmcore`.
-fn tmcore_missing(said: &str) -> bool {
-    said.contains("ssh said:")
-        && said.contains("tmcore")
-        && (said.contains("not found") || said.contains("No such file"))
-}
-
-/// A snapshot of `host`, through `ssh` (see [`crate::Client::connect_via`]
-/// for how it is run), by the probe. Given up after [`PROBE_TIME`].
-pub fn snapshot(host: &str, ssh: &Path) -> Result<Snapshot, Error> {
+/// A snapshot of `host`, through ssh, by the probe. Given up after [`PROBE_TIME`].
+pub fn snapshot(host: &str, reach: &Reach) -> Result<Snapshot, Error> {
     let Target::Ssh(host) = Target::ssh(host)? else {
         return Err(Error::Invalid("not a host".into()));
     };
-    let mut child = Command::new(ssh)
+    let mut child = Command::new(&reach.ssh)
         .args(SSH_OPTIONS)
         .arg("--")
         .arg(&host)
@@ -96,9 +91,8 @@ pub fn snapshot(host: &str, ssh: &Path) -> Result<Snapshot, Error> {
         .stderr(Stdio::piped())
         .spawn()?;
     let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let child = reach.leash.hold(child);
     let (Some(mut stdin), Some(stdout), Some(stderr)) = pipes else {
-        let _ = child.kill();
-        let _ = child.wait();
         return Err(Error::Io(io::Error::other("ssh started without pipes")));
     };
     let (said, saying) = keep_the_end(stderr);
@@ -119,16 +113,14 @@ pub fn snapshot(host: &str, ssh: &Path) -> Result<Snapshot, Error> {
         Ok(_) => receiver.recv_timeout(PROBE_TIME).ok(),
         Err(error) => Some(Err(error)),
     };
-    // Killed before it is waited for: never a pid gone to another
-    // process. Ends the reading thread too, if it still reads.
-    let _ = child.kill();
-    let status = child.wait()?;
+    // Ends the reading thread too, if it still reads.
+    let status = child.end()?;
     if let Some(saying) = saying {
         let _ = saying.join();
     }
     let said = {
         let kept = said.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        quoted(String::from_utf8_lossy(&kept).trim())
+        quoted_end(String::from_utf8_lossy(&kept).trim())
     };
     let Some(read) = read else {
         return Err(Error::Io(io::Error::new(
@@ -152,11 +144,11 @@ pub fn snapshot(host: &str, ssh: &Path) -> Result<Snapshot, Error> {
             "the probe did not finish ({status}); ssh said: {said}"
         )));
     }
-    snapshot_from(&output)
+    snapshot_from(&output, reach.redact)
 }
 
 /// A snapshot from what the script wrote.
-pub fn snapshot_from(output: &[u8]) -> Result<Snapshot, Error> {
+pub fn snapshot_from(output: &[u8], redact: bool) -> Result<Snapshot, Error> {
     let Probed {
         facts,
         captures,
@@ -177,6 +169,7 @@ pub fn snapshot_from(output: &[u8]) -> Result<Snapshot, Error> {
     let options = Options {
         // Two readings: each process's owner and command line at both.
         identity_refresh: 1,
+        redact,
         ..Options::default()
     };
     let mut sampler = Sampler::new(facts, options);
@@ -397,21 +390,20 @@ mod tests {
             capture("1e20 0\n")
         );
         assert!(matches!(
-            snapshot_from(output.as_bytes()),
+            snapshot_from(output.as_bytes(), true),
             Err(Error::Protocol(_))
         ));
     }
 
     #[test]
     fn only_a_missing_tmcore_sends_a_host_to_the_probe() {
-        assert!(tmcore_missing(
-            "the session ended; ssh said: bash: line 1: tmcore: command not found"
-        ));
-        assert!(tmcore_missing(
-            "the session ended; ssh said: sh: tmcore: not found"
-        ));
+        assert!(tmcore_missing(&format!(
+            "{}\nbash: line 1: tmcore: command not found",
+            "Welcome. ".repeat(200)
+        )));
+        assert!(tmcore_missing("sh: tmcore: not found"));
         assert!(!tmcore_missing(
-            "the session ended; ssh said: Permission denied (publickey)."
+            "tmcore hosts\nPermission denied (publickey); key not found."
         ));
     }
 
@@ -458,7 +450,7 @@ mod tests {
                     _ => altered.insert(at, b"F proc/1/stat\n"[(next() % 14) as usize]),
                 }
             }
-            let _ = snapshot_from(&altered);
+            let _ = snapshot_from(&altered, true);
         }
     }
 
@@ -482,7 +474,7 @@ mod tests {
     /// machine.
     #[test]
     fn the_script_makes_a_snapshot_of_this_machine() {
-        let snapshot = snapshot_from(&run_here()).unwrap();
+        let snapshot = snapshot_from(&run_here(), true).unwrap();
         assert!(!snapshot.processes.is_empty());
         let me = std::process::id();
         assert!(snapshot.processes.iter().any(|process| process.pid == me));

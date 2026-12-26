@@ -7,21 +7,24 @@
 //! the caller says not to: what another host sent is masked by its rules,
 //! which may be weaker than these, or not at all.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tm_collect::redact::redact;
+use tm_schema::limits::MAX_PATH_CHARS;
 use tm_schema::protocol::NumberedSnapshot;
 use tm_schema::{Event, HistoryPoint, Snapshot};
 
 use crate::hosts::Host;
-use crate::{Client, Error, Target, probe};
+use crate::leash::{Leash, Reach};
+use crate::{Client, Error, Target, check, probe, quoted};
 
 /// Longest a snapshot is waited for when there is none yet.
 const FIRST_SNAPSHOT_MS: u64 = 10_000;
@@ -54,18 +57,41 @@ impl Ways {
         let on_path = env("PATH")
             .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
             .unwrap_or_default();
-        let tmcore = beside
+        let on_path: Vec<PathBuf> = on_path
             .into_iter()
-            .chain(on_path)
             .filter(|dir| dir.is_absolute())
+            .collect();
+        let tmcore = beside
+            .iter()
+            .chain(&on_path)
             .map(|dir| dir.join("tmcore"))
-            .find(|path| path.is_file());
+            .find(|path| trusted(path));
+        let ssh = on_path
+            .iter()
+            .map(|dir| dir.join("ssh"))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| "/usr/bin/ssh".into());
         Self {
             socket,
             tmcore,
-            ssh: "ssh".into(),
+            ssh,
         }
     }
+}
+
+/// Whether `path` is a program that nobody but this user and root can
+/// have put there or can change: it and its directory belong to one of
+/// them, and are not for everybody to write to. (A `tm` copied to `/tmp`
+/// does not run the `tmcore` someone else left beside it.)
+fn trusted(path: &Path) -> bool {
+    let own = rustix::process::geteuid().as_raw();
+    let ours = |found: &std::fs::Metadata| {
+        (found.uid() == own || found.uid() == 0) && found.mode() & 0o002 == 0
+    };
+    let file = std::fs::metadata(path);
+    let dir = path.parent().map(std::fs::metadata);
+    matches!((file, dir), (Ok(file), Some(Ok(dir)))
+        if file.is_file() && file.mode() & 0o111 != 0 && ours(&file) && ours(&dir))
 }
 
 /// How a host is answering.
@@ -106,7 +132,7 @@ pub struct TierInfo {
 
 enum Reached {
     Client(Box<Client>),
-    Agentless { host: String, ssh: PathBuf },
+    Agentless { host: String, reach: Reach },
 }
 
 /// A host, reached.
@@ -120,21 +146,27 @@ pub struct Session {
 
 impl Session {
     /// Reaches `host`. With `redact`, command lines are masked by this
-    /// program's rules too.
-    pub fn open(host: &Host, ways: &Ways, redact: bool) -> Result<Self, Error> {
+    /// program's rules too, and without, by none that can be turned off
+    /// from here. What it starts to reach the host is held by `leash`.
+    pub fn open(host: &Host, ways: &Ways, redact: bool, leash: &Leash) -> Result<Self, Error> {
+        let reach = Reach {
+            ssh: ways.ssh.clone(),
+            redact,
+            leash: leash.clone(),
+        };
         let (reached, via) = match host {
-            Host::Local => local(ways)?,
+            Host::Local => local(ways, &reach)?,
             Host::Ssh { name, agentless } => {
                 let probed = || Reached::Agentless {
                     host: name.clone(),
-                    ssh: ways.ssh.clone(),
+                    reach: reach.clone(),
                 };
                 if *agentless {
                     (probed(), Via::Agentless)
                 } else {
-                    match Client::connect_via(&Target::ssh(name)?, &ways.ssh) {
+                    match Client::connect_via(&Target::ssh(name)?, &reach) {
                         Ok(client) => (Reached::Client(Box::new(client)), Via::Ssh),
-                        Err(error) if probe::without_tmcore(&error) => (probed(), Via::Agentless),
+                        Err(Error::NoTmcore(_)) => (probed(), Via::Agentless),
                         Err(error) => return Err(error),
                     }
                 }
@@ -169,8 +201,8 @@ impl Session {
     ) -> Result<Option<NumberedSnapshot>, Error> {
         let mut numbered = match &mut self.reached {
             Reached::Client(client) => client.live_snapshot(after, wait_ms)?,
-            Reached::Agentless { host, ssh } => {
-                let snapshot = probe::snapshot(host, ssh)?;
+            Reached::Agentless { host, reach } => {
+                let snapshot = probe::snapshot(host, reach)?;
                 self.probed += 1;
                 Some(NumberedSnapshot {
                     number: self.probed,
@@ -219,8 +251,11 @@ impl Session {
 
     pub fn history_info(&mut self) -> Result<HistoryInfo, Error> {
         let info = self.with_history()?.history_info()?;
-        serde_json::from_str(info.get())
-            .map_err(|error| Error::Invalid(format!("history.info: {error}")))
+        let info: HistoryInfo = serde_json::from_str(info.get()).map_err(|error| {
+            Error::Invalid(format!("history.info: {}", quoted(&error.to_string())))
+        })?;
+        check::text("history directory", &info.dir, MAX_PATH_CHARS)?;
+        Ok(info)
     }
 
     fn with_history(&mut self) -> Result<&mut Client, Error> {
@@ -243,7 +278,7 @@ impl Session {
 
 /// This machine: its recorder, or a tmcore started for the session if
 /// none answers, or the one that does has no room.
-fn local(ways: &Ways) -> Result<(Reached, Via), Error> {
+fn local(ways: &Ways, reach: &Reach) -> Result<(Reached, Via), Error> {
     let refused = match &ways.socket {
         Some(socket) => match Client::connect(&Target::Local(socket.clone())) {
             Ok(client) => return Ok((Reached::Client(Box::new(client)), Via::Recorder)),
@@ -259,64 +294,64 @@ fn local(ways: &Ways) -> Result<(Reached, Via), Error> {
             format!("no recorder answers here{why}, and there is no tmcore to start"),
         )));
     };
-    let client = Client::start(Path::new(tmcore))?;
+    let client = Client::start(tmcore, reach)?;
     Ok((Reached::Client(Box::new(client)), Via::Started))
 }
 
 /// Asks each of `hosts` at the same time (at most [`AT_ONCE`]), and
-/// returns the answers in their order. A host that has not answered after
-/// `at_most` is given up: its answer is an error, and its thread is left
-/// behind to end with the program.
+/// returns the answers in their order. A host that has not answered
+/// `at_most` after it was asked is given up: its answer is an error, the
+/// programs `ask` started with the leash it was given are ended, and the
+/// next host takes its place.
 pub fn each<T: Send + 'static>(
     hosts: &[Host],
     at_most: Duration,
-    ask: impl Fn(&Host) -> Result<T, Error> + Send + Sync + 'static,
+    ask: impl Fn(&Host, &Leash) -> Result<T, Error> + Send + Sync + 'static,
 ) -> Vec<Result<T, Error>> {
-    let hosts: Arc<[Host]> = hosts.into();
     let ask = Arc::new(ask);
-    let next = Arc::new(AtomicUsize::new(0));
     let (sender, receiver) = mpsc::channel();
-    let workers = hosts.len().min(AT_ONCE);
-    for _ in 0..workers {
-        let (hosts, ask, next, sender) = (
-            Arc::clone(&hosts),
-            Arc::clone(&ask),
-            Arc::clone(&next),
-            sender.clone(),
-        );
-        // One that does not start leaves its share to the others.
-        let _ = thread::Builder::new().spawn(move || {
-            while let Some((index, host)) = {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                hosts.get(index).map(|host| (index, host))
-            } {
-                if sender.send((index, ask(host))).is_err() {
-                    return;
+    let mut answers: Vec<Option<Result<T, Error>>> = hosts.iter().map(|_| None).collect();
+    let mut waiting = hosts.iter().cloned().enumerate();
+    // Those being asked, the one asked first in front.
+    let mut asked: VecDeque<(usize, Instant, Leash)> = VecDeque::new();
+    loop {
+        while asked.len() < AT_ONCE
+            && let Some((index, host)) = waiting.next()
+        {
+            let leash = Leash::default();
+            let (ask, sender, held) = (Arc::clone(&ask), sender.clone(), leash.clone());
+            let started = thread::Builder::new().spawn(move || {
+                let _ = sender.send((index, ask(&host, &held)));
+            });
+            match started {
+                Ok(_) => asked.push_back((index, Instant::now() + at_most, leash)),
+                Err(error) => answers[index] = Some(Err(error.into())),
+            }
+        }
+        let Some((_, until, _)) = asked.front() else {
+            break;
+        };
+        match receiver.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            // One given up may still answer: it is not waited for.
+            Ok((index, answer)) => {
+                if let Some(at) = asked.iter().position(|(asked, ..)| *asked == index) {
+                    asked.remove(at);
+                    answers[index] = Some(answer);
                 }
             }
-        });
+            Err(_) => {
+                if let Some((index, _, leash)) = asked.pop_front() {
+                    leash.end();
+                    answers[index] = Some(Err(Error::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("no answer after {} s", at_most.as_secs()),
+                    ))));
+                }
+            }
+        }
     }
-    drop(sender);
-    let mut answers: Vec<Option<Result<T, Error>>> = hosts.iter().map(|_| None).collect();
-    let rounds = u32::try_from(hosts.len().div_ceil(AT_ONCE)).unwrap_or(u32::MAX);
-    let deadline = Instant::now() + at_most.saturating_mul(rounds);
-    // Ends when every worker is done, or at the deadline.
-    while let Ok((index, answer)) =
-        receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-    {
-        answers[index] = Some(answer);
-    }
-    answers
-        .into_iter()
-        .map(|answer| {
-            answer.unwrap_or_else(|| {
-                Err(Error::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("no answer after {} s", at_most.as_secs()),
-                )))
-            })
-        })
-        .collect()
+    // Every host was asked, and each was answered or given up.
+    answers.into_iter().flatten().collect()
 }
 
 #[cfg(test)]
@@ -332,7 +367,7 @@ mod tests {
     #[test]
     fn answers_come_back_in_order_however_many_hosts_there_are() {
         let hosts = hosts(AT_ONCE * 2 + 3);
-        let answers = each(&hosts, Duration::from_secs(20), |host| {
+        let answers = each(&hosts, Duration::from_secs(20), |host, _| {
             // The first are the slowest.
             let n: u64 = host.name()[1..].parse().unwrap();
             thread::sleep(Duration::from_millis(20u64.saturating_sub(n)));
@@ -340,20 +375,39 @@ mod tests {
         });
         let names: Vec<_> = answers.into_iter().map(Result::unwrap).collect();
         assert_eq!(names, hosts.iter().map(Host::name).collect::<Vec<_>>());
-        assert!(each(&[], Duration::from_secs(1), |_| Ok(())).is_empty());
+        assert!(each(&[], Duration::from_secs(1), |_, _| Ok(())).is_empty());
     }
 
     #[test]
-    fn a_host_that_does_not_answer_does_not_hold_up_the_others() {
-        let answers = each(&hosts(3), Duration::from_millis(300), |host| {
-            if host.name() == "h1" {
-                thread::sleep(Duration::from_secs(5));
+    fn hosts_that_do_not_answer_are_ended_and_make_room_for_the_others() {
+        let hosts = hosts(AT_ONCE + 2);
+        let (sender, ended) = mpsc::channel();
+        let sender = std::sync::Mutex::new(sender);
+        let started = Instant::now();
+        let answers = each(&hosts, Duration::from_secs(1), move |host, leash| {
+            // As many as are asked at once hang, each on a program.
+            if host.name()[1..].parse::<usize>().unwrap() < AT_ONCE {
+                let sender = sender.lock().unwrap().clone();
+                let mut sleep = std::process::Command::new("sleep");
+                let mut child = sleep
+                    .arg("60")
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()?;
+                let mut output = child.stdout.take().unwrap();
+                let _running = leash.hold(child);
+                io::Read::read_to_end(&mut output, &mut Vec::new())?;
+                let _ = sender.send(());
             }
             Ok(())
         });
-        assert!(answers[0].is_ok() && answers[2].is_ok());
-        let error = answers[1].as_ref().unwrap_err().to_string();
-        assert!(error.contains("no answer"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let error = answers[0].as_ref().unwrap_err().to_string();
+        assert!(error.contains("no answer after 1 s"), "{error}");
+        assert_eq!(answers.iter().filter(|answer| answer.is_ok()).count(), 2);
+        // Their programs were ended, which ended their threads.
+        for _ in 0..AT_ONCE {
+            ended.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
     }
 
     #[test]
@@ -363,19 +417,38 @@ mod tests {
             tmcore: None,
             ssh: "ssh".into(),
         };
-        let Err(error) = Session::open(&Host::Local, &ways, true) else {
+        let Err(error) = Session::open(&Host::Local, &ways, true, &Leash::default()) else {
             panic!("nothing to reach");
         };
         assert!(error.to_string().contains("no tmcore to start"), "{error}");
     }
 
     #[test]
-    fn a_tmcore_on_a_relative_path_is_not_run() {
+    fn programs_are_found_only_where_nobody_else_could_have_put_them() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(dir.path().join("tmcore"), "").unwrap();
+        let (tmcore, ssh) = (dir.path().join("tmcore"), dir.path().join("ssh"));
+        std::fs::write(&tmcore, "").unwrap();
+        std::fs::write(&ssh, "").unwrap();
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
         let ways = |path: String| Ways::find(|name| (name == "PATH").then(|| path.clone().into()));
-        let found = ways(format!("bin:.:{}", dir.path().display())).tmcore;
-        assert_eq!(found, Some(dir.path().join("tmcore")));
-        assert_eq!(ways("bin:.".into()).tmcore, None);
+        let here = || ways(format!("bin:.:{}", dir.path().display()));
+        // Not a program.
+        assert_eq!(here().tmcore, None);
+        mode(&tmcore, 0o755);
+        assert_eq!(here().tmcore, Some(tmcore.clone()));
+        assert_eq!(here().ssh, ssh);
+        // For everybody to write to: the file, then its directory.
+        mode(&tmcore, 0o757);
+        assert_eq!(here().tmcore, None);
+        mode(&tmcore, 0o755);
+        mode(dir.path(), 0o1777);
+        assert_eq!(here().tmcore, None);
+        // Relative entries are passed over.
+        let relative = ways("bin:.".into());
+        assert_eq!(relative.tmcore, None);
+        assert_eq!(relative.ssh, Path::new("/usr/bin/ssh"));
     }
 }

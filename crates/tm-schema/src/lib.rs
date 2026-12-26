@@ -75,7 +75,6 @@ pub use history::{
 };
 
 use schemars::{JsonSchema, Schema, json_schema};
-use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Size limits a writer applies to text that comes from the host. A reader of
@@ -564,59 +563,147 @@ pub(crate) mod bounded {
     }
 }
 
+/// A field of an event as it came: only text and numbers are kept, since
+/// no field known here is anything else.
+enum Field {
+    Text(String),
+    Whole(u64),
+    Number(f64),
+    Null,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for Field {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+        struct FieldVisitor;
+        impl<'de> Visitor<'de> for FieldVisitor {
+            type Value = Field;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Field, E> {
+                Ok(Field::Other)
+            }
+            fn visit_u64<E>(self, value: u64) -> Result<Field, E> {
+                Ok(Field::Whole(value))
+            }
+            fn visit_i64<E>(self, value: i64) -> Result<Field, E> {
+                Ok(Field::Number(value as f64))
+            }
+            fn visit_f64<E>(self, value: f64) -> Result<Field, E> {
+                Ok(Field::Number(value))
+            }
+            fn visit_str<E>(self, value: &str) -> Result<Field, E> {
+                Ok(Field::Text(value.to_owned()))
+            }
+            fn visit_unit<E>(self) -> Result<Field, E> {
+                Ok(Field::Null)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Field, A::Error> {
+                while list.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Field::Other)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Field, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Field::Other)
+            }
+        }
+        deserializer.deserialize_any(FieldVisitor)
+    }
+}
+
 /// Reads an event by hand instead of through serde's flattened, internally
 /// tagged machinery. That machinery accepts a number as the kind (a variant
 /// index, which the JSON Schema rejects and which would change meaning when
-/// a variant is added) and buffers the whole event several times over.
+/// a variant is added) and buffers the whole event several times over. Here
+/// nothing is kept of a field that is not known, however large it is.
 impl<'de> Deserialize<'de> for Event {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+
         #[derive(Deserialize)]
-        struct OomKill {
-            cgroup: String,
-        }
-        #[derive(Deserialize)]
-        struct PressureHigh {
-            resource: Resource,
-            cgroup: Option<String>,
-            #[serde(deserialize_with = "finite::read")]
-            avg10: f64,
-        }
-        fn fields<T: serde::de::DeserializeOwned, E: serde::de::Error>(
-            fields: serde_json::Map<String, serde_json::Value>,
-        ) -> Result<T, E> {
-            serde_json::from_value(serde_json::Value::Object(fields)).map_err(E::custom)
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Name {
+            AtMs,
+            Kind,
+            Cgroup,
+            Resource,
+            Avg10,
+            #[serde(other)]
+            Other,
         }
 
-        let mut event = serde_json::Map::deserialize(deserializer)?;
-        let at_ms = event
-            .remove("at_ms")
-            .ok_or_else(|| D::Error::missing_field("at_ms"))?;
-        let at_ms = u64::deserialize(at_ms).map_err(D::Error::custom)?;
-        let kind = match event.remove("kind") {
-            Some(serde_json::Value::String(kind)) => kind,
-            Some(_) => return Err(D::Error::custom("event `kind` must be a string")),
-            None => return Err(D::Error::missing_field("kind")),
-        };
-        let kind = match kind.as_str() {
-            "oom_kill" => {
-                let OomKill { cgroup } = fields(event)?;
-                EventKind::OomKill { cgroup }
+        struct EventVisitor;
+        impl<'de> Visitor<'de> for EventVisitor {
+            type Value = Event;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an event")
             }
-            "pressure_high" => {
-                let PressureHigh {
-                    resource,
-                    cgroup,
-                    avg10,
-                } = fields(event)?;
-                EventKind::PressureHigh {
-                    resource,
-                    cgroup,
-                    avg10,
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Event, A::Error> {
+                let (mut at_ms, mut kind) = (None, None);
+                let (mut cgroup, mut resource, mut avg10) = (None, None, None);
+                while let Some(name) = map.next_key::<Name>()? {
+                    let field = match name {
+                        Name::AtMs => &mut at_ms,
+                        Name::Kind => &mut kind,
+                        Name::Cgroup => &mut cgroup,
+                        Name::Resource => &mut resource,
+                        Name::Avg10 => &mut avg10,
+                        Name::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                            continue;
+                        }
+                    };
+                    *field = Some(map.next_value::<Field>()?);
                 }
+                // The fields of a kind are looked at only for that kind: a
+                // later one may use the same names for something else.
+                let wrong = |name: &str| A::Error::custom(format_args!("event `{name}` is wrong"));
+                let at_ms = match at_ms {
+                    Some(Field::Whole(at_ms)) => at_ms,
+                    Some(_) => return Err(wrong("at_ms")),
+                    None => return Err(A::Error::missing_field("at_ms")),
+                };
+                let kind = match kind {
+                    Some(Field::Text(kind)) => kind,
+                    Some(_) => return Err(A::Error::custom("event `kind` must be a string")),
+                    None => return Err(A::Error::missing_field("kind")),
+                };
+                let kind = match kind.as_str() {
+                    "oom_kill" => EventKind::OomKill {
+                        cgroup: match cgroup {
+                            Some(Field::Text(cgroup)) => cgroup,
+                            Some(_) => return Err(wrong("cgroup")),
+                            None => return Err(A::Error::missing_field("cgroup")),
+                        },
+                    },
+                    "pressure_high" => EventKind::PressureHigh {
+                        resource: match resource {
+                            Some(Field::Text(name)) => Resource::named(&name),
+                            Some(_) => return Err(wrong("resource")),
+                            None => return Err(A::Error::missing_field("resource")),
+                        },
+                        cgroup: match cgroup {
+                            Some(Field::Text(cgroup)) => Some(cgroup),
+                            Some(Field::Null) | None => None,
+                            Some(_) => return Err(wrong("cgroup")),
+                        },
+                        avg10: match avg10 {
+                            Some(Field::Number(share)) if share.is_finite() => share,
+                            Some(Field::Whole(share)) => share as f64,
+                            Some(_) => return Err(wrong("avg10")),
+                            None => return Err(A::Error::missing_field("avg10")),
+                        },
+                    },
+                    _ => EventKind::Unknown,
+                };
+                Ok(Event { at_ms, kind })
             }
-            _ => EventKind::Unknown,
-        };
-        Ok(Event { at_ms, kind })
+        }
+        deserializer.deserialize_map(EventVisitor)
     }
 }
 
@@ -699,13 +786,18 @@ pub(crate) mod finite {
 /// as `Unknown`.
 macro_rules! from_name {
     ($type:ident { $($name:literal => $variant:expr),+ $(,)? }) => {
-        impl<'de> Deserialize<'de> for $type {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let name = String::deserialize(deserializer)?;
-                Ok(match name.as_str() {
+        impl $type {
+            pub(crate) fn named(name: &str) -> Self {
+                match name {
                     $($name => $variant,)+
                     _ => $type::Unknown,
-                })
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $type {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                String::deserialize(deserializer).map(|name| Self::named(&name))
             }
         }
     };
@@ -1312,16 +1404,66 @@ mod tests {
         assert!(serde_json::from_str::<CpuCore>(r#"{"id":0,"usage":1e999}"#).is_err());
     }
 
+    #[test]
+    fn an_event_with_a_share_that_is_not_finite_is_not_read() {
+        use serde::de::value::{Error, MapDeserializer};
+        // Not from JSON, which has no way to write these.
+        enum Value {
+            Text(&'static str),
+            Number(f64),
+            Whole(u64),
+        }
+        impl<'de> serde::de::IntoDeserializer<'de> for Value {
+            type Deserializer = Self;
+            fn into_deserializer(self) -> Self {
+                self
+            }
+        }
+        impl<'de> Deserializer<'de> for Value {
+            type Error = Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Error> {
+                match self {
+                    Self::Text(text) => visitor.visit_str(text),
+                    Self::Number(number) => visitor.visit_f64(number),
+                    Self::Whole(whole) => visitor.visit_u64(whole),
+                }
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+        let read = |share| {
+            Event::deserialize(MapDeserializer::new(
+                [
+                    ("at_ms", Value::Whole(1)),
+                    ("kind", Value::Text("pressure_high")),
+                    ("resource", Value::Text("io")),
+                    ("avg10", Value::Number(share)),
+                ]
+                .into_iter(),
+            ))
+        };
+        assert!(read(0.5).is_ok());
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(read(bad).is_err());
+        }
+    }
+
     /// Every float in the model must go through `finite`, in both
     /// directions. This reads the source, because nothing in the type
     /// system would notice a new field that forgot the attribute.
     #[test]
     fn every_float_field_is_checked_for_finiteness() {
         // Ten floats of the snapshot model are checked in both directions.
-        // The eleventh, `avg10` of the pressure event, appears twice, each
-        // checked one way by design: once in the enum (written by the
-        // derive) and once in the hand-written reader.
-        assert_eq!(float_checks(include_str!("lib.rs")), (10, 2, vec![]));
+        // The eleventh, `avg10` of the pressure event, is checked by the
+        // attribute when written. The hand-written reader checks it itself:
+        // see `an_event_with_a_share_that_is_not_finite_is_not_read`.
+        assert_eq!(float_checks(include_str!("lib.rs")), (10, 1, vec![]));
         // The history types: three in `Stat`, two each in the process and
         // cgroup summaries.
         assert_eq!(float_checks(include_str!("history.rs")), (7, 0, vec![]));
@@ -1416,6 +1558,12 @@ mod tests {
                     cgroup: "/a".into()
                 },
             }
+        );
+        assert_eq!(
+            read(r#"{"at_ms":3,"kind":"later","cgroup":{"a":[1]},"avg10":null}"#)
+                .unwrap()
+                .kind,
+            EventKind::Unknown
         );
         assert_eq!(
             read(r#"{"at_ms":3,"kind":"unknown"}"#).unwrap().kind,

@@ -54,7 +54,8 @@ pub struct Moment {
     pub memory_available: u64,
     pub swap_used: u64,
     pub pressure: Waiting,
-    /// OOM kills in the window. A summary does not hold them.
+    /// Cgroups in which the kernel killed for memory in the window. A
+    /// summary does not hold them: see [`Beside`].
     pub oom_kills: usize,
     pub processes: Vec<Proc>,
     pub cgroups: Vec<Group>,
@@ -134,11 +135,7 @@ impl Moment {
                 })
         };
         let (host, memory) = (snapshot.host, &snapshot.memory);
-        let oom_kills = snapshot
-            .events
-            .iter()
-            .filter(|event| matches!(event.kind, EventKind::OomKill { .. }))
-            .count();
+        let oom_kills = oom_kills(&snapshot.events);
         Self {
             at_ms: snapshot.taken_at_ms,
             window_ms: snapshot.interval_ms,
@@ -175,14 +172,14 @@ impl Moment {
         }
     }
 
-    /// A summary, with the machine as it is known from elsewhere.
-    pub fn of_rollup(rollup: Rollup, machine: Option<Machine>) -> Self {
+    /// A summary, with what it does not say itself.
+    pub fn of_rollup(rollup: Rollup, beside: Beside) -> Self {
         let avg = |stat: &Option<tm_schema::Stat>| stat.as_ref().map(|stat| stat.avg);
         Self {
             at_ms: rollup.end_ms,
             window_ms: rollup.end_ms.saturating_sub(rollup.start_ms),
             summary: true,
-            machine,
+            machine: beside.machine,
             cpu: rollup.cpu_usage.avg,
             per_cpu: Vec::new(),
             load1: rollup.load1.avg,
@@ -195,21 +192,17 @@ impl Moment {
                 memory: avg(&rollup.pressure.memory),
                 io: avg(&rollup.pressure.io),
             },
-            oom_kills: 0,
+            oom_kills: beside.oom_kills,
             processes: rollup.processes.into_iter().map(Proc::from).collect(),
             cgroups: rollup.cgroups.into_iter().map(Group::from).collect(),
         }
     }
 
-    /// What `session`'s history holds about `at_ms`. A summary does not
-    /// say how large the machine is; `machine` is asked for that.
-    pub fn from_history(
-        point: HistoryPoint,
-        machine: impl FnOnce() -> Option<Machine>,
-    ) -> Result<Self, Error> {
+    /// An answer from history, with what goes beside it if it is a summary.
+    pub fn from_history(point: HistoryPoint, beside: Beside) -> Result<Self, Error> {
         match (point.snapshot, point.rollup) {
             (Some(snapshot), _) => Ok(Self::of_snapshot(snapshot)),
-            (None, Some(rollup)) => Ok(Self::of_rollup(rollup, machine())),
+            (None, Some(rollup)) => Ok(Self::of_rollup(rollup, beside)),
             (None, None) => Err(Error::Invalid("history answered with nothing".into())),
         }
     }
@@ -225,9 +218,46 @@ impl Moment {
     }
 }
 
-/// The machine a session is with, as it is now.
-pub fn machine_of(session: &mut Session) -> Option<Machine> {
-    Moment::of_snapshot(session.snapshot().ok()?).machine
+/// What a summary leaves out.
+#[derive(Debug, Clone, Default)]
+pub struct Beside {
+    /// The machine as it is now.
+    pub machine: Option<Machine>,
+    pub oom_kills: usize,
+}
+
+impl Beside {
+    /// Asks `session` for what `point` leaves out: nothing for a
+    /// snapshot. What cannot be had is left out here too, rather than the
+    /// summary with it.
+    pub fn of(point: &HistoryPoint, session: &mut Session) -> Self {
+        let Some(rollup) = point.rollup.as_ref().filter(|_| point.snapshot.is_none()) else {
+            return Self::default();
+        };
+        let machine = session.snapshot().ok();
+        let events = session.events(Some(rollup.start_ms), Some(rollup.end_ms));
+        let mut events = events.unwrap_or_default();
+        // Asked for to the second.
+        events.retain(|event| (rollup.start_ms..=rollup.end_ms).contains(&event.at_ms));
+        Self {
+            machine: machine.and_then(|snapshot| Moment::of_snapshot(snapshot).machine),
+            oom_kills: oom_kills(&events),
+        }
+    }
+}
+
+/// In how many cgroups the kernel killed for memory.
+fn oom_kills(events: &[Event]) -> usize {
+    let mut cgroups: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::OomKill { cgroup } => Some(cgroup.as_str()),
+            _ => None,
+        })
+        .collect();
+    cgroups.sort_unstable();
+    cgroups.dedup();
+    cgroups.len()
 }
 
 impl From<Process> for Proc {

@@ -52,7 +52,8 @@ tm hosts --check                     # which hosts are known and answer
 reached with your own `ssh`, by key: with tmcore on it, `ssh host tmcore
 stdio` is asked, and without, a read-only script reads `/proc` and leaves
 nothing behind (no history then). Hosts that `--all` stands for are
-listed in `~/.config/tm/hosts`, one a line. `--json` prints a line of
+listed in `~/.config/tm/hosts`, one a line, with `agentless` after
+those to read with the script without looking for tmcore. `--json` prints a line of
 JSON for each host. The exit status is 1 if a host could not be asked.
 
 CPU% is of the whole machine, with the CPUs' worth beside it where that

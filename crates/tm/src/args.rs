@@ -25,8 +25,8 @@ Which hosts (this machine if none is named):
   --host <HOST>      A host as ssh is given it, or \"local\"; may be given
                      more than once
   --all              This machine and every host in tm's own list
-  --agentless        Read the hosts with the probe, without looking for
-                     tmcore there
+  --agentless        Read the hosts reached over ssh with the probe,
+                     without looking for tmcore there
 
 Options for overview, top, ps and cgroups:
   --at <WHEN>        As it was then, from recorded history: \"14:05\",
@@ -45,8 +45,8 @@ Options for events:
 
 Other options:
   --json             Print JSON, a line for each host
-  --no-redact        Show command lines as they came, without masking
-                     what looks like a secret in them again
+  --no-redact        Do not mask what looks like a secret in command
+                     lines (what a recorder masked stays masked)
   -V, --version      Print version information
   -h, --help         Print this help
 
