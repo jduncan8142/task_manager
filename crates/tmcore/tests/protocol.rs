@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tm_schema::protocol::{Hello, HostNotice, HostSamples, NumberedSnapshot, SnapshotNotice};
-use tm_schema::{Event, HistoryPoint, Snapshot};
+use tm_schema::{Event, HistoryPoint, Series, Snapshot};
 use tm_store::{Config, Store};
 
 /// tmcore, with no runtime directory unless one is given: a recorder
@@ -185,6 +185,7 @@ fn hello_comes_first_and_says_what_the_server_offers() {
     assert_eq!(hello.intervals.snapshot_ms, 1000);
     assert_eq!(hello.intervals.host_ms, 1000);
     assert_eq!(session.error_code("history.info", json!({})), -32002);
+    assert_eq!(session.error_code("history.series", json!({})), -32002);
     assert_eq!(session.error_code("no.such", json!({})), -32601);
     assert_eq!(
         session.error_code("live.host", json!({"after": "x"})),
@@ -284,6 +285,20 @@ fn history_questions_are_answered_by_a_reader_process() {
     assert!(info["dir"].as_str().unwrap().ends_with("history"), "{info}");
     let events: Vec<Event> = session.result("history.events", json!({"since_ms": 0}));
     assert!(events.is_empty());
+    let period = json!({"since_ms": at_ms - 3_600_000, "until_ms": at_ms + 60_000});
+    let series: Series = session.result("history.series", period);
+    assert_eq!((series.points.len(), series.step_ms), (1, 60_000));
+    assert_eq!(series.points[0].samples, 1);
+    // An hour in 61 points is a point a minute, also off the second.
+    let since_ms = at_ms - 1_800_123;
+    let hour = json!({"since_ms": since_ms, "until_ms": since_ms + 3_600_000, "points": 61});
+    let series: Series = session.result("history.series", hour);
+    assert_eq!(series.step_ms, 60_000);
+    // A number of points out of bounds is brought within them.
+    for points in [0, u32::MAX] {
+        let series: Series = session.result("history.series", json!({"points": points}));
+        assert_eq!(series.points.len(), 1);
+    }
     // A time with nothing recorded is an error, and the session goes on.
     assert_eq!(
         session.error_code("history.at", json!({"at_ms": 1000})),

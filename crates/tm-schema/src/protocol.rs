@@ -10,7 +10,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{Capabilities, Event, HostSample, Mode, Snapshot, bounded, limits};
+use crate::{Capabilities, Event, HostSample, Mode, Series, Snapshot, bounded, limits};
 
 /// The version of the protocol this model describes. Version 0 is
 /// unstable, as schema version 0 is.
@@ -26,6 +26,7 @@ pub mod method {
     pub const HISTORY_AT: &str = "history.at";
     pub const HISTORY_EVENTS: &str = "history.events";
     pub const HISTORY_INFO: &str = "history.info";
+    pub const HISTORY_SERIES: &str = "history.series";
 }
 
 /// Error codes beyond JSON-RPC's own (-32700 to -32600).
@@ -216,6 +217,20 @@ pub struct EventList(
     pub Vec<Event>,
 );
 
+/// The parameters of `history.series`. The answer is a [`crate::Series`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SeriesParams {
+    /// Where the period begins; with the oldest summary kept if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+    /// Where it ends; now if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
+    /// Most points wanted, 512 if absent. Brought within 2 and 2,048.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<u32>,
+}
+
 /// The JSON Schema of every parameter and result type, pretty-printed: an
 /// object whose `$defs` hold each by name.
 pub fn protocol_schema_string() -> String {
@@ -233,6 +248,8 @@ pub fn protocol_schema_string() -> String {
         at_params: AtParams,
         events_params: EventsParams,
         events: EventList,
+        series_params: SeriesParams,
+        series: Series,
     }
     let schema = schemars::schema_for!(Protocol);
     serde_json::to_string_pretty(&schema).expect("a JSON Schema always serializes")

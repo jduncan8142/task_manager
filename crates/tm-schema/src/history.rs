@@ -124,6 +124,44 @@ pub struct HistoryPoint {
     pub rollup: Option<Rollup>,
 }
 
+/// The host's figures over a period, for a timeline: the one-minute
+/// summaries kept, several merged into each point where the period has
+/// more of them than points were asked for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Series {
+    pub schema_version: u32,
+    /// The period answered for.
+    pub since_ms: u64,
+    pub until_ms: u64,
+    /// What each point covers: whole minutes.
+    pub step_ms: u64,
+    /// Oldest first, at most one for each step. A step in which nothing
+    /// was recorded has none. The last minute or two are not in it until
+    /// they are written.
+    ///
+    /// At most 2,048; a longer list is refused when read.
+    #[serde(deserialize_with = "bounded::series_points")]
+    #[schemars(length(max = limits::MAX_SERIES_POINTS))]
+    pub points: Vec<SeriesPoint>,
+    /// Records of the period that were damaged and left out.
+    pub damaged_records: u64,
+}
+
+/// One step of a [`Series`]. Means are over all samples in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SeriesPoint {
+    /// Where the step begins: a multiple of [`Series::step_ms`], so the
+    /// first may begin before the period does.
+    pub at_ms: u64,
+    /// Number of snapshots summarized.
+    pub samples: u32,
+    pub cpu_usage: Stat,
+    pub load1: Stat,
+    pub memory_available: ByteStat,
+    pub swap_used: ByteStat,
+    pub pressure: RollupPressure,
+}
+
 /// How detailed the stored data for a point in time is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

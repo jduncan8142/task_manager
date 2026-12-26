@@ -60,6 +60,9 @@ fn the_local_recorder_answers_through_its_socket() {
     let host = client.live_host(0, 10_000).unwrap();
     assert!(!host.samples.is_empty());
     assert!(client.history_info().unwrap().get().starts_with('{'));
+    // Nothing may have been written yet; the answer is one all the same.
+    let series = client.history_series(Some(0), None, 100).unwrap();
+    assert!(series.points.len() <= 1, "{series:?}");
     client.subscribe(false, true).unwrap();
     match client.next_notice().unwrap() {
         Some(Notice::Snapshot(notice)) => assert!(notice.number > snapshot.number),

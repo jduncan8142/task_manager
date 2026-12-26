@@ -398,8 +398,7 @@ impl Backend for Segments {
         let mut found = Vec::new();
         for (index, (name, path)) in segments.iter().enumerate() {
             // Records start within the segment's hour or day and may end a
-            // little after it. (Only events are read this way so far, and
-            // theirs do not: the margin is for any tier.)
+            // little after it: a minute's summary may, at midnight.
             let ends_by = Self::group_end(tier, *name).saturating_add(LONGEST_RECORD_MS);
             if name / span * span > to_ms || ends_by <= from_ms {
                 continue;

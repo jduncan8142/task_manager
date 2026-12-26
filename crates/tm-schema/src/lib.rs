@@ -71,7 +71,8 @@ pub mod text;
 pub mod when;
 
 pub use history::{
-    ByteStat, HistoryPoint, Resolution, Rollup, RollupCgroup, RollupPressure, RollupProcess, Stat,
+    ByteStat, HistoryPoint, Resolution, Rollup, RollupCgroup, RollupPressure, RollupProcess,
+    Series, SeriesPoint, Stat,
 };
 
 use schemars::{JsonSchema, Schema, json_schema};
@@ -117,6 +118,8 @@ pub mod limits {
     pub const MAX_HOST_SAMPLES: usize = 1024;
     /// Most events in one answer to `history.events`.
     pub const MAX_HISTORY_EVENTS: usize = 262_144;
+    /// Most points in one answer to `history.series`.
+    pub const MAX_SERIES_POINTS: usize = 2048;
 }
 
 /// Major version of the data model. Bumped only for breaking changes.
@@ -563,6 +566,7 @@ pub(crate) mod bounded {
         versions: limits::MAX_VERSIONS, "versions";
         host_samples: limits::MAX_HOST_SAMPLES, "host samples";
         history_events: limits::MAX_HISTORY_EVENTS, "recorded events";
+        series_points: limits::MAX_SERIES_POINTS, "points";
     }
 }
 
@@ -1108,6 +1112,36 @@ mod tests {
     }
 
     #[test]
+    fn a_series_round_trips_matches_its_schema_and_is_bounded() {
+        let rollup = rollup();
+        let point = SeriesPoint {
+            at_ms: 1_700_000_100_000,
+            samples: rollup.samples,
+            cpu_usage: rollup.cpu_usage,
+            load1: rollup.load1,
+            memory_available: rollup.memory_available,
+            swap_used: rollup.swap_used,
+            pressure: rollup.pressure,
+        };
+        let mut series = Series {
+            schema_version: SCHEMA_VERSION,
+            since_ms: 1_700_000_100_500,
+            until_ms: 1_700_000_200_500,
+            step_ms: 60_000,
+            points: vec![point; limits::MAX_SERIES_POINTS],
+            damaged_records: 0,
+        };
+        let text = serde_json::to_string(&series).unwrap();
+        assert_eq!(serde_json::from_str::<Series>(&text).unwrap(), series);
+        let schema = serde_json::to_value(schemars::schema_for!(Series)).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        assert!(validator.is_valid(&serde_json::to_value(&series).unwrap()));
+        series.points.push(series.points[0].clone());
+        let text = serde_json::to_string(&series).unwrap();
+        assert!(serde_json::from_str::<Series>(&text).is_err());
+    }
+
+    #[test]
     fn a_history_point_of_a_later_kind_is_readable() {
         let schema: Value = serde_json::from_str(&history_schema_string()).unwrap();
         let later = json!({"requested_ms": 5, "resolution": "hourly", "hourly": {"x": 1}});
@@ -1294,6 +1328,7 @@ mod tests {
             versions: limits::MAX_VERSIONS, "versions";
             host_samples: limits::MAX_HOST_SAMPLES, "host samples";
             history_events: limits::MAX_HISTORY_EVENTS, "recorded events";
+            series_points: limits::MAX_SERIES_POINTS, "points";
         }
     }
 
@@ -1315,7 +1350,7 @@ mod tests {
                 Some((name, rest.split_once(',')?.0))
             })
             .collect();
-        assert_eq!(limit_of.len(), 10, "{limit_of:?}");
+        assert_eq!(limit_of.len(), 11, "{limit_of:?}");
         // (lists, unbounded) in a source, before its tests.
         let lists = |source: &str| {
             let source = source.split("#[cfg(test)]").next().unwrap();
@@ -1356,7 +1391,7 @@ mod tests {
             (count, unbounded)
         };
         assert_eq!(lists(lib), (6, vec![]));
-        assert_eq!(lists(include_str!("history.rs")), (3, vec![]));
+        assert_eq!(lists(include_str!("history.rs")), (4, vec![]));
         assert_eq!(lists(include_str!("protocol.rs")), (2, vec![]));
     }
 

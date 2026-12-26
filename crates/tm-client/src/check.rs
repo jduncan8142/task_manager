@@ -9,7 +9,7 @@ use tm_schema::limits::{
 };
 use tm_schema::protocol::Hello;
 use tm_schema::{
-    Capabilities, Event, EventKind, HistoryPoint, HostSample, SCHEMA_VERSION, Snapshot,
+    Capabilities, Event, EventKind, HistoryPoint, HostSample, SCHEMA_VERSION, Series, Snapshot,
 };
 
 use crate::Error;
@@ -84,6 +84,19 @@ pub fn history_point(point: &HistoryPoint) -> Result<(), Error> {
         for cgroup in &rollup.cgroups {
             text("rollup cgroup path", &cgroup.path, MAX_PATH_CHARS)?;
         }
+    }
+    Ok(())
+}
+
+/// Its points are in order and none twice, so that whoever draws them
+/// need not look.
+pub fn series(series: &Series) -> Result<(), Error> {
+    version("series", series.schema_version)?;
+    let in_order = series
+        .points
+        .is_sorted_by(|before, after| before.at_ms < after.at_ms);
+    if series.step_ms == 0 || !in_order {
+        return Err(Error::Invalid("a series out of order".into()));
     }
     Ok(())
 }
@@ -171,6 +184,25 @@ mod tests {
         assert!(text("x", &"é".repeat(66), 64).is_err());
         assert!(text("x", &"a".repeat(65), 64).is_ok());
         assert!(text("x", &"a".repeat(66), 64).is_err());
+    }
+
+    #[test]
+    fn the_points_of_a_series_are_in_order() {
+        let read = |step: u64, points: [u64; 2]| {
+            let stat = serde_json::json!({"min": 0, "avg": 0, "max": 0});
+            let points = points.map(|at_ms| {
+                serde_json::json!({"at_ms": at_ms, "samples": 1, "cpu_usage": stat,
+                    "load1": stat, "memory_available": stat, "swap_used": stat,
+                    "pressure": {}})
+            });
+            let series = serde_json::json!({"schema_version": SCHEMA_VERSION, "since_ms": 0,
+                "until_ms": 9, "step_ms": step, "points": points, "damaged_records": 0});
+            super::series(&serde_json::from_value(series).unwrap())
+        };
+        assert!(read(1, [1, 2]).is_ok());
+        assert!(read(1, [2, 2]).is_err());
+        assert!(read(1, [2, 1]).is_err());
+        assert!(read(0, [1, 2]).is_err());
     }
 
     #[test]

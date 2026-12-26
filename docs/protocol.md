@@ -65,6 +65,7 @@ common the answer is `-32001`.
 | `unsubscribe` | | `true` |
 | `history.at` | `{at_ms}` | a `HistoryPoint` (snapshot or rollup) |
 | `history.events` | `{since_ms?, until_ms?}` | a list of `Event`s |
+| `history.series` | `{since_ms?, until_ms?, points?}` | a `Series`: the host's figures over a period |
 | `history.info` | | what the history holds (as `tmcore history`) |
 
 Live items are numbered in the order the server made them. `after` asks
@@ -98,6 +99,13 @@ ended, since the line cannot be mended. `history.events` answers with at
 most 262,144 events, those recorded first, and does not say
 when its answer was cut short or left out damaged records (the
 command line does, on standard error).
+
+`history.series` is for a timeline. It merges the one-minute summaries
+of the period into at most `points` (512 if absent, and brought within
+2 and 2,048), each covering `step_ms`, a whole number of minutes. A step
+with nothing recorded has no point. Newer minutes than the last one
+written are not in it: `live.host` has the last five. `damaged_records`
+counts what was left out.
 
 ## Errors
 

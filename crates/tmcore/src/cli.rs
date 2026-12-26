@@ -19,6 +19,8 @@ Commands:
              passed on to a running recorder's socket, else sampling in
              this process for as long as it runs
   events     Print recorded events (OOM kills, high pressure) as JSON
+  series     Print the host's figures over a period of the recorded
+             history, a point for each minute or more, as JSON
   history    Print what the recorded history holds, as JSON
 
 Options for query:
@@ -80,6 +82,13 @@ Options for events:
   --state-dir <DIR>     Where the history is
   --pretty              Indent the JSON
 
+Options for series:
+  --since <WHEN>        Start of the period (default: the oldest there is)
+  --until <WHEN>        End of the period (default: now)
+  --points <N>          Print at most N points (2-2048, default 512)
+  --state-dir <DIR>     Where the history is
+  --pretty              Indent the JSON
+
 Options for history:
   --state-dir <DIR>     Where the history is
   --pretty              Indent the JSON
@@ -91,6 +100,9 @@ General options:
 History lives in <state dir>/history. The state directory is --state-dir,
 or else $STATE_DIRECTORY, $XDG_STATE_HOME/tm, or ~/.local/state/tm.
 ";
+
+/// Points of a series when no number is asked for.
+const DEFAULT_POINTS: usize = 512;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -109,6 +121,7 @@ pub enum Command {
     /// output. `store` holds only `--state-dir`, for history questions.
     Stdio(RunArgs),
     Events(EventsArgs),
+    Series(SeriesArgs),
     History(HistoryArgs),
 }
 
@@ -173,6 +186,13 @@ pub struct EventsArgs {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct SeriesArgs {
+    /// The period is asked about as that of events is.
+    pub period: EventsArgs,
+    pub points: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct HistoryArgs {
     pub state_dir: Option<PathBuf>,
     pub pretty: bool,
@@ -188,7 +208,8 @@ pub fn parse(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
             Some("query") => return query(parser),
             Some("run") => return run(parser, false),
             Some("stdio") => return run(parser, true),
-            Some("events") => return events(parser),
+            Some("events") => return period(parser, false),
+            Some("series") => return period(parser, true),
             Some("history") => return history(parser),
             _ => return Err(format!("unknown command {name:?}").into()),
         },
@@ -365,7 +386,9 @@ fn schema(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     Ok(Command::Schema { history, protocol })
 }
 
-fn events(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
+/// `events`, or with `series` that, which has an option more.
+fn period(mut parser: lexopt::Parser, series: bool) -> Result<Command, lexopt::Error> {
+    let mut points = DEFAULT_POINTS;
     let mut args = EventsArgs {
         since: None,
         until: None,
@@ -376,13 +399,23 @@ fn events(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
         match arg {
             Long("since") => args.since = Some(parser.value()?.string()?),
             Long("until") => args.until = Some(parser.value()?.string()?),
+            Long("points") if series => {
+                let most = tm_schema::limits::MAX_SERIES_POINTS as u64;
+                points = number(&mut parser, "--points", 2, most)? as usize;
+            }
             Long("state-dir") => args.state_dir = Some(PathBuf::from(parser.value()?)),
             Long("pretty") => args.pretty = true,
             Short('h') | Long("help") => return Ok(Command::Help),
             other => return Err(other.unexpected()),
         }
     }
-    Ok(Command::Events(args))
+    Ok(match series {
+        true => Command::Series(SeriesArgs {
+            period: args,
+            points,
+        }),
+        false => Command::Events(args),
+    })
 }
 
 fn history(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
@@ -681,6 +714,24 @@ mod tests {
     fn the_history_has_one_format_and_no_option_to_choose_it() {
         let error = parse_args(&["run", "--backend", "segments"]).unwrap_err();
         assert!(error.contains("invalid option '--backend'"), "{error}");
+    }
+
+    #[test]
+    fn series_options() {
+        let Ok(Command::Series(args)) = parse_args(&["series"]) else {
+            panic!("not a series");
+        };
+        assert_eq!((args.points, args.period.since), (DEFAULT_POINTS, None));
+        let typed = ["series", "--since", "1h ago", "--points", "2048"];
+        let Ok(Command::Series(args)) = parse_args(&typed) else {
+            panic!("not a series");
+        };
+        assert_eq!(args.points, 2048);
+        assert_eq!(args.period.since.as_deref(), Some("1h ago"));
+        for points in ["1", "2049", "x"] {
+            assert!(parse_args(&["series", "--points", points]).is_err());
+        }
+        assert!(parse_args(&["events", "--points", "9"]).is_err());
     }
 
     #[test]

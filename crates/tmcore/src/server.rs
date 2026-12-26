@@ -22,9 +22,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use tm_schema::limits::MAX_SERIES_POINTS;
 use tm_schema::protocol::{
     AtParams, EventsParams, Features, Hello, HelloParams, Intervals, Limits, LiveParams,
-    PROTOCOL_VERSION, ServerInfo, SubscribeParams, code, method,
+    PROTOCOL_VERSION, SeriesParams, ServerInfo, SubscribeParams, code, method,
 };
 use tm_schema::{HostSample, Mode, SCHEMA_VERSION, Snapshot};
 
@@ -338,7 +339,12 @@ fn answer(context: &Context, name: &str, params: Value) -> Answer {
             Err(answer) => answer,
         },
         method::UNSUBSCRIBE => Answer::Subscribe(SubscribeParams::default()),
-        method::HISTORY_AT | method::HISTORY_EVENTS | method::HISTORY_INFO if !context.history => {
+        method::HISTORY_AT
+        | method::HISTORY_EVENTS
+        | method::HISTORY_INFO
+        | method::HISTORY_SERIES
+            if !context.history =>
+        {
             Answer::Error(code::NO_HISTORY, "this server has no history to ask".into())
         }
         method::HISTORY_AT => match parse::<AtParams>(params) {
@@ -351,12 +357,23 @@ fn answer(context: &Context, name: &str, params: Value) -> Answer {
         },
         method::HISTORY_EVENTS => match parse::<EventsParams>(params) {
             Ok(EventsParams { since_ms, until_ms }) => {
-                let mut args = vec!["events".to_owned()];
-                if let Some(since_ms) = since_ms {
-                    args.extend(["--since".into(), format!("@{}", since_ms / 1000)]);
-                }
-                if let Some(until_ms) = until_ms {
-                    args.extend(["--until".into(), format!("@{}", until_ms.div_ceil(1000))]);
+                Answer::Reader(about_period("events", since_ms, until_ms))
+            }
+            Err(answer) => answer,
+        },
+        method::HISTORY_SERIES => match parse::<SeriesParams>(params) {
+            Ok(SeriesParams {
+                since_ms,
+                until_ms,
+                points,
+            }) => {
+                // Both ends to the second before: made longer by a second,
+                // a period can need steps twice as long.
+                let until_ms = until_ms.map(|until_ms| until_ms / 1000 * 1000);
+                let mut args = about_period("series", since_ms, until_ms);
+                if let Some(points) = points {
+                    let points = points.clamp(2, MAX_SERIES_POINTS as u32);
+                    args.extend(["--points".into(), points.to_string()]);
                 }
                 Answer::Reader(args)
             }
@@ -365,6 +382,18 @@ fn answer(context: &Context, name: &str, params: Value) -> Answer {
         method::HISTORY_INFO => Answer::Reader(vec!["history".into()]),
         _ => Answer::Error(code::METHOD_NOT_FOUND, "no such method".into()),
     }
+}
+
+/// The arguments of a reader asked about a period, to the second.
+fn about_period(command: &str, since_ms: Option<u64>, until_ms: Option<u64>) -> Vec<String> {
+    let mut args = vec![command.to_owned()];
+    if let Some(since_ms) = since_ms {
+        args.extend(["--since".into(), format!("@{}", since_ms / 1000)]);
+    }
+    if let Some(until_ms) = until_ms {
+        args.extend(["--until".into(), format!("@{}", until_ms.div_ceil(1000))]);
+    }
+    args
 }
 
 /// How long `hello` waits for the first snapshot, whose capabilities it
