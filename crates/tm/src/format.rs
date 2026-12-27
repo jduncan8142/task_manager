@@ -1,47 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Numbers and text as they are shown.
 
+use tm_analyze::figures::{MAXED, MORE_THAN_ONE};
+pub use tm_analyze::figures::{bytes, number, percent, share};
 use tm_schema::text::printable;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-
-/// `0 B`, `12 KiB`, `1.5 GiB`.
-pub fn bytes(bytes: u64) -> String {
-    const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut value = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    // 1023.95 and up would be shown as 1024.0.
-    while value >= 1023.95 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{value:.0} {}", UNITS[unit])
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
-/// A fraction as `12.3%`.
-pub fn percent(fraction: f64) -> String {
-    // No share here is of more than its whole. What another host says
-    // may be, and must not take the room of what stands beside it.
-    if fraction >= 10.0 {
-        return ">999%".into();
-    }
-    format!("{:.1}%", fraction.max(0.0) * 100.0)
-}
-
-/// A number that has no unit (load, CPUs' worth), in few columns whatever
-/// it is.
-pub fn number(value: f64, decimals: usize) -> String {
-    if value >= 1e6 {
-        return ">999999".into();
-    }
-    format!("{:.decimals$}", value.max(0.0))
-}
 
 /// `5 s`, `1.5 s`, `3 min`, `2 h 5 min`, `6 d 4 h`.
 pub fn duration(ms: u64) -> String {
@@ -52,15 +15,6 @@ pub fn duration(ms: u64) -> String {
         2..60 => format!("{minutes} min"),
         60..1440 => format!("{} h {} min", minutes / 60, minutes % 60),
         _ => format!("{} d {} h", minutes / 1440, minutes % 1440 / 60),
-    }
-}
-
-/// The part of `part` in `whole`; 0 of nothing.
-pub fn share(part: u64, whole: u64) -> f64 {
-    if whole == 0 {
-        0.0
-    } else {
-        part as f64 / whole as f64
     }
 }
 
@@ -127,7 +81,7 @@ pub fn cpu(of_one: Option<f64>, cpus: Option<u32>) -> (String, String) {
     match cpus.filter(|cpus| *cpus > 0) {
         None => ("-".into(), worth),
         Some(cpus) => {
-            let beside = if of_one >= 1.05 {
+            let beside = if of_one >= MORE_THAN_ONE {
                 worth
             } else if of_one >= MAXED && cpus > 1 {
                 "!".into()
@@ -139,23 +93,9 @@ pub fn cpu(of_one: Option<f64>, cpus: Option<u32>) -> (String, String) {
     }
 }
 
-/// From this share of one CPU on, a process is shown as using all of it.
-const MAXED: f64 = 0.95;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sizes_have_a_unit_and_one_decimal() {
-        assert_eq!(bytes(0), "0 B");
-        assert_eq!(bytes(1023), "1023 B");
-        assert_eq!(bytes(4096), "4 KiB");
-        assert_eq!(bytes(1 << 20), "1.0 MiB");
-        assert_eq!(bytes((1 << 20) - 1), "1.0 MiB");
-        assert_eq!(bytes(3 << 29), "1.5 GiB");
-        assert_eq!(bytes(u64::MAX), "16.0 EiB");
-    }
 
     #[test]
     fn marks_are_not_heaped_on_a_letter() {

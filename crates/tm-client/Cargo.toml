@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+tm-analyze = { path = "../tm-analyze" }
 tm-schema = { path = "../tm-schema" }
 tm-collect = { path = "../tm-collect" }
 serde = "1.0.229"

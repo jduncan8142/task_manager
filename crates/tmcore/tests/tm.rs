@@ -436,9 +436,11 @@ fn a_bad_answer_about_the_past_is_said_and_the_host_reached_again() {
     });
     watched.desk.watch(Watch::Past);
     let started = Instant::now();
-    // Refused in good order until something is written.
+    // Refused in good order until something is written. The history is
+    // asked to the second before: at its own time, the first snapshot
+    // would never be found.
     loop {
-        watched.desk.at(now.at_ms);
+        watched.desk.at(now.at_ms + 1000);
         let why = watched.until(|news| match news {
             News::Then { found, .. } => Some(found.unwrap_err()),
             _ => None,
@@ -489,5 +491,119 @@ fn the_live_view_is_refused_where_there_is_no_terminal() {
         let (out, err, status) = tm(&setup, args);
         assert_eq!((out.as_str(), status), ("", 1));
         assert!(err.contains("needs a terminal"), "{err}");
+    }
+}
+
+/// Records a history for `web` that ends an hour before now: calm, and
+/// for two minutes something that reads a lot while everything waits.
+/// Returns when that began.
+fn record_trouble(dir: &Path) -> u64 {
+    let query = Command::new(TMCORE).arg("query").output().unwrap();
+    let mut snapshot: tm_schema::Snapshot = serde_json::from_slice(&query.stdout).unwrap();
+    let mut store = tm_store::Store::open(tm_store::Config::new(dir.join("none/tm/history")));
+    let store = store.as_mut().unwrap();
+    let began_ms = (snapshot.taken_at_ms / 60_000 - 60) * 60_000;
+    let mut calm = snapshot.processes[0].clone();
+    calm.cgroup = Some("/app".into());
+    calm.cpu = Some(0.0);
+    let mut reader = calm.clone();
+    (reader.pid, reader.name) = (4242, "rsync".into());
+    reader.cmdline = vec!["rsync".into(), "--password=hunter2".into()];
+    reader.cgroup = Some("/backup.service".into());
+    reader.io = Some(tm_schema::ProcIo {
+        read_bytes: 0,
+        write_bytes: 0,
+        read_bytes_per_s: Some(50 << 20),
+        write_bytes_per_s: None,
+    });
+    snapshot.interval_ms = 5000;
+    snapshot.cpu.usage = 0.1;
+    snapshot.memory.available = snapshot.memory.total / 2;
+    snapshot.cgroups.clear();
+    for step in 0..120 {
+        let at_ms = began_ms - 240_000 + step * 5000;
+        let trouble = (began_ms..began_ms + 120_000).contains(&at_ms);
+        snapshot.taken_at_ms = at_ms;
+        snapshot.processes = vec![calm.clone()];
+        let line = tm_schema::PsiLine {
+            avg10: if trouble { 0.7 } else { 0.0 },
+            avg60: 0.0,
+            avg300: 0.0,
+            total_us: 0,
+        };
+        snapshot.pressure = Some(tm_schema::Pressure {
+            io: Some(tm_schema::PsiResource {
+                some: Some(line),
+                full: None,
+            }),
+            ..Default::default()
+        });
+        snapshot.events.clear();
+        if trouble {
+            snapshot.processes.push(reader.clone());
+        }
+        if at_ms == began_ms {
+            snapshot.events.push(tm_schema::Event {
+                at_ms,
+                kind: tm_schema::EventKind::PressureHigh {
+                    resource: tm_schema::Resource::Io,
+                    cgroup: None,
+                    avg10: 0.7,
+                },
+            });
+        }
+        store.record(&mut snapshot).unwrap();
+    }
+    store.flush().unwrap();
+    began_ms
+}
+
+#[test]
+fn why_a_host_was_slow_is_answered_with_what_did_it_and_for_how_long() {
+    let dir = TempDir::new().unwrap();
+    let setup = setup(dir.path());
+    let began_ms = record_trouble(dir.path());
+    let at = |ms: u64| format!("@{}", ms / 1000);
+    let why = |at: &str| {
+        let (out, err, status) = tm(&setup, &["why", "--host", "web", "--json", "--at", at]);
+        assert_eq!((err.as_str(), status), ("", 0));
+        json_lines(&out).remove(0)
+    };
+
+    // In the middle of it, and two minutes before.
+    for (ms, asked) in [(began_ms + 60_000, false), (began_ms - 120_000, true)] {
+        let answer = why(&at(ms));
+        assert_eq!(answer["status"], "busy", "{answer}");
+        assert_eq!(
+            answer["asked_ms"],
+            if asked { ms.into() } else { Value::Null }
+        );
+        let finding = &answer["findings"][0];
+        assert_eq!(finding["kind"], "io");
+        assert_eq!(finding["evidence"][0]["value"], 0.7);
+        assert_eq!(finding["lasted"]["from_ms"], began_ms);
+        assert_eq!(finding["lasted"]["to_ms"], began_ms + 120_000);
+        assert_eq!(finding["lasted"]["maybe_longer_before"], false);
+        let cause = &finding["causes"][0];
+        assert_eq!(cause["cgroup"], "/backup.service");
+        assert_eq!(cause["processes"][0]["pid"], 4242);
+        // `web` does not mask.
+        assert_eq!(cause["processes"][0]["cmdline"][1], "--password=***");
+    }
+
+    let typed = at(began_ms - 120_000);
+    let (out, _, status) = tm(&setup, &["why", "--host", "web", "--at", &typed]);
+    assert_eq!(status, 0);
+    for text in ["Busy  ", "The nearest to ", "50.0 MiB/s", "4242 rsync"] {
+        assert!(out.contains(text), "no {text:?} in {out}");
+    }
+
+    // Now, of a host without history and of one read by the probe.
+    let hosts = ["why", "--host", "local", "--host", "nas", "--json"];
+    let (out, err, status) = tm(&setup, &hosts);
+    assert_eq!((err.as_str(), status), ("", 0));
+    for answer in json_lines(&out) {
+        assert!(answer["findings"].is_array(), "{answer}");
+        assert!(answer["asked_ms"].is_null());
     }
 }

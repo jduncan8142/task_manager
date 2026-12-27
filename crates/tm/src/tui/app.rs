@@ -6,6 +6,8 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tm_analyze::diagnose::Figures;
+use tm_analyze::{Around, Diagnosis, diagnose};
 use tm_client::hosts::Host;
 use tm_client::session::Via;
 use tm_schema::{Event, HostSample};
@@ -97,7 +99,7 @@ pub enum List {
 pub enum Over {
     Nothing,
     Help,
-    /// Why the host has the status it has.
+    /// The diagnosis: why the host has the status it has.
     Reasons,
     /// The line picked, in full.
     Details,
@@ -176,6 +178,16 @@ pub struct Sample {
     pub cpu: f64,
     pub memory_available: u64,
     pub pressure: Waiting,
+}
+
+impl From<&Sample> for Figures {
+    fn from(sample: &Sample) -> Self {
+        Self {
+            cpu: sample.cpu,
+            memory_available: sample.memory_available,
+            pressure: sample.pressure.clone(),
+        }
+    }
 }
 
 impl From<&HostSample> for Sample {
@@ -387,6 +399,20 @@ impl App {
             Some((_, Err(why))) => Err(why),
             None => Ok(seat.now.as_deref()),
         }
+    }
+
+    /// What is behind the status of the moment shown.
+    pub fn diagnosis(&self) -> Option<Diagnosis> {
+        let moment = self.moment().ok()??;
+        let around = match (self.at_ms, &self.seat().past) {
+            (None, _) => {
+                let samples = self.seat().samples.iter();
+                Around::of_samples(samples.map(|sample| (sample.at_ms, sample.into())))
+            }
+            (Some(_), Some((_, Ok(past)))) => Around::of_series(&past.series),
+            _ => Around::default(),
+        };
+        Some(diagnose(moment, &around))
     }
 
     /// Whether the time shown is still being asked about.

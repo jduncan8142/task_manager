@@ -40,6 +40,8 @@ come from `scripts/build-release.sh`, which needs zig and
 tm                                   # the live view, now or back in time
 tm --host web --host nas             # the same, with other machines
 tm overview                          # how this machine is doing
+tm why                               # why it is slow, with the evidence
+tm why --at 14:05                    # why it was
 tm top --by memory                   # what uses the most
 tm ps firefox                        # processes by name or command line
 tm cgroups                           # services, sessions, containers
@@ -59,10 +61,18 @@ those to read with the script without looking for tmcore. `--json` prints a line
 JSON for each host. The exit status is 1 if a host could not be asked
 (not of the live view, which says so itself).
 
+`tm why` begins with what tasks waited for (the kernel's pressure
+figures), and for each resource that was short names the services or
+sessions and their processes that used the most of it, how long it
+lasted, and who waited. If nothing was wrong at the time asked about, it
+explains the nearest trouble within five minutes and says so. Having used
+the most makes something the likely cause, not the proven one
+([ADR 0016](docs/adr/0016-analysis.md)).
+
 In the live view, `←` and `→` (or `[` and `]` for more at a time) move
 through recorded history and `l` goes back to now, `t` takes a time, `+`
 and `-` change the length of the graph from five minutes to seven days,
-`n`, `p` and `h` change hosts, and `?` lists the other keys. A host that
+`i` opens the diagnosis, `n`, `p` and `h` change hosts, and `?` lists the other keys. A host that
 is lost is reached again by itself.
 
 CPU% is of the whole machine, with the CPUs' worth beside it where that

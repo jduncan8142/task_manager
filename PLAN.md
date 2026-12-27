@@ -1,6 +1,6 @@
 # Task Manager — Development Plan
 
-Status: v16, 2026-12-27. Phases 0 to 4 closed; phase 3's open boxes are carried on to phase 5 (`TODO.md`). History is kept in segment files (the maintainer, 2026-12-05; SQLite has been removed), how often it is written is adjustable, and a recorder that starts makes again the summaries a kill left out. Names: `tmcore` (core), `tm` (cli/tui), `tm-gui`, `tm-mcp`, `tm-helper`; crates prefixed `tm-`. They do not clash with binaries installed or packaged on Ubuntu 26.04. On crates.io, `tm` and `tm-store` belong to unrelated projects (see open questions).
+Status: v17, 2026-12-27. Phases 0 to 4 closed; phase 5 begun, with phase 3's open boxes carried on to it (`TODO.md`). History is kept in segment files (the maintainer, 2026-12-05; SQLite has been removed), how often it is written is adjustable, and a recorder that starts makes again the summaries a kill left out. Names: `tmcore` (core), `tm` (cli/tui), `tm-gui`, `tm-mcp`, `tm-helper`; crates prefixed `tm-`. They do not clash with binaries installed or packaged on Ubuntu 26.04. On crates.io, `tm` and `tm-store` belong to unrelated projects (see open questions).
 
 ## 1. Goal
 
@@ -47,7 +47,7 @@ Reference dev workstation: Ubuntu 26.04.1, kernel 7.0, KDE Plasma Wayland, cgrou
                 │ unix socket ($XDG_RUNTIME_DIR, 0600, SO_PEERCRED)
           ┌─────▼──────────────────────────────────────────────┐
           │ tmcore: collectors → sampler → store → api          │
-          │         analysis · export · (actions, post-v1)      │
+          │         export · (actions, post-v1)                 │
           └─────┬──────────────────────────────────────────────┘
                 │ optional, separate binary, capability-scoped
           ┌─────▼─────┐
@@ -73,7 +73,7 @@ Principles:
 | C3 | sampler (in `tm-collect`) | Tiered schedule, on-demand detail, self-footprint budget and back-off under pressure | Tiers are built ([ADR 0006](docs/adr/0006-tiers-and-ring.md)): a host sample (`HostSample`, with its own window) every `--host-interval` (default 1s), snapshots every `--interval` (default 5s), and the slow tier (process identities, host names) about every 60s, set from the interval. A CPU budget for the recorder doubles the snapshot interval while it is exceeded ([ADR 0007](docs/adr/0007-footprint-budget.md)); back-off on system pressure is not built (asked). |
 | C4 | `tm-store` | On-disk full-res tier (24h), rollup tier (7d) and event log; retention and size cap ([ADR 0003](docs/adr/0003-history.md)). The RAM ring buffer for live readers is in `tmcore`, beside the server that reads it, not here ([ADR 0006](docs/adr/0006-tiers-and-ring.md)). | Segment files. SQLite was the other candidate and was removed (section 7, T1) |
 | C5 | api (in `tmcore`) | Unix socket server, `tmcore stdio` mode, request/response + subscribe stream, one-shot `tmcore query --json [--at T]` | v1 wire: newline-delimited JSON-RPC. A binary encoding is negotiable later if measured overhead warrants, but it must be self-describing with named fields (CBOR, MessagePack); the schema types rule out positional formats. |
-| C6 | `tm-analyze` | "Why is it slow": PSI → responsible cgroups/units → processes → evidence. Deterministic, no LLM. | Library, used by core so every front end gets the same answer |
+| C6 | `tm-analyze` | "Why is it slow": PSI → responsible cgroups/units → processes → evidence. Deterministic, no LLM. | Library, used by the front ends through `tm-client`, so that each gives the same answer for every host, one read by the probe too ([ADR 0016](docs/adr/0016-analysis.md)) |
 | C7 | actions | Post-v1. Kill/renice/unit control through a polkit-gated one-shot helper, audit logged | The protocol reserves a capability flag for actions when it lands (phase 3) |
 | C8 | `tm-helper` | Optional separate binary: eBPF per-process network and I/O latency, with CAP_BPF/CAP_PERFMON only | Installed and enabled explicitly |
 | C9 | `tm-export` | Sends rollups/events to an existing external time-series server, user-configured | Section 6 |

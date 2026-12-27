@@ -6,15 +6,18 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
+use tm_analyze::Diagnosis;
+use tm_analyze::status::{self, Status};
 use tm_client::Error;
 use tm_client::hosts::{self, Host, Origin};
 use tm_client::session::{HistoryInfo, Session, Via, each};
+use tm_client::why::moment_of;
 use tm_schema::text::{TerminalSafe, printable};
 use tm_schema::{Cgroup, Event, HistoryPoint, Process, RollupCgroup, RollupProcess, Snapshot};
 
 use crate::args::{self, Ask, Command, What, Whom};
+use crate::diagnosis;
 use crate::format::{bytes, clean, clip, cpu, duration, number, percent, share};
-use crate::status::{self, Status};
 use crate::table::{Align, Table};
 use crate::users::Users;
 use crate::view::{self, Beside, By, Moment, Proc};
@@ -90,6 +93,10 @@ pub fn run(
         What::Overview { at_ms } => {
             let answers = page.points(&asked, at_ms, redact);
             page.overview(answers, many)?;
+        }
+        What::Why { at_ms } => {
+            let answers = page.ask(&asked, redact, move |session| session.why(at_ms));
+            page.why(answers, at_ms.is_none(), many)?;
         }
         What::Processes {
             at_ms,
@@ -241,7 +248,7 @@ impl Answer {
     fn moment(&self) -> Result<Moment, Error> {
         match &self.point {
             Point::Now(snapshot) => Ok(Moment::of_snapshot((**snapshot).clone())),
-            Point::Then(point) => Moment::from_history((**point).clone(), self.beside.clone()),
+            Point::Then(point) => moment_of((**point).clone(), self.beside.clone()),
         }
     }
 
@@ -298,7 +305,7 @@ impl Page<'_> {
                 },
                 Some(at_ms) => {
                     let point = session.at(at_ms)?;
-                    let beside = Beside::of(&point, None, session);
+                    let beside = session.beside(&point, None);
                     Answer {
                         point: Point::Then(Box::new(point)),
                         beside,
@@ -456,6 +463,55 @@ impl Page<'_> {
             }
         }
         if rows { self.table(&table) } else { Ok(()) }
+    }
+
+    fn why(&mut self, answers: Answers<Diagnosis>, live: bool, many: bool) -> io::Result<()> {
+        #[derive(Serialize)]
+        struct Line<'a> {
+            host: &'a str,
+            #[serde(flatten)]
+            diagnosis: &'a Diagnosis,
+        }
+        let mut first = true;
+        for (host, answer) in answers {
+            let Some(diagnosis) = self.answered(&host, answer)? else {
+                continue;
+            };
+            if self.json {
+                let host = host.name();
+                let diagnosis = &diagnosis;
+                self.line(&Line { host, diagnosis })?;
+                continue;
+            }
+            if !std::mem::take(&mut first) {
+                writeln!(self.out)?;
+            }
+            let clock = self.setup.clock.clone();
+            let name = match many {
+                true => format!("{}  ", host.name()),
+                false => String::new(),
+            };
+            let summary = match diagnosis.summary {
+                true => ", the worst of a minute's summary",
+                false => "",
+            };
+            // The color codes take no columns, but clip counts them: this
+            // line is not cut.
+            writeln!(
+                self.out,
+                "{name}{}  {}{summary}",
+                self.colored(diagnosis.status),
+                clock.show(diagnosis.at_ms),
+            )?;
+            if let Some(asked_ms) = diagnosis.asked_ms {
+                let asked = clock.show(asked_ms);
+                self.text(&format!("The nearest to {asked} that shows what was wrong"))?;
+            }
+            for said in diagnosis::lines(&diagnosis, &clock, live, usize::MAX) {
+                self.text(&said.text)?;
+            }
+        }
+        Ok(())
     }
 
     /// One host's overview.

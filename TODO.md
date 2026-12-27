@@ -152,8 +152,8 @@ Closed 2026-12-27: the exit criterion was met on 2026-12-26 (docs/spikes/phase4-
 
 Carried from phase 3 through phase 4 (open boxes under phase 3's heading): the rest of the hardening step, back-off on system pressure and the stretched interval, CPU under 0.5% of a core, `below`'s footprint, socket tests (another user, write timeout, reader cap), what a summary keeps for each app, control characters and events read through a map, redaction in every sink, the flaky size-limit test, fuzz targets. Per-caller filtering, tier 2 of the probe, aarch64 hardware and static-pie, and signed builds wait for the phases they name.
 
-- [ ] `tm-analyze`: PSI-first triage with evidence
-- [ ] `tm why` in CLI/TUI
+- [x] `tm-analyze`: PSI-first triage with evidence (ADR 0016)
+- [x] `tm why` in the CLI, and the Diagnosis panel (`i`) of the live view
 - [ ] Configurable redaction patterns and per-sink overrides (collection-time redaction already exists)
 - [ ] `tm-mcp` read-only tools over stdio; text capping
 - [ ] Test with an MCP client end to end

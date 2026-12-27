@@ -14,6 +14,8 @@ Commands:
                      command: a graph over time, the processes, cgroups
                      and events, now or back in time; ? there for keys
   overview           How each host is doing
+  why                Why each host is slow, or was: what was short, for
+                     how long, and what used the most of it
   top                The processes that use the most
   ps [PATTERN]       Every process, or those with PATTERN in their name
                      or command line
@@ -31,7 +33,7 @@ Which hosts (this machine if none is named):
   --agentless        Read the hosts reached over ssh with the probe,
                      without looking for tmcore there
 
-Options for live, overview, top, ps and cgroups:
+Options for live, overview, why, top, ps and cgroups:
   --at <WHEN>        As it was then, from recorded history: \"14:05\",
                      \"2026-11-28 14:05\", \"10m ago\" (s, m, h or d),
                      \"@<unix seconds>\", or a time with an offset
@@ -94,6 +96,9 @@ pub enum What {
     Overview {
         at_ms: Option<u64>,
     },
+    Why {
+        at_ms: Option<u64>,
+    },
     Processes {
         at_ms: Option<u64>,
         by: By,
@@ -133,14 +138,14 @@ pub fn parse(mut parser: lexopt::Parser, clock: &Clock) -> Result<Command, lexop
         false => parser.value()?.string()?,
     };
     let known = [
-        "live", "overview", "top", "ps", "cgroups", "events", "history", "hosts",
+        "live", "overview", "why", "top", "ps", "cgroups", "events", "history", "hosts",
     ];
     if !known.contains(&name.as_str()) {
         return Err(format!("unknown command {name:?}").into());
     }
     let moment = matches!(
         name.as_str(),
-        "live" | "overview" | "top" | "ps" | "cgroups"
+        "live" | "overview" | "why" | "top" | "ps" | "cgroups"
     );
     let list = matches!(name.as_str(), "top" | "ps" | "cgroups");
     let mut whom = Whom::default();
@@ -188,6 +193,7 @@ pub fn parse(mut parser: lexopt::Parser, clock: &Clock) -> Result<Command, lexop
     let most = |default: usize| Some(most.unwrap_or(default)).filter(|most| *most > 0);
     let what = match name.as_str() {
         "overview" => What::Overview { at_ms },
+        "why" => What::Why { at_ms },
         "top" => What::Processes {
             at_ms,
             by,
@@ -278,6 +284,12 @@ mod tests {
             }
         );
         assert_eq!(
+            ask(&["why", "--at", "5m ago"]).what,
+            What::Why {
+                at_ms: Some(NOW - 300_000)
+            }
+        );
+        assert_eq!(
             ask(&["events"]).what,
             What::Events {
                 since_ms: NOW - DAY_MS,
@@ -302,6 +314,7 @@ mod tests {
             &["top", "-n", "-1"],
             &["overview", "--at", "noon"],
             &["overview", "--check"],
+            &["why", "-n", "3"],
             &["overview", "--host"],
         ] {
             assert!(parsed(bad).is_err(), "{bad:?}");

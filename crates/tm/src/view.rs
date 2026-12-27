@@ -1,111 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One shape for a host at a moment, whether that is a snapshot of now, a
-//! snapshot from history or a one-minute summary, so that all three are
-//! shown the same way.
+//! The order lists are shown in, and events in words. What is shown is a
+//! [`Moment`], of now or of the past.
 
 use std::cmp::Ordering;
 
-use tm_client::Error;
-use tm_client::session::Session;
-use tm_schema::{
-    Cgroup, CpuCore, Event, EventKind, HistoryPoint, Pressure, ProcState, Process, PsiResource,
-    Rollup, RollupCgroup, RollupProcess, Snapshot,
-};
-
-use crate::format::share;
-
-/// What does not change from one moment to the next. A summary does not
-/// hold it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Machine {
-    pub hostname: String,
-    pub os: Option<String>,
-    pub kernel: String,
-    pub arch: String,
-    pub cpus: u32,
-    pub boot_ms: u64,
-    pub memory_total: u64,
-    pub swap_total: u64,
-}
-
-/// Share of the last ten seconds in which something waited for each.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Waiting {
-    pub cpu: Option<f64>,
-    pub memory: Option<f64>,
-    pub io: Option<f64>,
-}
-
-impl Waiting {
-    pub fn of(pressure: &Option<Pressure>) -> Self {
-        let some = |resource: &Option<PsiResource>| Some(resource.as_ref()?.some.as_ref()?.avg10);
-        pressure
-            .as_ref()
-            .map_or_else(Self::default, |pressure| Self {
-                cpu: some(&pressure.cpu),
-                memory: some(&pressure.memory),
-                io: some(&pressure.io),
-            })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Moment {
-    /// When it was taken; for a summary, the end of its window.
-    pub at_ms: u64,
-    pub window_ms: u64,
-    /// A summary: averages, the most memory each process held, and only
-    /// the busiest processes and cgroups.
-    pub summary: bool,
-    pub machine: Option<Machine>,
-    /// Share of the whole machine.
-    pub cpu: f64,
-    pub per_cpu: Vec<CpuCore>,
-    pub load1: f64,
-    pub load5: Option<f64>,
-    pub load15: Option<f64>,
-    pub memory_available: u64,
-    pub swap_used: u64,
-    pub pressure: Waiting,
-    /// Cgroups in which the kernel killed for memory in the window. A
-    /// summary does not hold them: see [`Beside`].
-    pub oom_kills: usize,
-    pub processes: Vec<Proc>,
-    pub cgroups: Vec<Group>,
-}
-
-/// A process.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Proc {
-    pub pid: u32,
-    /// With `pid`, tells processes apart.
-    pub start_ticks: u64,
-    /// 0 where it is not known.
-    pub ppid: u32,
-    pub uid: u32,
-    pub name: String,
-    pub cmdline: Vec<String>,
-    pub cgroup: Option<String>,
-    pub state: Option<ProcState>,
-    pub threads: Option<u32>,
-    /// Fraction of one CPU.
-    pub cpu: Option<f64>,
-    pub memory: u64,
-    pub read: Option<u64>,
-    pub write: Option<u64>,
-}
-
-/// A cgroup other than the root.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Group {
-    pub path: String,
-    /// Fraction of one CPU.
-    pub cpu: Option<f64>,
-    pub memory: Option<u64>,
-    pub limit: Option<u64>,
-    pub tasks: Option<u32>,
-    pub pressure: Waiting,
-}
+pub use tm_analyze::moment::{Beside, Group, Machine, Moment, Proc, Waiting};
+use tm_schema::{Event, EventKind};
 
 /// What a list is sorted by. The largest come first, names and numbers in
 /// their own order; what is not known comes last.
@@ -131,228 +31,6 @@ impl By {
             "name" => Self::Name,
             _ => return None,
         })
-    }
-}
-
-impl Moment {
-    pub fn of_snapshot(snapshot: Snapshot) -> Self {
-        let (host, memory) = (snapshot.host, &snapshot.memory);
-        let oom_kills = oom_kills(&snapshot.events);
-        Self {
-            at_ms: snapshot.taken_at_ms,
-            window_ms: snapshot.interval_ms,
-            summary: false,
-            machine: Some(Machine {
-                hostname: host.hostname,
-                os: host.os,
-                kernel: host.kernel,
-                arch: host.arch,
-                cpus: host.cpus,
-                boot_ms: host.boot_time_ms,
-                memory_total: memory.total,
-                swap_total: memory.swap_total,
-            }),
-            cpu: snapshot.cpu.usage,
-            per_cpu: snapshot.cpu.per_cpu,
-            load1: snapshot.cpu.load1,
-            load5: Some(snapshot.cpu.load5),
-            load15: Some(snapshot.cpu.load15),
-            memory_available: memory.available,
-            swap_used: memory.swap_total.saturating_sub(memory.swap_free),
-            pressure: Waiting::of(&snapshot.pressure),
-            oom_kills,
-            processes: snapshot.processes.into_iter().map(Proc::from).collect(),
-            cgroups: snapshot
-                .cgroups
-                .into_iter()
-                .filter(|cgroup| cgroup.path != "/")
-                .map(|cgroup| Group {
-                    pressure: Waiting::of(&cgroup.pressure),
-                    ..Group::from(cgroup)
-                })
-                .collect(),
-        }
-    }
-
-    /// A summary, with what it does not say itself.
-    pub fn of_rollup(rollup: Rollup, beside: Beside) -> Self {
-        let avg = |stat: &Option<tm_schema::Stat>| stat.as_ref().map(|stat| stat.avg);
-        Self {
-            at_ms: rollup.end_ms,
-            window_ms: rollup.end_ms.saturating_sub(rollup.start_ms),
-            summary: true,
-            machine: beside.machine,
-            cpu: rollup.cpu_usage.avg,
-            per_cpu: Vec::new(),
-            load1: rollup.load1.avg,
-            load5: None,
-            load15: None,
-            memory_available: rollup.memory_available.avg,
-            swap_used: rollup.swap_used.avg,
-            pressure: Waiting {
-                cpu: avg(&rollup.pressure.cpu),
-                memory: avg(&rollup.pressure.memory),
-                io: avg(&rollup.pressure.io),
-            },
-            oom_kills: beside.oom_kills,
-            processes: rollup.processes.into_iter().map(Proc::from).collect(),
-            cgroups: rollup.cgroups.into_iter().map(Group::from).collect(),
-        }
-    }
-
-    /// An answer from history, with what goes beside it if it is a summary.
-    pub fn from_history(point: HistoryPoint, beside: Beside) -> Result<Self, Error> {
-        match (point.snapshot, point.rollup) {
-            (Some(snapshot), _) => Ok(Self::of_snapshot(snapshot)),
-            (None, Some(rollup)) => Ok(Self::of_rollup(rollup, beside)),
-            (None, None) => Err(Error::Invalid("history answered with nothing".into())),
-        }
-    }
-
-    /// Of all memory; `None` if how much there is is not known.
-    pub fn memory_available_share(&self) -> Option<f64> {
-        let total = self.machine.as_ref()?.memory_total;
-        (total > 0).then(|| share(self.memory_available, total))
-    }
-
-    pub fn cpus(&self) -> Option<u32> {
-        self.machine.as_ref().map(|machine| machine.cpus)
-    }
-}
-
-/// What a summary leaves out.
-#[derive(Debug, Clone, Default)]
-pub struct Beside {
-    /// The machine as it is now.
-    pub machine: Option<Machine>,
-    pub oom_kills: usize,
-}
-
-impl Beside {
-    /// Asks `session` for what `point` leaves out: nothing for a
-    /// snapshot, and not for the machine if it is `known`. What cannot be
-    /// had is left out here too, rather than the summary with it.
-    pub fn of(point: &HistoryPoint, known: Option<Machine>, session: &mut Session) -> Self {
-        let Some(rollup) = point.rollup.as_ref().filter(|_| point.snapshot.is_none()) else {
-            return Self::default();
-        };
-        let machine = known.or_else(|| {
-            let snapshot = session.snapshot().ok()?;
-            Moment::of_snapshot(snapshot).machine
-        });
-        let events = session.events(Some(rollup.start_ms), Some(rollup.end_ms));
-        let events = in_window(events.unwrap_or_default(), rollup.start_ms, rollup.end_ms);
-        Self {
-            machine,
-            oom_kills: oom_kills(&events),
-        }
-    }
-}
-
-/// Those of `events`, asked for to the second, that are of a window. The
-/// snapshot taken at its very start is the last of the one before, and so
-/// are that snapshot's events.
-fn in_window(mut events: Vec<Event>, start_ms: u64, end_ms: u64) -> Vec<Event> {
-    events.retain(|event| event.at_ms > start_ms && event.at_ms <= end_ms);
-    events
-}
-
-/// In how many cgroups the kernel killed for memory.
-fn oom_kills(events: &[Event]) -> usize {
-    let mut cgroups: Vec<&str> = events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::OomKill { cgroup } => Some(cgroup.as_str()),
-            _ => None,
-        })
-        .collect();
-    cgroups.sort_unstable();
-    cgroups.dedup();
-    cgroups.len()
-}
-
-impl From<Process> for Proc {
-    fn from(process: Process) -> Self {
-        let io = process.io.as_ref();
-        Self {
-            pid: process.pid,
-            start_ticks: process.start_ticks,
-            ppid: process.ppid,
-            uid: process.uid,
-            read: io.and_then(|io| io.read_bytes_per_s),
-            write: io.and_then(|io| io.write_bytes_per_s),
-            name: process.name,
-            cmdline: process.cmdline,
-            cgroup: process.cgroup,
-            state: Some(process.state),
-            threads: Some(process.threads),
-            cpu: process.cpu,
-            memory: process.rss,
-        }
-    }
-}
-
-impl From<RollupProcess> for Proc {
-    fn from(process: RollupProcess) -> Self {
-        Self {
-            pid: process.pid,
-            start_ticks: process.start_ticks,
-            ppid: 0,
-            uid: process.uid,
-            name: process.name,
-            cmdline: process.cmdline,
-            cgroup: process.cgroup,
-            state: None,
-            threads: None,
-            cpu: Some(process.cpu_avg),
-            memory: process.rss_max,
-            read: None,
-            write: None,
-        }
-    }
-}
-
-impl From<Cgroup> for Group {
-    fn from(cgroup: Cgroup) -> Self {
-        Self {
-            path: cgroup.path,
-            cpu: cgroup.cpu,
-            memory: cgroup.memory_current,
-            limit: cgroup.memory_max,
-            tasks: cgroup.pids,
-            pressure: Waiting::default(),
-        }
-    }
-}
-
-impl From<RollupCgroup> for Group {
-    fn from(cgroup: RollupCgroup) -> Self {
-        Self {
-            path: cgroup.path,
-            cpu: Some(cgroup.cpu_avg),
-            memory: Some(cgroup.memory_max).filter(|memory| *memory > 0),
-            limit: None,
-            tasks: None,
-            pressure: Waiting::default(),
-        }
-    }
-}
-
-impl Proc {
-    /// The command line, or the name in brackets where there is none, as
-    /// `ps` shows it.
-    pub fn command(&self) -> String {
-        if self.cmdline.is_empty() {
-            format!("[{}]", self.name)
-        } else {
-            self.cmdline.join(" ")
-        }
-    }
-
-    /// Whether `pattern` (in lower case) is in its name or command line.
-    pub fn matches(&self, pattern: &str) -> bool {
-        self.name.to_lowercase().contains(pattern)
-            || self.command().to_lowercase().contains(pattern)
     }
 }
 
@@ -433,6 +111,8 @@ pub fn event_words(event: &Event) -> (&'static str, String) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use tm_schema::ProcState;
+
     use super::*;
 
     #[test]
@@ -474,7 +154,8 @@ pub(crate) mod tests {
             memory_available: 6 << 30,
             swap_used: 0,
             pressure: Waiting::default(),
-            oom_kills: 0,
+            peak: None,
+            killed: Vec::new(),
             processes: Vec::new(),
             cgroups: Vec::new(),
         }
@@ -484,6 +165,7 @@ pub(crate) mod tests {
         Proc {
             pid,
             start_ticks: 1,
+            started_ms: None,
             ppid: 1,
             uid: 1000,
             name: name.into(),
@@ -498,17 +180,11 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn an_event_is_of_one_window_only() {
-        let kill = |at_ms| Event {
-            at_ms,
-            kind: EventKind::OomKill {
-                cgroup: "/a".into(),
-            },
-        };
-        let all = || vec![kill(10), kill(20), kill(30)];
-        assert_eq!(in_window(all(), 0, 20), [kill(10), kill(20)]);
-        assert_eq!(in_window(all(), 20, 40), [kill(30)]);
+    pub(crate) fn group(path: &str) -> Group {
+        Group {
+            path: path.into(),
+            ..Group::default()
+        }
     }
 
     #[test]
@@ -530,14 +206,6 @@ pub(crate) mod tests {
 
     #[test]
     fn cgroups_by_path_come_under_their_parents() {
-        let group = |path: &str| Group {
-            path: path.into(),
-            cpu: None,
-            memory: None,
-            limit: None,
-            tasks: None,
-            pressure: Waiting::default(),
-        };
         let mut groups = [group("/a-b"), group("/a/c"), group("/a")];
         sort_cgroups(&mut groups, By::Id);
         let paths: Vec<_> = groups.iter().map(|group| group.path.as_str()).collect();

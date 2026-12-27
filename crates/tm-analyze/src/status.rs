@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A host in one word: OK, Busy or Degraded, and why.
 //!
-//! Rules of thumb over one sample, not a diagnosis: that is phase 5's
-//! (`tm-analyze`).
+//! Rules of thumb over one sample. What is behind them is for
+//! [`crate::diagnose`], which goes by the same limits.
 
+use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::format::percent;
-use crate::view::Moment;
+use crate::figures::percent;
+use crate::moment::Moment;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Ok,
@@ -30,33 +31,27 @@ impl Status {
 }
 
 /// CPU use of the whole machine from which it is busy.
-const CPU_BUSY: f64 = 0.85;
+pub const CPU_BUSY: f64 = 0.85;
 /// Share of the last ten seconds in which something waited, from which
 /// that counts: what the recorder makes an event of by default.
-const WAITING: f64 = 0.2;
+pub const WAITING: f64 = 0.2;
 /// Memory still available, as a share of all, below which a host is busy,
 /// and below which it is degraded.
-const MEMORY_LOW: f64 = 0.10;
-const MEMORY_OUT: f64 = 0.05;
+pub const MEMORY_LOW: f64 = 0.10;
+pub const MEMORY_OUT: f64 = 0.05;
 
 /// The worst that holds of the moment, and each thing that is out of the
 /// ordinary, worst first.
 pub fn of(moment: &Moment) -> (Status, Vec<String>) {
     let mut found: Vec<(Status, String)> = Vec::new();
-    if moment.oom_kills > 0 {
+    if !moment.killed.is_empty() {
         found.push((
             Status::Degraded,
-            format!("OOM kills in cgroups: {}", moment.oom_kills),
+            format!("OOM kills in cgroups: {}", moment.killed.len()),
         ));
     }
     if let Some(available) = moment.memory_available_share() {
-        let status = if available < MEMORY_OUT {
-            Some(Status::Degraded)
-        } else if available < MEMORY_LOW {
-            Some(Status::Busy)
-        } else {
-            None
-        };
+        let status = of_memory(available);
         found.extend(status.map(|status| (status, format!("memory {}", percent(1.0 - available)))));
     }
     let waiting = [
@@ -78,10 +73,22 @@ pub fn of(moment: &Moment) -> (Status, Vec<String>) {
     (worst, found.into_iter().map(|(_, why)| why).collect())
 }
 
+/// What it says of a host that this share of its memory is available;
+/// `None` for enough.
+pub fn of_memory(available: f64) -> Option<Status> {
+    if available < MEMORY_OUT {
+        Some(Status::Degraded)
+    } else if available < MEMORY_LOW {
+        Some(Status::Busy)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view::tests::moment;
+    use crate::tests::moment;
 
     #[test]
     fn the_worst_that_holds_is_the_word_and_everything_is_a_reason() {
@@ -96,7 +103,7 @@ mod tests {
 
         // 3% of the memory left.
         moment.memory_available = moment.machine.as_ref().unwrap().memory_total / 100 * 3;
-        moment.oom_kills = 2;
+        moment.killed = vec!["/a".into(), "/b".into()];
         let (status, why) = of(&moment);
         assert_eq!(status, Status::Degraded);
         assert_eq!(why[0], "OOM kills in cgroups: 2");
