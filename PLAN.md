@@ -1,6 +1,6 @@
 # Task Manager — Development Plan
 
-Status: v20, 2026-12-27. Phases 0 to 4 closed; phase 5 begun, with phase 3's open boxes carried on to it (`TODO.md`). History is kept in segment files (the maintainer, 2026-12-05; SQLite has been removed), how often it is written is adjustable, and a recorder that starts makes again the summaries a kill left out. Names: `tmcore` (core), `tm` (cli/tui), `tm-gui`, `tm-mcp`, `tm-helper`; crates prefixed `tm-`. They do not clash with binaries installed or packaged on Ubuntu 26.04. On crates.io, `tm` and `tm-store` belong to unrelated projects (see open questions).
+Status: v21, 2026-12-27. Phases 0 to 4 closed; phase 5 built and its exit criterion met ([record](docs/spikes/phase5-exit.md)), with some of phase 3's boxes still open under it (`TODO.md`). History is kept in segment files (the maintainer, 2026-12-05; SQLite has been removed), how often it is written is adjustable, and a recorder that starts makes again the summaries a kill left out. Names: `tmcore` (core), `tm` (cli/tui), `tm-gui`, `tm-mcp`, `tm-helper`; crates prefixed `tm-`. They do not clash with binaries installed or packaged on Ubuntu 26.04. On crates.io, `tm` and `tm-store` belong to unrelated projects (see open questions).
 
 ## 1. Goal
 

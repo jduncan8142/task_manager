@@ -114,7 +114,8 @@ Then:
 - [x] Protocol spec (JSON-RPC over NDJSON), versioning, capability handshake (docs/protocol.md, ADR 0008; types in `tm-schema`, `tmcore schema --protocol`)
 - [x] Unix socket server with peer-cred check; `tmcore stdio` mode (ADR 0008, ADR 0009: the recorder's own user and root are served, 16 clients and 2 reader processes at once, 10 s write timeout; `stdio` passes a session on to a running recorder, else samples in its own process, with history from a reader process with a 1 GiB limit, D4)
   - [ ] Per-caller filtering, so that a system-mode recorder can serve other users (PLAN.md section 8, phase 6)
-  - [ ] Tests of a client of another user being refused, of the write timeout, and of the cap of two reader processes
+  - [x] Tests of the write timeout and of the cap of two reader processes (2026-12-27; they found that a client that stops reading was waited for once more than it should be)
+  - [ ] A test of a client of another user being refused (it needs a second user)
 - [x] Subscribe/stream (`subscribe`, and `live.*` with `after`/`wait_ms`)
 - [x] `tm-client`: local, SSH, host registry from `~/.ssh/config` (ADR 0010; `examples/query.rs`)
   - [x] Multi-host fan-out and the project's own host list (ADR 0013)
@@ -126,7 +127,7 @@ Then:
   - [ ] The aarch64 musl build as static-pie (zig's linker makes a fixed-address static binary; ADR 0012)
   - [ ] Signed checksums and reproducible builds (phase 9)
 - [x] Exit criterion: the same query works locally, over ssh, and against a host with nothing installed (docs/spikes/phase3-exit.md, 2026-12-21)
-- [ ] `a_recorder_says_when_its_size_limit_removes_history` (tests/cli.rs) failed once on 2026-12-21 under load (the recorder stopped before its first write, 6 records left); passed on rerun and every run before
+- [x] `a_recorder_says_when_its_size_limit_removes_history` (tests/cli.rs) failed now and then under load, with 6 records left: the test counted them, and a recorder that had time for two new ones made up for the one it removed. It looks at the age of the oldest now (2026-12-27)
 - [ ] Fuzz targets for parsers (a mutation test of the probe's output runs with the tests, ADR 0011; targets for cargo-fuzz still to come)
 - [ ] What a one-minute summary keeps for each app, before the protocol fixes it. The maintainer's rule, 2026-12-05: the ten that lead by CPU, by memory, by disk, by network and by GPU, and the apps a user pins in the configuration, whatever they use. He named the five measures and the pins; that the ten are apps, and that the place is the one-minute summary, is how the author reads it. A pin matches name patterns against the unit or cgroup and against the command name: proposed by the author and agreed by the maintainer the same day. One app's history over time is read by going through the summaries: those of the dev workstation, about 6.4 days of them (9,287 records, 26.7 MiB as stored), were read and decoded in 0.35 s, and a day's in 0.06 s, each timed once. That finds an app only in the minutes where it led or was pinned. A summary today keeps the machine's totals and up to twenty processes and up to twenty cgroups: of each, the ten that lead by CPU together with the ten that lead by memory
   - What each measure needs. Disk per process is collected already. Network per process needs the optional privileged eBPF helper (phase 6), so on an install without it the list by network stays empty. GPU per process comes with its collector (phase 6). What an app is, beyond a process or a cgroup, comes with the systemd collector
@@ -150,7 +151,7 @@ Closed 2026-12-27: the exit criterion was met on 2026-12-26 (docs/spikes/phase4-
 
 ## Phase 5 — Analysis + MCP
 
-Carried from phase 3 through phase 4 (open boxes under phase 3's heading): the rest of the hardening step, the stretched interval, CPU under 0.5% of a core, `below`'s footprint, socket tests (another user, write timeout, reader cap), what a summary keeps for each app, control characters and events read through a map, redaction in every sink, the flaky size-limit test, fuzz targets. Per-caller filtering, tier 2 of the probe, aarch64 hardware and static-pie, and signed builds wait for the phases they name.
+Carried from phase 3 through phase 4 (open boxes under phase 3's heading): the rest of the hardening step, the stretched interval, CPU under 0.5% of a core, `below`'s footprint, a socket test with another user, what a summary keeps for each app, control characters and events read through a map, redaction in every sink, fuzz targets. Per-caller filtering, tier 2 of the probe, aarch64 hardware and static-pie, and signed builds wait for the phases they name.
 
 - [x] `tm-analyze`: PSI-first triage with evidence (ADR 0016)
 - [x] `tm why` in the CLI, and the Diagnosis panel (`i`) of the live view
@@ -160,6 +161,7 @@ Carried from phase 3 through phase 4 (open boxes under phase 3's heading): the r
 - [x] MCP HTTP auth spike (T7, docs/spikes/T7-mcp-http.md) and threat-model review (ADR 0019)
   - [ ] Try it with a cloud client, through a proxy or tunnel of the maintainer's
 - [x] `tm-mcp` HTTP service mode: loopback bind, mandatory auth, Host/Origin checks, rate limit, call log (ADR 0019)
+- [x] Exit check: the question answered from `tm why` and from an MCP client with the same evidence (docs/spikes/phase5-exit.md)
 
 ## Phase 6 — Depth
 - [ ] Collectors: `disk`, `net`, `systemd`, `gpu`, `hwmon`, `containers`, `journal`, `detail`

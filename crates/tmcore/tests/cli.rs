@@ -416,7 +416,9 @@ fn a_recorder_says_when_its_size_limit_removes_history() {
         report["disk_bytes"].as_u64().unwrap() <= 64 << 20,
         "{report}"
     );
-    assert!(report["full"]["records"].as_u64().unwrap() < 6, "{report}");
+    // Not by their number: the recorder adds as many as it has time for.
+    let oldest_ms = report["full"]["oldest_ms"].as_u64().unwrap();
+    assert!(oldest_ms > now_ms - 6 * 3_600_000, "{report}");
 }
 
 #[test]
