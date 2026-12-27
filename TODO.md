@@ -141,7 +141,7 @@ Then:
 
 ## Phase 4 — CLI/TUI
 
-Carried from phase 3 (open boxes under its heading): the rest of the hardening step, back-off on system pressure and the stretched interval, CPU under 0.5% of a core, `below`'s footprint, socket tests (another user, write timeout, reader cap), reconnect and fan-out (here, with the front ends), what a summary keeps for each app, control characters and events read through a map, redaction in every sink, the flaky size-limit test, fuzz targets. Per-caller filtering, tier 2 of the probe, aarch64 hardware and static-pie, and signed builds wait for the phases they name.
+Closed 2026-12-27: the exit criterion was met on 2026-12-26 (docs/spikes/phase4-exit.md), and the maintainer chose to close the phase and carry the open boxes of phase 3 on to phase 5. Reconnect and fan-out, which were carried here, are done.
 
 - [x] `tm` subcommands: overview, top, ps, cgroups, events, history, hosts (ADR 0013); several hosts at once, tm's own host list, a tmcore started when no recorder runs, command lines masked again
 - [x] `history.series`: the host's figures over a period in one answer, for a timeline to scrub along (ADR 0014)
@@ -149,6 +149,9 @@ Carried from phase 3 (open boxes under its heading): the rest of the hardening s
 - [x] Exit check: live, time scrub and several hosts in a terminal (docs/spikes/phase4-exit.md)
 
 ## Phase 5 — Analysis + MCP
+
+Carried from phase 3 through phase 4 (open boxes under phase 3's heading): the rest of the hardening step, back-off on system pressure and the stretched interval, CPU under 0.5% of a core, `below`'s footprint, socket tests (another user, write timeout, reader cap), what a summary keeps for each app, control characters and events read through a map, redaction in every sink, the flaky size-limit test, fuzz targets. Per-caller filtering, tier 2 of the probe, aarch64 hardware and static-pie, and signed builds wait for the phases they name.
+
 - [ ] `tm-analyze`: PSI-first triage with evidence
 - [ ] `tm why` in CLI/TUI
 - [ ] Configurable redaction patterns and per-sink overrides (collection-time redaction already exists)
