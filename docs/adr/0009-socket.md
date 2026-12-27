@@ -74,13 +74,16 @@ the rule for who is served are the author's). Builds on
   memory. One that reads slowly but within that skips to the newest
   items, with `missed` saying how many (ADR 0008).
 - A client that reads a few bytes every few seconds is not let go by
-  the write timeout. A history answer to it is still ended by the
-  reader's 65 seconds (ADR 0008), which frees its reader place.
+  the write timeout, which is for each write: one that takes part of a
+  message is waited for once more. A history answer to it is still ended
+  by the reader's 65 seconds (ADR 0008), which frees its reader place,
+  unless it also subscribed: the answer then waits for a notice that is
+  being written, and the place was seen held for up to 200 seconds.
 - `connect` to a recorder whose queue of connections is full (one that
   is stopped, say) waits without a limit; only the recorder's own user
   or root can bring that about.
 - Answers from history carry the masking the recorder recorded with,
   as before: `features.redacted` speaks for live answers.
 - Not tested: a client of another user being refused (it needs a second
-  user), the write timeout (it needs a client that stops reading a
-  large answer), and the cap of two readers (it needs two slow ones).
+  user). The write timeout and the cap of two readers are, since
+  2026-12-27.

@@ -555,8 +555,8 @@ fn write_message(output: &Output<impl Write>, message: &impl Serialize) -> io::R
             "an answer was cut short; nothing more is written",
         ));
     }
+    let mut buffered = io::BufWriter::with_capacity(64 << 10, &mut output.writer);
     let written = (|| {
-        let mut buffered = io::BufWriter::with_capacity(64 << 10, &mut output.writer);
         serde_json::to_writer(&mut buffered, message).map_err(|error| {
             match error.io_error_kind() {
                 Some(kind) => io::Error::new(kind, error),
@@ -564,10 +564,11 @@ fn write_message(output: &Output<impl Write>, message: &impl Serialize) -> io::R
             }
         })?;
         buffered.write_all(b"\n")?;
-        buffered.flush()?;
-        drop(buffered);
-        output.writer.flush()
+        buffered.flush()
     })();
+    // Not dropped, for the reason that `stream_into` has.
+    let _ = buffered.into_parts();
+    let written = written.and_then(|()| output.writer.flush());
     // Part of the message may have gone: whatever came after it would
     // not be read as it was meant.
     if written.is_err() {

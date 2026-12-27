@@ -630,9 +630,13 @@ fn clients_that_do_not_read_hold_up_the_readers_for_so_long_only() {
         assert!(started.elapsed() < Duration::from_secs(25), "{answer}");
         std::thread::sleep(Duration::from_millis(100));
     }
-    // What is left of the answer is in the socket, and it has no end.
-    let mut left = Vec::new();
-    let _ = idle[0].output.read_to_end(&mut left);
-    assert!(!left.is_empty() && !left.ends_with(b"\n"));
+    // What is left of the first one's answer is in its socket, and has no
+    // end. The other may still be going on, and end well if it is read.
+    let cut = idle.iter_mut().any(|session| {
+        let mut left = Vec::new();
+        let _ = session.output.read_to_end(&mut left);
+        !left.is_empty() && !left.ends_with(b"\n")
+    });
+    assert!(cut);
     recorder.stop();
 }

@@ -35,8 +35,10 @@ same evidence in fields.
 
 The period is told in whole minutes, from the summaries: the load began 53
 seconds into the first and ended 33 seconds into the last. This machine
-gives its processes no cgroups that tmcore can read figures of, and both
-answers say so ("Not seen: cgroups").
+has cgroup v2 only beside v1, at `/sys/fs/cgroup/unified`, where tmcore
+does not read it, and both answers say so ("Not seen: cgroups"). The `/`
+under "Used by" is the cgroup that the processes themselves name, and its
+figure is their sum.
 
 Asked about 14:33:33, twenty seconds before the load, `tm why` answers from
 14:33:59, "the nearest to 14:33:33 that shows what was wrong".
