@@ -55,6 +55,7 @@ Options for run:
                             $XDG_RUNTIME_DIR/tm
   --no-redact               Do not mask secret-looking command-line
                             arguments, on output or in the history
+                            (for which the file below may still say so)
   --state-dir <DIR>         Where the history is kept
   --keep-full-hours <N>     How long full snapshots are kept at least
                             (default 24; about an hour more at most)

@@ -20,12 +20,13 @@
 //! A line that is not understood is an error, and not passed over: a
 //! secret would be shown for a slip of the pen.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::redact::{MASK, is_name, redact, secret_words};
+use crate::redact::{MASK, is_name, redact, without_digits, words};
 
 /// Largest file read, and most rules in it: each is looked for in every
 /// command line.
@@ -42,50 +43,67 @@ pub struct Rules {
     secret: Vec<Vec<String>>,
     kept: Vec<Vec<String>>,
     starts: Vec<String>,
-    /// A program and an option of its.
-    options: Vec<(String, String)>,
+    /// The options of each program whose value is a secret.
+    options: BTreeMap<String, Vec<String>>,
     hidden: Vec<String>,
 }
 
 impl Rules {
-    /// Whether a name of these words is a secret's, if there is a rule for
-    /// it. One that makes it a secret comes first.
-    pub(crate) fn name(&self, words: &[String]) -> Option<bool> {
-        let any = |rules: &[Vec<String>]| rules.iter().any(|rule| words.ends_with(rule));
-        if any(&self.secret) {
+    /// Whether a name is a secret's, if there is a rule for it: of these
+    /// words as `written`, and without the digits they end in. One that
+    /// makes it a secret comes first, and is the wider of the two.
+    pub(crate) fn name(&self, written: &[String], words: &[String]) -> Option<bool> {
+        if self.secret.iter().any(|rule| words.ends_with(rule)) {
             Some(true)
-        } else if any(&self.kept) {
+        } else if self.kept.iter().any(|rule| written.ends_with(rule)) {
             Some(false)
         } else {
             None
         }
     }
 
-    /// The program of that name, if there are rules for it.
-    pub(crate) fn program(&self, name: &str) -> Option<&str> {
-        let of_options = self.options.iter().map(|(program, _)| program);
-        let mut known = of_options.chain(&self.hidden).map(String::as_str);
-        known.find(|known| *known == name)
-    }
-
-    pub(crate) fn hides(&self, program: &str) -> bool {
-        self.hidden.iter().any(|hidden| hidden == program)
-    }
-
-    /// What of `item` comes before the secret, if it is an option of
-    /// `program` that takes one: all of it, if the secret comes next.
-    pub(crate) fn option<'a>(&self, program: &str, item: &'a str) -> Option<&'a str> {
-        let mut options = self.options.iter().filter(|(known, _)| known == program);
-        options.find_map(|(_, option)| {
-            let rest = item.strip_prefix(option.as_str())?;
-            // `--seed=x`, but `-kx`.
-            let separator = match option.starts_with("--") && !rest.is_empty() {
-                true if rest.len() > 1 && rest.starts_with('=') => 1,
-                true => return None,
-                false => 0,
+    /// Applies the rules for programs to `masked`, which is `args` after
+    /// the other rules: from where a program is first named, wherever that
+    /// is. What comes after may be another command's, and is masked if it
+    /// looks the same: where one ends is a guess, and a wrong one would
+    /// show the secret.
+    pub(crate) fn mask_programs(&self, args: &[String], masked: &mut [String]) {
+        for program in &self.hidden {
+            let Some((index, from)) = named(program, args, masked) else {
+                continue;
             };
-            Some(&item[..option.len() + separator])
-        })
+            let arg = &mut masked[index];
+            if from < arg.len() {
+                let space = arg[from..].starts_with(char::is_whitespace);
+                arg.truncate(from);
+                arg.push_str(if space { " " } else { "" });
+                arg.push_str(MASK);
+            }
+            masked[index + 1..].fill(MASK.to_owned());
+        }
+        for (program, options) in &self.options {
+            let Some((index, from)) = named(program, args, masked) else {
+                continue;
+            };
+            mask_in_text(&mut masked[index], from, options);
+            let mut value = false;
+            for arg in &mut masked[index + 1..] {
+                if std::mem::take(&mut value) {
+                    *arg = MASK.to_owned();
+                    continue;
+                }
+                match option_at(arg, options, |rest| rest.is_empty()) {
+                    Some((_, true)) => value = true,
+                    // The rest of the argument, whatever it is.
+                    Some((end, false)) if end < arg.len() => {
+                        arg.truncate(end);
+                        arg.push_str(MASK);
+                    }
+                    Some(_) => {}
+                    None => mask_in_text(arg, 0, options),
+                }
+            }
+        }
     }
 
     /// Masks the rest of each word in `text` that starts as a secret does.
@@ -96,7 +114,7 @@ impl Rules {
             let mut masked = String::new();
             let mut done = 0;
             for (at, _) in text.match_indices(start.as_str()) {
-                if at < done || text[..at].ends_with(char::is_alphanumeric) {
+                if at < done || !starts_word(&text[..at]) {
                     continue;
                 }
                 let rest = at + start.len();
@@ -115,6 +133,182 @@ impl Rules {
         }
         text
     }
+}
+
+/// Whether a token can start after `before`: not inside a word, but after
+/// a short option it is glued to (`-tghp_x`), and after an escape in a URL
+/// (`%3Dghp_x`).
+fn starts_word(before: &str) -> bool {
+    let mut last = before.chars().rev();
+    let (one, two, three) = (last.next(), last.next(), last.next());
+    let alphanumeric = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let hex = |c: Option<char>| c.is_some_and(|c| c.is_ascii_hexdigit());
+    !alphanumeric(one)
+        || (two == Some('-') && !alphanumeric(three))
+        || (three == Some('%') && hex(two) && hex(one))
+}
+
+/// Where in `masked` a program is first named in `args`: which argument,
+/// and the end of its name there. That is the argument's start, if part of
+/// it was masked so that the place cannot be told.
+fn named(program: &str, args: &[String], masked: &[String]) -> Option<(usize, usize)> {
+    let mut named = args.iter().enumerate();
+    let index = named.find_map(|(index, arg)| {
+        let named = mentions(program, arg, index == 0).next().is_some();
+        named.then_some(index)
+    })?;
+    let count = |text: &str| mentions(program, text, index == 0).count();
+    let whole = count(&args[index]) == count(&masked[index]);
+    let end = mentions(program, &masked[index], index == 0).next();
+    Some((index, end.filter(|_| whole).unwrap_or(0)))
+}
+
+/// The ends of the places in `text` where a program is named: by its name
+/// or a path to it, at the start of what a process calls itself
+/// (`vault: open`) and next to what a shell knows (`(vault<f`), but not in
+/// a longer name. `first`: in the first argument, which a login shell
+/// starts with `-`.
+fn mentions<'a>(program: &'a str, text: &'a str, first: bool) -> impl Iterator<Item = usize> + 'a {
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    text.match_indices(program).filter_map(move |(at, _)| {
+        let end = at + program.len();
+        let starts = !text[..at].ends_with(in_name) || (first && &text[..at] == "-");
+        let ends = !text[end..].starts_with(|c| in_name(c) || c == '/');
+        (starts && ends).then_some(end)
+    })
+}
+
+/// The option that `text` starts with: where the secret after it starts,
+/// and whether that is the next word (`-k x`) and not the rest of this one
+/// (`-kx`, `--seed=x`). `over` tells whether the word is over before what
+/// it is given. A whole option comes before the start of a longer one.
+fn option_at(text: &str, options: &[String], over: impl Fn(&str) -> bool) -> Option<(usize, bool)> {
+    let mut glued = None;
+    for option in options {
+        let Some(rest) = text.strip_prefix(option.as_str()) else {
+            continue;
+        };
+        if over(rest) {
+            return Some((option.len(), true));
+        }
+        if !option.starts_with("--") {
+            glued = glued.max(Some(option.len()));
+        } else if rest.starts_with('=') {
+            glued = glued.max(Some(option.len() + 1));
+        }
+    }
+    glued.map(|end| (end, false))
+}
+
+/// Masks the values of the options in a command line that is one argument,
+/// as given to `sh -c`, from `from` on.
+fn mask_in_text(text: &mut String, from: usize, options: &[String]) {
+    let boundary = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ';' | '&' | '|' | '(' | ')' | '`' | '<' | '>'
+            )
+    };
+    let over = |rest: &str| rest.is_empty() || rest.starts_with(boundary) || rest.starts_with('\\');
+    let mut out = String::new();
+    let (mut done, mut at) = (0, from);
+    while let Some(dash) = text[at..].find('-') {
+        let start = at + dash;
+        at = start + 1;
+        if start > 0 && !text[..start].ends_with(boundary) {
+            continue;
+        }
+        let Some((end, separate)) = option_at(&text[start..], options, over) else {
+            continue;
+        };
+        let mut value = start + end;
+        let quote = if separate {
+            // Behind the quote that closes the option's own.
+            let rest = text[value..].trim_start_matches(['\\', '"', '\'']);
+            let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\\');
+            value = text.len() - rest.len();
+            // Not into the quote of `\"a b\"`.
+            if text[..value].ends_with('\\') && rest.starts_with(['"', '\'']) {
+                value -= 1;
+            }
+            None
+        } else {
+            Quote::before(&text[..start])
+        };
+        let end = value + length_of_value(&text[value..], quote);
+        if end > value {
+            out.push_str(&text[done..value]);
+            out.push_str(MASK);
+            done = end;
+        }
+        at = end.max(at);
+    }
+    if done > 0 {
+        out.push_str(&text[done..]);
+        *text = out;
+    }
+}
+
+/// A quote in a command line, and whether a backslash stands before it, as
+/// in a command line inside another one's quotes.
+#[derive(Clone, Copy)]
+struct Quote(char, bool);
+
+impl Quote {
+    /// The one that `text` ends with.
+    fn before(text: &str) -> Option<Self> {
+        let quote = text
+            .chars()
+            .next_back()
+            .filter(|c| matches!(c, '"' | '\''))?;
+        Some(Self(quote, text[..text.len() - 1].ends_with('\\')))
+    }
+
+    /// The length of `text` up to the next one like it; all of it if there
+    /// is none.
+    fn end(self, text: &str) -> usize {
+        let mut escaped = false;
+        for (at, c) in text.char_indices() {
+            if c == self.0 && escaped == self.1 {
+                return at - usize::from(escaped);
+            }
+            escaped = c == '\\' && !escaped;
+        }
+        text.len()
+    }
+}
+
+/// How much of `text` is the value that it starts with: up to `quote`, if
+/// it is inside one, and otherwise to the first blank outside of quotes.
+fn length_of_value(text: &str, quote: Option<Quote>) -> usize {
+    if let Some(quote) = quote {
+        return quote.end(text);
+    }
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        let rest = at + c.len_utf8();
+        at = match c {
+            _ if c.is_whitespace() => return at,
+            '"' | '\'' => rest + Quote(c, false).end(&text[rest..]),
+            '\\' => match text[rest..].chars().next() {
+                Some(c @ ('"' | '\'')) => {
+                    let inside = rest + 1;
+                    let end = inside + Quote(c, true).end(&text[inside..]);
+                    // At its backslash, if it was closed.
+                    (end + 1).min(text.len())
+                }
+                Some(c) => rest + c.len_utf8(),
+                None => rest,
+            },
+            _ => rest,
+        };
+        // Past the quote that closes.
+        if text[at..].starts_with(['"', '\'']) && matches!(c, '"' | '\'' | '\\') {
+            at += 1;
+        }
+    }
+    at
 }
 
 /// Whether a token goes on with `c`.
@@ -204,7 +398,12 @@ impl Settings {
                 .take(MAX_BYTES + 1)
                 .read_to_string(&mut text)
                 .map_err(named)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            // A link to nowhere is a file that should be there.
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound && path.symlink_metadata().is_err() =>
+            {
+                return Ok(Self::default());
+            }
             Err(error) => return Err(named(error)),
         };
         if text.len() as u64 > MAX_BYTES {
@@ -218,21 +417,27 @@ impl Settings {
         let mut found = Self::default();
         let mut count = 0;
         for (index, line) in text.lines().enumerate() {
-            let line = line.split('#').next().unwrap_or_default();
-            let words: Vec<&str> = line.split_whitespace().collect();
+            // A comment starts at a word: `a#b` is one.
+            let split = line.split_whitespace();
+            let line: Vec<&str> = split.take_while(|word| !word.starts_with('#')).collect();
             let bad = |why: &str| format!("line {}: {why}", index + 1);
-            match words[..] {
+            match line[..] {
                 [] => continue,
-                ["name", name] | ["keep", name] => {
-                    let last = secret_words(name);
+                _ if line.iter().any(|word| word.contains(['"', '\'', '#'])) => {
+                    return Err(bad(
+                        "words are written without quotes, and a comment after a blank",
+                    ));
+                }
+                ["name" | "keep", name] => {
+                    let written = words(name);
+                    let last = without_digits(written.clone());
                     if !is_name(name) || last.is_empty() {
                         return Err(bad("a name is of letters, digits, -, _ and ."));
                     }
-                    let of = match words[0] {
-                        "name" => &mut rules.secret,
-                        _ => &mut rules.kept,
-                    };
-                    of.push(last);
+                    match line[0] {
+                        "name" => rules.secret.push(last),
+                        _ => rules.kept.push(written),
+                    }
                 }
                 ["starts", start] if start.chars().count() < MIN_START => {
                     return Err(bad(&format!(
@@ -245,7 +450,8 @@ impl Settings {
                     if program.contains('/') || !option_like || option.contains('=') {
                         return Err(bad("write a program's name and its option: backup -k"));
                     }
-                    rules.options.push((program.to_owned(), option.to_owned()));
+                    let of = rules.options.entry(program.to_owned()).or_default();
+                    of.push(option.to_owned());
                 }
                 ["hide", program] if program.contains('/') => {
                     return Err(bad("write the program's name, without its path"));
@@ -349,6 +555,10 @@ mod tests {
         ] {
             assert_eq!(masked(rules, args), expected);
         }
+        assert_eq!(
+            masked("keep key2", &["a", "--key", "1", "--key2", "2"]),
+            "a --key *** --key2 2"
+        );
         // What makes a secret comes first.
         assert_eq!(
             masked("keep pin\nname pin", &["a", "--pin", "1"]),
@@ -372,47 +582,119 @@ mod tests {
 
     #[test]
     fn a_line_full_of_tokens_is_masked_in_linear_time() {
-        let settings = Settings::parse("starts ghp_\nname pin\nhide vault").unwrap();
-        let mut args = vec!["ghp_a ".repeat(1 << 18), "ghp_".repeat(1 << 18)];
+        let settings = Settings::parse("starts ghp_\nname pin\noption a -k\nhide vault").unwrap();
+        let mut args = vec!["a".into(), "ghp_a ".repeat(1 << 18), "ghp_".repeat(1 << 18)];
+        args.extend(["-k \\\"".repeat(1 << 17), "\"-".repeat(1 << 18)]);
         let started = std::time::Instant::now();
         settings.terminal().mask(&mut args);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        assert!(!args[0].contains('a') && args[1] == "ghp_***");
+        assert!(!args[1].contains('a') && args[2] == "ghp_***");
     }
 
     #[test]
-    fn options_and_programs_can_be_named() {
-        let rules = "option backup -k\noption backup --seed\nhide vault";
-        let masked = |args: &[&str]| masked(rules, args);
-        assert_eq!(
-            masked(&[
-                "/usr/bin/backup",
-                "-k",
-                "a",
-                "-v",
-                "-kb",
-                "--seed=c",
-                "--seed",
-                "d",
-                "-s"
-            ]),
-            "/usr/bin/backup -k *** -v -k*** --seed=*** --seed *** -s"
-        );
-        assert_eq!(masked(&["other", "-k", "a"]), "other -k a");
-        assert_eq!(masked(&["backup", "--seeds", "1"]), "backup --seeds 1");
-        assert_eq!(
-            masked(&["sh", "-c", "backup -k 'a b' && other -k c"]),
-            "sh -c backup -k ***' && other -k c"
-        );
-        assert_eq!(
-            masked(&["sudo", "/opt/vault", "open", "x"]),
-            "sudo /opt/vault *** ***"
-        );
-        assert_eq!(
-            masked(&["sh", "-c", "cd /; vault open x"]),
-            "sh -c cd /; vault ***"
-        );
-        assert_eq!(masked(&["vault"]), "vault");
+    fn an_option_is_masked_in_every_form_a_shell_takes_it() {
+        let rules = "option backup -k\noption backup -key\noption backup --seed\noption other -p";
+        for (args, expected) in [
+            (
+                &[
+                    "/usr/bin/backup",
+                    "-k",
+                    "S",
+                    "-v",
+                    "-kS",
+                    "--seed=S;a",
+                    "--seed",
+                    "-S",
+                ][..],
+                "/usr/bin/backup -k *** -v -k*** --seed=*** --seed ***",
+            ),
+            (&["backup", "-key", "S", "-keS"], "backup -key *** -k***"),
+            (&["tool", "-k", "a"], "tool -k a"),
+            (
+                &["backup", "--seeds", "1", "--seed="],
+                "backup --seeds 1 --seed=",
+            ),
+            // What the built-in rules find stays masked.
+            (&["other", "-password", "S"], "other -p*** ***"),
+            // Another program's name does not end it, nor does what comes
+            // before the program or what a shell ends commands with.
+            (
+                &["backup", "-r", "/srv/other", "-k", "S"],
+                "backup -r /srv/other -k ***",
+            ),
+            (
+                &["python3", "-u", "/opt/backup", "-k", "S"],
+                "python3 -u /opt/backup -k ***",
+            ),
+            (
+                &["sh", "-c", "backup --seed=S; ls"],
+                "sh -c backup --seed=*** ls",
+            ),
+            (&["sh", "-c", "backup -kS;S&S x"], "sh -c backup -k*** x"),
+            (
+                &["sh", "-c", "backup $(date) 2>&1 -k S x"],
+                "sh -c backup $(date) 2>&1 -k *** x",
+            ),
+            (&["sh", "-c", "backup '-kS S' x"], "sh -c backup '-k***' x"),
+            (
+                &["sh", "-c", "backup \"-k\" S x"],
+                "sh -c backup \"-k\" *** x",
+            ),
+            (
+                &["sh", "-c", "backup \"--seed=S\" x"],
+                "sh -c backup \"--seed=***\" x",
+            ),
+            (
+                &["sh", "-c", "backup -k 'S S'\"S S\"S x"],
+                "sh -c backup -k *** x",
+            ),
+            (&["sh", "-c", "backup -k S\\ S x"], "sh -c backup -k *** x"),
+            (
+                &["sh", "-c", "sh -c \"backup -k \\\"S S\\\" x\""],
+                "sh -c sh -c \"backup -k *** x\"",
+            ),
+            (&["sh", "-c", "backup -k 'S S"], "sh -c backup -k ***"),
+            (
+                &["sh", "-c", "backup \"$@\"", "_", "-k", "S"],
+                "sh -c backup \"$@\" _ -k ***",
+            ),
+            (
+                &["sh", "-c", "a --token x;backup -k S"],
+                "sh -c a --token *** -k ***",
+            ),
+        ] {
+            assert_eq!(masked(rules, args), expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_after_a_hidden_programs_name_is_shown() {
+        for (args, expected) in [
+            (
+                &["sudo", "-u", "/opt/vault", "open", "S"][..],
+                "sudo -u /opt/vault *** ***",
+            ),
+            (&["sh", "-c", "cd /; vault open S"], "sh -c cd /; vault ***"),
+            (
+                &["sh", "-c", "vault \"$@\"", "_", "S"],
+                "sh -c vault *** *** ***",
+            ),
+            (&["sh", "-c", "a --token x;vault open S"], "sh -c ***"),
+            (
+                &["sudo", "--ask-password", "vault", "open", "S"],
+                "sudo --ask-password *** *** ***",
+            ),
+            (&["vault<f S"], "vault***"),
+            (&["vault: open S"], "vault***"),
+            (&["-vault", "S"], "-vault ***"),
+            (&["vault"], "vault"),
+            (
+                &["vaults", "a", "my-vault", "/vault/b", "vault.txt"],
+                "vaults a my-vault /vault/b vault.txt",
+            ),
+        ] {
+            assert_eq!(masked("hide vault", args), expected, "{args:?}");
+        }
     }
 
     #[test]
@@ -448,6 +730,8 @@ mod tests {
             "output history plain",
             "output mcp none",
             "output web masked",
+            "starts 'ghp_'",
+            "hide vault#x",
         ] {
             let error = Settings::parse(&format!("# mine\n{bad}")).unwrap_err();
             assert!(error.starts_with("line 2: "), "{bad:?} gave {error}");
@@ -461,6 +745,10 @@ mod tests {
         assert_eq!(Settings::path(path), Some("/h/.config/tm/redact".into()));
         let none = Path::new("/nonexistent/redact");
         assert_eq!(Settings::read(Some(none)).unwrap(), Settings::default());
+        let dir = tempfile::TempDir::new().unwrap();
+        let link = dir.path().join("redact");
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        assert!(Settings::read(Some(&link)).is_err());
         let error = Settings::read(Some(Path::new("/"))).unwrap_err();
         assert!(error.to_string().starts_with("/: "), "{error}");
     }

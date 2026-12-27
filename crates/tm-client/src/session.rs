@@ -156,8 +156,9 @@ pub struct Session {
 }
 
 impl Session {
-    /// Reaches `host`. Command lines are masked here as `masking` says, and
-    /// if that is not at all, by nothing that can be turned off from here. What it starts to reach the host is held by `leash`.
+    /// Reaches `host`. Command lines are masked here as `masking` says; if
+    /// that is not at all, the other end is asked not to either. What it
+    /// starts to reach the host is held by `leash`.
     pub fn open(host: &Host, ways: &Ways, masking: &Masking, leash: &Leash) -> Result<Self, Error> {
         let reach = Reach {
             ssh: ways.ssh.clone(),

@@ -23,7 +23,10 @@ how is the author's). Builds on [0013](0013-tm-command-line.md) and
    `--max-key 7` that is no secret. `name` comes before it.
 4. **A line that is not understood is an error**, and the program does not
    start. A rule that was passed over would show what the user believes is
-   masked. `tmcore run` ends with 3, which systemd does not restart.
+   masked. So is a link to a file that is not there. `tmcore run` ends
+   with 3, which systemd does not restart. What masks nothing does not read
+   the file: `--no-redact` of `tm`, `tmcore query` and `tmcore stdio`, and
+   answers from history. Without `HOME` there is no file; `tmcore` says so.
 5. **Three levels**: `plain`, `masked`, `hidden`. Hidden leaves the program
    and `***`, for those who trust no heuristic.
 6. **Three outputs**: `history`, `terminal`, `mcp`, each `masked` unless
@@ -39,9 +42,16 @@ how is the author's). Builds on [0013](0013-tm-command-line.md) and
 8. **`tm --no-redact` comes before the file**, which is then not read: it
    is what was asked for just now.
 9. **Front ends mask what they are given again** (ADR 0013), with the
-   rules of the machine they run on. So a rule holds for all hosts at
-   once, also for those that read no file (the probe) and for what was
-   recorded before there was a rule.
+   rules of the machine they run on. So a rule that masks holds for all
+   hosts at once, also for those that read no file (the probe) and for
+   what was recorded before there was a rule. One that shows more (`keep`,
+   `plain`) cannot bring back what the other end has masked: `keep` has to
+   be in the file there too.
+10. **Rules for programs come after all others and can only mask more.**
+   They hold from where the program is first named to the end of the
+   command line, whatever else is named or separated there. Where a
+   command ends is a guess that hostile or merely odd quoting defeats,
+   and the first version of this, which guessed, showed secrets.
 
 ## Consequences
 
@@ -50,10 +60,13 @@ how is the author's). Builds on [0013](0013-tm-command-line.md) and
 - What was recorded before a rule stays in the files until it is too old.
   `tmcore query --at` prints it as it was recorded.
 - `hide` and `option` go by the program's name wherever it stands, so that
-  `sudo vault` and `docker exec c vault` are found. `grep vault notes` is
-  hidden too.
+  `sudo vault`, `sh -c "vault ..."` and the title `vault: ...` are found.
+  `grep vault notes` is hidden too, and in `backup; tar -k f` the `f` is
+  masked by a rule for backup's `-k`.
+- Names match by whole words: `name pin` does not find `DBPIN`.
 - A `starts` rule knows a token by its beginning, and masks to the end of
-  the letters, digits and `_-.+/=~` that follow.
+  the letters, digits and `_-.+/=~` that follow. It is not looked for in
+  the middle of a word, except behind a short option or a `%3D`.
 - `keep key` shows every name that ends in "key", private ones included.
 - `hidden` is by the first argument, up to a blank. A program that writes
   a secret there without one still shows it.

@@ -18,10 +18,11 @@ pub mod clock;
 pub mod hosts;
 pub mod leash;
 pub mod probe;
-pub use tm_collect::rules;
 pub mod session;
 pub mod ssh_config;
 pub mod why;
+
+pub use tm_collect::rules;
 
 use std::collections::VecDeque;
 use std::ffi::OsString;

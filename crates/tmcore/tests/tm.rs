@@ -348,6 +348,19 @@ fn the_users_own_rules_are_for_every_host_and_a_slip_in_them_shows_nothing() {
     assert!(err.contains("redact: line 1: "), "{err}");
     // That reads no rules.
     assert!(ps(&["--no-redact"]).0.contains("--pin 4711"));
+    // Nor does the tmcore that it starts; one that masks does.
+    std::fs::create_dir(dir.path().join("tm")).unwrap();
+    std::fs::write(dir.path().join("tm/redact"), "nam pin\n").unwrap();
+    for (redact, worked) in [(true, false), (false, true)] {
+        let mut stdio = std::process::Command::new(TMCORE);
+        stdio.env("XDG_CONFIG_HOME", dir.path()).arg("stdio");
+        stdio
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("RUNTIME_DIRECTORY");
+        stdio.args((!redact).then_some("--no-redact"));
+        let ended = stdio.stdin(std::process::Stdio::null()).output().unwrap();
+        assert_eq!(ended.status.success(), worked, "{ended:?}");
+    }
 
     // Nothing is found by what is not shown.
     write("output terminal hidden\n");

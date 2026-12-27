@@ -101,12 +101,11 @@ does, but only this machine and those in `~/.config/tm/hosts`, or only
 those given with `--host`.
 
 What the client asks for goes to its model, so process names, command
-lines (with secrets masked where they can be recognised, or
-[as you say](#masking)) and host names
-leave the machine if the model runs elsewhere. Any user of a host can
-name a process so that it reads like an instruction. `tm-mcp` cuts and
-escapes such text and marks it as data, but keep in mind what else your
-client is allowed to do ([ADR 0017](docs/adr/0017-mcp-server.md)).
+lines (with secrets masked where they can be recognised, or [as you
+say](#masking)) and host names leave the machine if the model runs
+elsewhere. Any user of a host can name a process so that it reads like an
+instruction. `tm-mcp` cuts and escapes such text and marks it as data, but
+keep in mind what else your client is allowed to do ([ADR 0017](docs/adr/0017-mcp-server.md)).
 
 ### The core: `tmcore`
 
@@ -167,9 +166,11 @@ output mcp masked      # what an output does without a line for it
 
 `tm` and `tm-mcp` apply the file on this machine to what every host
 answers; `tmcore` applies the one on its own machine to what it collects,
-and reads it when it starts. A line that is not understood stops all three,
-since passing over it would show a secret. Whatever `tm` or `tm-mcp` may
-show, a recorder that masked a value has not kept it
+and reads it when it starts. What a recorder has masked it has not kept, so
+`keep` and `plain` show no more than it did. A line that is not understood
+stops a program that would mask by it, since passing over it would show a
+secret. Names match by their last words (`pin` is not found in `DBPIN`),
+and a program's rules hold from its name to the end of the command line
 ([ADR 0018](docs/adr/0018-masking.md)).
 
 ### History

@@ -185,7 +185,9 @@ const PROGRAMS: &[Program] = &[
 /// The number and order of arguments never change. The time taken is
 /// linear in the length of the arguments, for each of `rules`.
 pub fn redact(args: &mut [String], rules: &Rules) {
-    let redacted = redact_sequence(args.iter().map(String::as_str), false, rules);
+    let mut redacted = redact_sequence(args.iter().map(String::as_str), false, rules);
+    // After the built-in rules, so that these can only mask more.
+    rules.mask_programs(args, &mut redacted);
     for (arg, redacted) in args.iter_mut().zip(redacted) {
         *arg = rules.mask_starts(redacted);
     }
@@ -235,10 +237,6 @@ fn redact_sequence<'a>(
     // Whether the previous argument was a shell's `-c`, which makes this
     // one a command line rather than a value.
     let mut after_dash_c = false;
-    // The program that the user's own rules are for, by its name, and
-    // whether all that follows it is to be masked.
-    let mut own: Option<&str> = None;
-    let mut hiding = false;
     for item in items {
         // A quoted name and value can contain spaces, so this has to see
         // the argument whole. The words of a command line already were.
@@ -276,11 +274,6 @@ fn redact_sequence<'a>(
             out.push(item.to_owned());
             continue;
         }
-        if hiding {
-            out.push(MASK.to_owned());
-            swallowing = words.then_some(Until::End);
-            continue;
-        }
         let starts_command = std::mem::replace(&mut command_start, false);
         let is_command_line = std::mem::replace(&mut after_dash_c, is_dash_c(item));
         // Set when this item turns out to be an option's plain value, which
@@ -308,7 +301,6 @@ fn redact_sequence<'a>(
         }
         if words && COMMAND_SEPARATORS.contains(&item) {
             program = None;
-            own = None;
             command_start = true;
             out.push(item.to_owned());
             continue;
@@ -322,30 +314,10 @@ fn redact_sequence<'a>(
         };
         if fresh {
             program = None;
-            own = None;
             // `cd /srv;` ends a command; the next word starts one.
             command_start = candidate.is_empty();
         }
         let candidate = candidate.trim_matches(['"', '\'', '$', ')']);
-        if !plain_value {
-            // By its name wherever it is, also behind a path.
-            let named = candidate.rsplit('/').next().unwrap_or_default();
-            if let Some(known) = rules.program(named) {
-                own = Some(known);
-                hiding = rules.hides(known);
-            } else if let Some(option) = own.and_then(|own| rules.option(own, item)) {
-                if item.len() == option.len() {
-                    next = Next::Secret;
-                    out.push(item.to_owned());
-                } else {
-                    if words {
-                        swallowing = continues(&item[option.len()..]);
-                    }
-                    out.push(format!("{option}{MASK}"));
-                }
-                continue;
-            }
-        }
         // A bare name is taken for the program wherever it appears, so that
         // `docker exec db mysql -pSECRET` is caught. A path is taken for
         // one only where a command starts; elsewhere it is more likely a
@@ -646,9 +618,10 @@ fn is_name_byte(byte: u8) -> bool {
 }
 
 fn is_secret_name(name: &str, rules: &Rules) -> bool {
-    let words = secret_words(name);
+    let written = words(name);
+    let words = without_digits(written.clone());
     // What the user says of a name comes before what is guessed.
-    if let Some(secret) = rules.name(&words) {
+    if let Some(secret) = rules.name(&written, &words) {
         return secret;
     }
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -671,8 +644,7 @@ fn is_secret_name(name: &str, rules: &Rules) -> bool {
 
 /// The words of a name that say whether it is a secret's: without the
 /// digits they end in, as `password2` is as secret as `password`.
-pub(crate) fn secret_words(name: &str) -> Vec<String> {
-    let mut words = words(name);
+pub(crate) fn without_digits(mut words: Vec<String>) -> Vec<String> {
     for word in &mut words {
         let kept = word.trim_end_matches(|c: char| c.is_ascii_digit()).len();
         word.truncate(kept);
@@ -683,7 +655,7 @@ pub(crate) fn secret_words(name: &str) -> Vec<String> {
 
 /// The lowercase words of a name, split at anything that is not a letter or
 /// digit and at camelCase boundaries.
-fn words(name: &str) -> Vec<String> {
+pub(crate) fn words(name: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut after_lower = false;
@@ -948,8 +920,11 @@ fn unescaped_password(rest: &str, authority: &str) -> Option<std::ops::Range<usi
     // This URL ends where another one starts, or at whitespace.
     let url = &rest[..rest.find("://").unwrap_or(rest.len())];
     let url = &url[..url.find(char::is_whitespace).unwrap_or(url.len())];
-    let at = url.rfind('@')?;
-    Some(colon + 1..at)
+    match url.rfind('@') {
+        Some(at) => Some(colon + 1..at),
+        // Whoever collected this cut it before the `@`, if there was one.
+        None => url.ends_with('\u{2026}').then_some(colon + 1..url.len()),
+    }
 }
 
 #[cfg(test)]
@@ -1804,6 +1779,13 @@ mod tests {
     /// Command lines are written by whoever starts the process, and can be
     /// long. None of these may take time that grows with the square of the
     /// length; before the passes were made linear, the first took minutes.
+    #[test]
+    fn a_url_that_was_cut_before_its_at_sign_is_masked() {
+        assert_eq!(one("https://bob:hunt\u{2026}"), "https://bob:***");
+        assert_eq!(one("https://h:80/a:b\u{2026}"), "https://h:80/a:b\u{2026}");
+        assert_eq!(one("https://h/a\u{2026}"), "https://h/a\u{2026}");
+    }
+
     #[test]
     fn hostile_arguments_are_redacted_in_linear_time() {
         const LENGTH: usize = 200_000;
