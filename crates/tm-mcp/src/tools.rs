@@ -27,7 +27,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::answer::{Cgroups, Events, History, Hosts, Overview, ProcessDetail, Processes, WhySlow};
 use crate::text::{self, HostText};
-use crate::{Reachable, Setup};
+use crate::{Reachable, Setup, say};
 
 /// How long a call may take, waiting for its turn included.
 const CALL_TIME: Duration = Duration::from_secs(60);
@@ -74,6 +74,8 @@ pub struct Server {
     turns: Arc<Semaphore>,
     /// The turns of each host, by its name.
     each: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    /// Whether each call is said on stderr.
+    logs: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -176,8 +178,18 @@ pub struct Happened {
 // (Spelled out, as the macro finds the schema by the type's name.)
 #[tool_router]
 impl Server {
+    /// One that says each call on stderr.
+    pub fn logging(setup: Setup) -> Self {
+        let logs = true;
+        Self {
+            logs,
+            ..Self::new(setup)
+        }
+    }
+
     pub fn new(setup: Setup) -> Self {
         Self {
+            logs: false,
             setup: Arc::new(setup),
             calls: Arc::new(Semaphore::new(CALLS)),
             turns: Arc::new(Semaphore::new(AT_ONCE)),
@@ -491,10 +503,19 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let cancelled = context.ct.clone();
+        let mut call = self.logs.then(|| Logged::new(&request));
         let router = Self::tool_router();
         let answer = router.call(ToolCallContext::new(self, request, context));
         tokio::select! {
-            answer = answer => answer,
+            answer = answer => {
+                if let Some(call) = &mut call {
+                    call.ended = match &answer {
+                        Ok(CallToolResponse::Complete(result)) if result.is_error != Some(true) => "answered",
+                        _ => "ended in an error",
+                    };
+                }
+                answer
+            }
             () = cancelled.cancelled() => Err(ErrorData::internal_error("cancelled", None)),
         }
     }
@@ -505,6 +526,35 @@ impl ServerHandler for Server {
                 Implementation::new("tm-mcp", env!("CARGO_PKG_VERSION")).with_title("tm"),
             )
             .with_instructions(INSTRUCTIONS)
+    }
+}
+
+/// A call as the log has it: what was asked for, and how it ended. Said
+/// when it is dropped, since the caller may leave at any point.
+struct Logged {
+    asked: String,
+    began: Instant,
+    ended: &'static str,
+}
+
+impl Logged {
+    fn new(request: &CallToolRequestParams) -> Self {
+        let arguments = request.arguments.as_ref();
+        let arguments = arguments.map(|given| serde_json::Value::Object(given.clone()).to_string());
+        let arguments = HostText::path(arguments.as_deref().unwrap_or("{}"));
+        let name = HostText::name(&request.name);
+        Self {
+            asked: format!("{} {}", name.as_str(), arguments.as_str()),
+            began: Instant::now(),
+            ended: "cancelled",
+        }
+    }
+}
+
+impl Drop for Logged {
+    fn drop(&mut self) {
+        let took = self.began.elapsed().as_secs_f64();
+        say(&format!("{} {} after {took:.1} s", self.asked, self.ended));
     }
 }
 

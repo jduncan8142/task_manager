@@ -66,7 +66,7 @@ fn it_ends_when_the_client_goes_and_says_nothing_of_its_own_on_stdout() {
     let mut server = Command::new(TM_MCP);
     let output = server.env("XDG_CONFIG_HOME", &dir).output().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&output.stderr).contains("redact: line 1: "));
 
     let help = Command::new(TM_MCP).arg("--help").output().unwrap();

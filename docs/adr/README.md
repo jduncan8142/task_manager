@@ -26,3 +26,4 @@ Each record states the context, the decision, and what follows from it.
 | [0016](0016-analysis.md) | Why a host is slow | Accepted (2026-12-27) |
 | [0017](0017-mcp-server.md) | `tm-mcp`, for AI clients | Accepted (2026-12-27); masking is set by 0018 |
 | [0018](0018-masking.md) | Masking as the user says | Accepted (2026-12-27) |
+| [0019](0019-mcp-over-http.md) | `tm-mcp` over HTTP | Accepted (2026-12-27); not yet tried with a cloud client |

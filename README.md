@@ -107,6 +107,33 @@ elsewhere. Any user of a host can name a process so that it reads like an
 instruction. `tm-mcp` cuts and escapes such text and marks it as data, but
 keep in mind what else your client is allowed to do ([ADR 0017](docs/adr/0017-mcp-server.md)).
 
+#### Over HTTP
+
+For a client that cannot start a program here, such as Claude on the web.
+It is off unless you start it, serves 127.0.0.1 only, and needs a token:
+
+```sh
+(umask 077; openssl rand -hex 32 > ~/.config/tm/mcp-token)
+tm-mcp --http 7433
+```
+
+Another client on this machine then connects with
+`claude mcp add --transport http tm http://127.0.0.1:7433/mcp --header
+"Authorization: Bearer $(cat ~/.config/tm/mcp-token)"`. To let a cloud
+client in, put a proxy or a tunnel with TLS in front, tell `tm-mcp` its name
+(`--public-name tm.example.com`), and enter `https://tm.example.com/mcp`
+and the token in the client. Before you do:
+
+- Whoever has the token, and whoever runs the tunnel, can see the processes
+  and history of every host it reaches. Narrow that with `--host`.
+- What it shows is masked as `output mcp-http` says in the
+  [masking file](#masking), which `output mcp` does not change.
+- If the proxy can, let in only your client's addresses.
+
+Each call is logged on standard error. `dist/systemd/user/tm-mcp.service`
+runs it as a service; [ADR 0019](docs/adr/0019-mcp-over-http.md) has the
+threat model.
+
 ### The core: `tmcore`
 
 The core samples the machine it runs on and records its history. After
@@ -162,6 +189,7 @@ hide vault             # everything after this program's name
 output history hidden  # keep only the program's name in the history
 output terminal plain  # tm shows all, as with --no-redact
 output mcp masked      # what an output does without a line for it
+output mcp-http hidden # the same over HTTP, which `mcp` does not set
 ```
 
 `tm` and `tm-mcp` apply the file on this machine to what every host

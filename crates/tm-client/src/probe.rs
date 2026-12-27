@@ -481,15 +481,23 @@ mod tests {
         assert!(snapshot.interval_ms >= 900, "{}", snapshot.interval_ms);
     }
 
+    /// Makes a program of `text`. It is written by another process: a file that
+    /// this one has open for writing may be open in a child of another test's
+    /// too, for a moment, and cannot be run then.
+    fn program(path: &std::path::Path, text: &str) {
+        let write = r#"printf %s "$2" > "$1" && chmod 700 "$1""#;
+        let mut sh = std::process::Command::new("sh");
+        sh.args(["-c", write, "sh"]).arg(path).arg(text);
+        assert!(sh.status().unwrap().success());
+    }
+
     #[test]
     fn a_program_that_keeps_ssh_s_standard_error_does_not_hold_up_the_answer() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::TempDir::new().unwrap();
         let ssh = dir.path().join("ssh");
         // In a session of its own, as a connection shared by several is.
         let script = "#!/bin/sh\nsetsid sleep 15 >/dev/null &\necho no route >&2\n";
-        std::fs::write(&ssh, script).unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program(&ssh, script);
         let started = std::time::Instant::now();
         let error = snapshot("web", &Reach::by(&ssh)).unwrap_err().to_string();
         assert!(error.contains("no route"), "{error}");

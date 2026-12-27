@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Serves tm-mcp over HTTP on this machine's own address, for AI clients
+# that cannot start it themselves. A client that can (Claude Code, Claude
+# Desktop) needs none of this. Read "Over HTTP" in the README first: with a
+# proxy or a tunnel in front, process data leaves this machine. Nothing
+# installs or enables this file for you:
+#
+#   install -Dm755 target/release/tm-mcp ~/.local/bin/tm-mcp
+#   (umask 077; openssl rand -hex 32 > ~/.config/tm/mcp-token)
+#   install -Dm644 dist/systemd/user/tm-mcp.service \
+#       ~/.config/systemd/user/tm-mcp.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now tm-mcp
+#
+# Its log says each call: journalctl --user -u tm-mcp
+
+[Unit]
+Description=Task manager for AI clients: MCP over HTTP, read-only
+Documentation=https://github.com/jduncan8142/task_manager
+
+[Service]
+Type=exec
+# Name the hosts it may reach with --host, or it is all in ~/.config/tm/hosts.
+# With a proxy in front: --public-name tm.example.com
+ExecStart=%h/.local/bin/tm-mcp --http 7433
+Restart=on-failure
+# A mistake on the command line (2), and a token or a masking file that is
+# not fit (3), are not mended by starting again.
+RestartPreventExitStatus=2 3
+RestartSec=10
+
+# What hosts answer is read whole, a few at a time (ADR 0017).
+MemoryMax=2G
+UMask=0077
+LimitCORE=0
+
+# Hardening that does not need privileges; tmcore.service says why there is
+# no more. It listens on 127.0.0.1, and ssh connects to the hosts.
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=default.target
