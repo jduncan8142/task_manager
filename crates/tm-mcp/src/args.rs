@@ -8,7 +8,8 @@ pub const USAGE: &str = "\
 Usage: tm-mcp [options]
 
 Serves the Model Context Protocol on standard input and output, for an AI
-client to start. It only reads. Secrets in command lines are masked.
+client to start. It only reads. Secrets in command lines are masked, or as
+$XDG_CONFIG_HOME/tm/redact says for \"mcp\".
 
 The client can ask about this machine and the hosts in tm's own list
 ($XDG_CONFIG_HOME/tm/hosts), or only about those named here:

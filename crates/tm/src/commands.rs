@@ -10,6 +10,7 @@ use tm_analyze::Diagnosis;
 use tm_analyze::status::{self, Status};
 use tm_client::Error;
 use tm_client::hosts::{self, Host, Origin};
+use tm_client::rules::{Masking, Settings};
 use tm_client::session::{HistoryInfo, Session, Via, each};
 use tm_client::why::moment_of;
 use tm_schema::text::{TerminalSafe, printable};
@@ -63,7 +64,7 @@ pub fn run(
                     "the live view needs a terminal; tm --help has the commands that do not",
                 ));
             }
-            let start = live(&whom, setup, at_ms, redact)?;
+            let start = live(&whom, setup, at_ms, masking(setup, redact)?)?;
             tui::run(start, setup, terminal.color)?;
             return Ok(true);
         }
@@ -77,6 +78,7 @@ pub fn run(
     } = ask;
     let mut page = Page {
         setup,
+        masking: masking(setup, redact)?,
         terminal,
         json,
         out,
@@ -84,18 +86,18 @@ pub fn run(
         all_answered: true,
     };
     if let What::Hosts { check } = what {
-        page.hosts(&whom, check, redact)?;
+        page.hosts(&whom, check)?;
         return Ok(page.all_answered);
     }
     let asked = chosen(&whom, setup)?;
     let many = asked.len() > 1;
     match what {
         What::Overview { at_ms } => {
-            let answers = page.points(&asked, at_ms, redact);
+            let answers = page.points(&asked, at_ms);
             page.overview(answers, many)?;
         }
         What::Why { at_ms } => {
-            let answers = page.ask(&asked, redact, move |session| session.why(at_ms));
+            let answers = page.ask(&asked, move |session| session.why(at_ms));
             page.why(answers, at_ms.is_none(), many)?;
         }
         What::Processes {
@@ -106,7 +108,7 @@ pub fn run(
             full,
         } => {
             let pattern = pattern.map(|pattern| pattern.to_lowercase());
-            for (host, answer) in page.points(&asked, at_ms, redact) {
+            for (host, answer) in page.points(&asked, at_ms) {
                 let Some(answer) = page.answered(&host, answer)? else {
                     continue;
                 };
@@ -114,7 +116,7 @@ pub fn run(
             }
         }
         What::Cgroups { at_ms, by, most } => {
-            for (host, answer) in page.points(&asked, at_ms, redact) {
+            for (host, answer) in page.points(&asked, at_ms) {
                 let Some(answer) = page.answered(&host, answer)? else {
                     continue;
                 };
@@ -122,13 +124,13 @@ pub fn run(
             }
         }
         What::Events { since_ms, until_ms } => {
-            let answers = page.ask(&asked, redact, move |session| {
+            let answers = page.ask(&asked, move |session| {
                 session.events(Some(since_ms), until_ms)
             });
             page.events(answers, many)?;
         }
         What::History => {
-            let answers = page.ask(&asked, redact, Session::history_info);
+            let answers = page.ask(&asked, Session::history_info);
             page.history(answers)?;
         }
         What::Hosts { .. } => {}
@@ -136,9 +138,24 @@ pub fn run(
     Ok(page.all_answered)
 }
 
+/// How command lines are masked: as the user's file says for the terminal,
+/// or not at all if that was asked for.
+fn masking(setup: &Setup, redact: bool) -> io::Result<Masking> {
+    if redact {
+        Ok(Settings::read(setup.redact.as_deref())?.terminal())
+    } else {
+        Ok(Masking::plain())
+    }
+}
+
 /// What the live view starts with: the hosts asked for, reached at once,
 /// and after them those of tm's own list, to switch to.
-fn live(whom: &Whom, setup: &Setup, at_ms: Option<u64>, redact: bool) -> io::Result<tui::Start> {
+fn live(
+    whom: &Whom,
+    setup: &Setup,
+    at_ms: Option<u64>,
+    masking: Masking,
+) -> io::Result<tui::Start> {
     let mut hosts = chosen(whom, setup)?;
     let open = hosts.len().min(tm_client::session::AT_ONCE);
     // If it was needed for what was asked for, that has failed already.
@@ -158,7 +175,7 @@ fn live(whom: &Whom, setup: &Setup, at_ms: Option<u64>, redact: bool) -> io::Res
         hosts,
         open,
         at_ms,
-        redact,
+        masking,
         list_error,
     })
 }
@@ -266,6 +283,7 @@ type Answers<T> = Vec<(Host, Result<T, Error>)>;
 /// Where a command's answer is written.
 struct Page<'a> {
     setup: &'a Setup,
+    masking: Masking,
     terminal: &'a Terminal,
     json: bool,
     out: &'a mut dyn Write,
@@ -285,19 +303,18 @@ impl Page<'_> {
     fn ask<T: Send + 'static>(
         &self,
         asked: &[Host],
-        redact: bool,
         ask: impl Fn(&mut Session) -> Result<T, Error> + Send + Sync + 'static,
     ) -> Answers<T> {
-        let ways = self.setup.ways.clone();
+        let (ways, masking) = (self.setup.ways.clone(), self.masking.clone());
         let answers = each(asked, HOST_TIME, move |host, leash| {
-            ask(&mut Session::open(host, &ways, redact, leash)?)
+            ask(&mut Session::open(host, &ways, &masking, leash)?)
         });
         asked.iter().cloned().zip(answers).collect()
     }
 
     /// Each host as it is now, or was at `at_ms`.
-    fn points(&self, asked: &[Host], at_ms: Option<u64>, redact: bool) -> Answers<Answer> {
-        self.ask(asked, redact, move |session| {
+    fn points(&self, asked: &[Host], at_ms: Option<u64>) -> Answers<Answer> {
+        self.ask(asked, move |session| {
             Ok(match at_ms {
                 None => Answer {
                     point: Point::Now(Box::new(session.snapshot()?)),
@@ -906,7 +923,7 @@ impl Page<'_> {
         if rows { self.table(&table) } else { Ok(()) }
     }
 
-    fn hosts(&mut self, whom: &Whom, check: bool, redact: bool) -> io::Result<()> {
+    fn hosts(&mut self, whom: &Whom, check: bool) -> io::Result<()> {
         #[derive(Serialize)]
         struct Line<'a> {
             host: &'a str,
@@ -937,7 +954,7 @@ impl Page<'_> {
         };
         let asked: Vec<Host> = known.iter().map(|(host, _)| host.clone()).collect();
         let answers = check.then(|| {
-            self.ask(&asked, redact, |session| {
+            self.ask(&asked, |session| {
                 // Reaching for the probe has not tried it.
                 if session.via() == Via::Agentless {
                     session.snapshot()?;
@@ -1079,21 +1096,22 @@ mod tests {
             ways: Ways::find(|_| None),
             hosts: Some(list.clone()),
             ssh_config: None,
+            redact: None,
             clock: Clock::standing(0, jiff::tz::TimeZone::UTC),
         };
         std::fs::write(&list, "web\nnas agentless\n").unwrap();
         let mut whom = Whom::default();
-        let start = live(&whom, &setup, None, true).unwrap();
+        let start = live(&whom, &setup, None, Masking::default()).unwrap();
         let named: Vec<_> = start.hosts.iter().map(Host::name).collect();
         assert_eq!((named, start.open), (vec!["local", "web", "nas"], 1));
         // Asked for without tmcore, that is for all of them.
         whom.agentless = true;
-        let start = live(&whom, &setup, None, true).unwrap();
+        let start = live(&whom, &setup, None, Masking::default()).unwrap();
         let probed = |host: &Host| matches!(host, Host::Ssh { agentless, .. } if *agentless);
         assert!(start.hosts[1..].iter().all(probed));
         // A slip in the list is said, and this machine shown all the same.
         std::fs::write(&list, "web agentles\n").unwrap();
-        let start = live(&whom, &setup, None, true).unwrap();
+        let start = live(&whom, &setup, None, Masking::default()).unwrap();
         assert_eq!(start.hosts, [Host::Local]);
         assert!(
             start
@@ -1101,6 +1119,6 @@ mod tests {
                 .is_some_and(|error| error.contains("line 1"))
         );
         whom.hosts = vec!["web".into()];
-        assert!(live(&whom, &setup, None, true).is_err());
+        assert!(live(&whom, &setup, None, Masking::default()).is_err());
     }
 }

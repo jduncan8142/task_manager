@@ -59,6 +59,16 @@ fn it_ends_when_the_client_goes_and_says_nothing_of_its_own_on_stdout() {
     let output = Command::new(TM_MCP).arg("--http").output().unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
+
+    let dir = std::env::temp_dir().join(format!("tm-mcp-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("tm")).unwrap();
+    std::fs::write(dir.join("tm/redact"), "output mpc hidden\n").unwrap();
+    let mut server = Command::new(TM_MCP);
+    let output = server.env("XDG_CONFIG_HOME", &dir).output().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("redact: line 1: "));
+
     let help = Command::new(TM_MCP).arg("--help").output().unwrap();
     assert!(help.status.success() && help.stdout.starts_with(b"Usage: tm-mcp"));
 }

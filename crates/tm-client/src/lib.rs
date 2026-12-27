@@ -18,6 +18,7 @@ pub mod clock;
 pub mod hosts;
 pub mod leash;
 pub mod probe;
+pub use tm_collect::rules;
 pub mod session;
 pub mod ssh_config;
 pub mod why;
@@ -337,7 +338,7 @@ impl Client {
                     .arg("--")
                     .arg(host)
                     .args(["tmcore", "stdio"]);
-                if !reach.redact {
+                if reach.masking.is_plain() {
                     command.arg("--no-redact");
                 }
                 Self::run(command, SSH, &reach.leash)
@@ -350,7 +351,7 @@ impl Client {
     pub fn start(tmcore: &Path, reach: &Reach) -> Result<Self, Error> {
         let mut command = Command::new(tmcore);
         command.arg("stdio");
-        if !reach.redact {
+        if reach.masking.is_plain() {
             command.arg("--no-redact");
         }
         Self::run(command, "tmcore", &reach.leash)

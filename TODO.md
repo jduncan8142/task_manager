@@ -154,7 +154,7 @@ Carried from phase 3 through phase 4 (open boxes under phase 3's heading): the r
 
 - [x] `tm-analyze`: PSI-first triage with evidence (ADR 0016)
 - [x] `tm why` in the CLI, and the Diagnosis panel (`i`) of the live view
-- [ ] Configurable redaction patterns and per-sink overrides (collection-time redaction already exists)
+- [x] Configurable redaction patterns and per-sink overrides: `~/.config/tm/redact` (ADR 0018); MCP over HTTP and export get an output of their own when they come
 - [x] `tm-mcp` read-only tools over stdio; text capping (ADR 0017)
 - [x] Test with an MCP client end to end (`crates/tmcore/tests/mcp.rs`)
 - [ ] MCP HTTP auth spike (T7) and threat-model review

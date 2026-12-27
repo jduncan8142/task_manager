@@ -17,6 +17,7 @@ use tm::clock::Clock;
 use tm::tui::worker::{Desk, News, Period, Watch, Worker};
 use tm::{Setup, Terminal};
 use tm_client::hosts::Host;
+use tm_client::rules::Masking;
 use tm_client::session::Via;
 
 fn setup(dir: &Path) -> Setup {
@@ -24,6 +25,7 @@ fn setup(dir: &Path) -> Setup {
         ways: hosts::ways(dir),
         hosts: Some(dir.join("hosts")),
         ssh_config: Some(dir.join("ssh_config")),
+        redact: Some(dir.join("redact")),
         clock: Clock::local(),
     }
 }
@@ -42,7 +44,7 @@ impl Watched {
             index: 7,
             host: Host::named(host, false).unwrap(),
             ways: setup.ways.clone(),
-            redact: true,
+            masking: Masking::default(),
             desk: Arc::clone(&desk),
             news: sender,
         }
@@ -320,6 +322,40 @@ fn a_secret_is_masked_here_whatever_the_host_does_unless_asked_not_to() {
         let (out, _, _) = tm(&setup, &["ps", "tm-test", "--host", host, "--no-redact"]);
         assert!(out.contains("--password=hunter2"), "{host}: {out}");
     }
+}
+
+#[test]
+fn the_users_own_rules_are_for_every_host_and_a_slip_in_them_shows_nothing() {
+    let dir = TempDir::new().unwrap();
+    let setup = setup(dir.path());
+    let _process = Named::start(&["tm-test", "--pin", "4711"]);
+    let write = |rules: &str| std::fs::write(dir.path().join("redact"), rules).unwrap();
+    let ps = |more: &[&str]| tm(&setup, &[&["ps", "tm-test"], more].concat());
+    let (out, _, _) = ps(&[]);
+    assert!(out.contains("--pin 4711"), "{out}");
+
+    write("name pin\n");
+    for host in ["web", "nas", "local"] {
+        let (out, err, status) = ps(&["--host", host]);
+        assert_eq!((err.as_str(), status), ("", 0), "{host}");
+        assert!(out.contains("--pin ***"), "{host}: {out}");
+        assert!(!out.contains("4711"), "{host}: {out}");
+    }
+
+    write("nam pin\n");
+    let (out, err, status) = ps(&[]);
+    assert_eq!((out.as_str(), status), ("", 1));
+    assert!(err.contains("redact: line 1: "), "{err}");
+    // That reads no rules.
+    assert!(ps(&["--no-redact"]).0.contains("--pin 4711"));
+
+    // Nothing is found by what is not shown.
+    write("output terminal hidden\n");
+    let (out, _, _) = tm(&setup, &["ps", "4711"]);
+    assert!(!out.contains("read x"), "{out}");
+    let (out, _, _) = tm(&setup, &["ps", "sh", "--json"]);
+    assert!(out.contains(r#"["sh","***"]"#), "{out}");
+    assert!(!out.contains("4711"), "{out}");
 }
 
 #[test]

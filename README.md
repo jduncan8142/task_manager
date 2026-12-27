@@ -101,7 +101,8 @@ does, but only this machine and those in `~/.config/tm/hosts`, or only
 those given with `--host`.
 
 What the client asks for goes to its model, so process names, command
-lines (with secrets masked where they can be recognised) and host names
+lines (with secrets masked where they can be recognised, or
+[as you say](#masking)) and host names
 leave the machine if the model runs elsewhere. Any user of a host can
 name a process so that it reads like an instruction. `tm-mcp` cuts and
 escapes such text and marks it as data, but keep in mind what else your
@@ -132,6 +133,8 @@ cgroup v2 tree. It runs unprivileged: details the kernel only shows to a
 process's owner (such as per-process I/O) are simply absent for other users'
 processes.
 
+#### Masking
+
 Secret-looking command-line arguments are masked by default: values passed
 under a secret-sounding name (`--password x`, `TOKEN=x`,
 `--env=DB_PASSWORD=x`, `Authorization: ...`, `?token=x`,
@@ -147,6 +150,27 @@ a name that does not sound secret (`--pin`), glued to or following a short
 option of a program it has no rule for, or as a value that itself looks
 like an option. The full list is in the documentation of
 `crates/tm-collect/src/redact.rs`.
+
+Rules of your own go in `~/.config/tm/redact`, one a line:
+
+```
+name pin               # the value of --pin, --db-pin, DB_PIN=, "pin":
+keep max-key           # not a secret, though its name sounds like one
+starts ghp_            # any word that starts so
+option backup -k       # the value of this option of this program
+hide vault             # everything after this program's name
+
+output history hidden  # keep only the program's name in the history
+output terminal plain  # tm shows all, as with --no-redact
+output mcp masked      # what an output does without a line for it
+```
+
+`tm` and `tm-mcp` apply the file on this machine to what every host
+answers; `tmcore` applies the one on its own machine to what it collects,
+and reads it when it starts. A line that is not understood stops all three,
+since passing over it would show a secret. Whatever `tm` or `tm-mcp` may
+show, a recorder that masked a value has not kept it
+([ADR 0018](docs/adr/0018-masking.md)).
 
 ### History
 

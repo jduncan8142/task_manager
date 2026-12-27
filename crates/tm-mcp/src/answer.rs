@@ -132,8 +132,8 @@ pub struct ProcessSaid {
     /// The number of the user it runs as.
     pub uid: u32,
     pub name: HostText,
-    /// Its command line, with what looks like a secret masked. Absent for
-    /// a kernel thread.
+    /// Its command line, masked as the user has it: `***` stands for what
+    /// was left out. Absent for a kernel thread.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<HostText>,
     #[serde(skip_serializing_if = "Option::is_none")]

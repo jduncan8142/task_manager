@@ -20,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
+use tm_collect::rules::{Masking, Settings};
 use tm_collect::{HostFacts, LocalFs, Options, Sampler};
 use tm_schema::text::{TerminalSafe, printable};
 use tm_schema::{Mode, Snapshot, when};
@@ -112,9 +113,23 @@ fn main() -> ExitCode {
     }
 }
 
+/// What this user's file says of masking.
+fn settings() -> io::Result<Settings> {
+    Settings::read(Settings::path(|name| std::env::var_os(name)).as_deref())
+}
+
+/// How command lines are masked as they are collected.
+fn collected(settings: &Settings, redact: bool) -> Masking {
+    if redact {
+        settings.collected()
+    } else {
+        Masking::plain()
+    }
+}
+
 /// Takes the two readings a snapshot needs and prints it.
 fn query(args: &QueryArgs) -> io::Result<()> {
-    let mut probe = Probe::new(args.redact, args.interval);
+    let mut probe = Probe::new(collected(&settings()?, args.redact), args.interval);
     probe.sample()?;
     thread::sleep(args.interval);
     let snapshot = probe
@@ -230,6 +245,8 @@ const SAMPLE_FAILURES_AT_MOST: u32 = 10;
 /// it: as many failed samples in a row as [`SAMPLE_FAILURES_AT_MOST`], a
 /// history directory that has gone, and a lock file removed or replaced.
 fn run(args: &RunArgs, stdio: bool) -> Result<(), Ended> {
+    let settings = settings().map_err(Ended::Refused)?;
+    let for_history = settings.history();
     // With `stdio`, what `store` holds is where to read history from.
     let mut store = args
         .store
@@ -258,7 +275,7 @@ fn run(args: &RunArgs, stdio: bool) -> Result<(), Ended> {
             return Err(Ended::Failed(error));
         }
     };
-    let mut probe = Probe::new(args.redact, args.interval);
+    let mut probe = Probe::new(collected(&settings, args.redact), args.interval);
     let mut budget = budget::Budget::new(args.cpu_budget_permille as f64 / 1000.0, args.interval);
     // The snapshot interval, stretched while over budget.
     let mut every = args.interval;
@@ -384,7 +401,16 @@ fn run(args: &RunArgs, stdio: bool) -> Result<(), Ended> {
                     break 'store Ok(());
                 };
                 let written = store.written();
-                match store.record(&mut snapshot) {
+                // What is live stays as it was collected.
+                let mut copy = for_history.as_ref().map(|masking| {
+                    let mut copy = snapshot.clone();
+                    for process in &mut copy.processes {
+                        masking.mask(&mut process.cmdline);
+                        process.cmdline_redacted = true;
+                    }
+                    copy
+                });
+                match store.record(copy.as_mut().unwrap_or(&mut snapshot)) {
                     // Most snapshots are only held until their stretch
                     // ends: writing works when something was written.
                     Ok(()) if store.written() == written => {}
@@ -810,7 +836,7 @@ const SLOW_TIER: Duration = Duration::from_secs(60);
 
 impl Probe {
     /// A probe that takes a snapshot every `interval`.
-    fn new(redact: bool, interval: Duration) -> Self {
+    fn new(masking: Masking, interval: Duration) -> Self {
         let facts = HostFacts {
             clock_ticks_per_s: rustix::param::clock_ticks_per_second(),
             page_size: rustix::param::page_size() as u64,
@@ -825,7 +851,7 @@ impl Probe {
             },
         };
         let options = Options {
-            redact,
+            masking,
             identity_refresh: slow_tier_readings(interval),
             ..Options::default()
         };

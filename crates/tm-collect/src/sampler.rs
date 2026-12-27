@@ -12,7 +12,8 @@ use tm_schema::{
 };
 
 use crate::parse::{self, CpuTimes, StatFile};
-use crate::{Error, Source, redact};
+use crate::rules::Masking;
+use crate::{Error, Source};
 
 const CGROUP_ROOT: &str = "sys/fs/cgroup";
 const MAX_CGROUP_DEPTH: usize = 64;
@@ -55,8 +56,8 @@ pub struct HostFacts {
 
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// Mask secret-looking command-line arguments.
-    pub redact: bool,
+    /// How command lines are masked.
+    pub masking: Masking,
     /// System-wide stall share (10 second average) at which a
     /// `pressure_high` event is raised.
     pub pressure_threshold: f64,
@@ -98,7 +99,7 @@ const DEFAULT_MAX_PROCESSES: usize = 32_768;
 impl Default for Options {
     fn default() -> Self {
         Self {
-            redact: true,
+            masking: Masking::default(),
             pressure_threshold: 0.2,
             identity_refresh: 12,
             max_cgroups: 20_000,
@@ -913,7 +914,7 @@ fn read_process(
         gid: identity.gid,
         name: identity.name,
         cmdline: identity.cmdline,
-        cmdline_redacted: context.options.redact,
+        cmdline_redacted: !context.options.masking.is_plain(),
         state: stat.state,
         start_time_ms: context
             .boot_time_s
@@ -1012,9 +1013,7 @@ fn read_identity(
             })
             .unwrap_or_default()
     };
-    if context.options.redact {
-        redact::redact(&mut cmdline);
-    }
+    context.options.masking.mask(&mut cmdline);
     // Only now: a secret cut in half would not have been recognised.
     parse::clip_args(&mut cmdline);
     if !stat.kernel_thread && !waiting {
@@ -1960,7 +1959,7 @@ mod tests {
         assert!(redacted.processes[0].cmdline_redacted);
 
         let options = Options {
-            redact: false,
+            masking: Masking::plain(),
             ..Options::default()
         };
         let mut sampler = Sampler::new(facts(), options);

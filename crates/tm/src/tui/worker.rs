@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tm_client::Error;
 use tm_client::hosts::Host;
 use tm_client::leash::Leash;
+use tm_client::rules::Masking;
 use tm_client::session::{Session, Via, Ways};
 use tm_schema::{Event, HostSample, Series};
 
@@ -239,7 +240,7 @@ pub struct Worker {
     pub index: usize,
     pub host: Host,
     pub ways: Ways,
-    pub redact: bool,
+    pub masking: Masking,
     pub desk: Arc<Desk>,
     pub news: SyncSender<(usize, News)>,
 }
@@ -278,7 +279,7 @@ impl Worker {
             let leash = self.desk.begin().ok_or(Over)?;
             self.say(News::Reaching)?;
             let started = Instant::now();
-            let served = Session::open(&self.host, &self.ways, self.redact, &leash)
+            let served = Session::open(&self.host, &self.ways, &self.masking, &leash)
                 .and_then(|session| self.serve(session));
             // It ends without an error only when the screen does.
             let Err(error) = served else {

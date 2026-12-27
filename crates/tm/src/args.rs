@@ -58,7 +58,8 @@ Other options:
 CPU% is of the whole machine. CPUS beside it is how many CPUs' worth that
 is, where it is more than one; \"!\" marks a process that uses all of one.
 Hosts are listed in $XDG_CONFIG_HOME/tm/hosts, else ~/.config/tm/hosts:
-one a line, with \"agentless\" after those to read with the probe.
+one a line, with \"agentless\" after those to read with the probe. What
+else to mask is said in the file redact beside it.
 ";
 
 /// Which hosts to ask, and how.

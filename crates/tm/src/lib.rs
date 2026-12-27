@@ -22,6 +22,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 pub use tm_client::clock;
+use tm_client::rules::Settings;
 use tm_client::session::Ways;
 use tm_schema::text::printable;
 
@@ -35,6 +36,8 @@ pub struct Setup {
     pub hosts: Option<PathBuf>,
     /// `~/.ssh/config`, the same.
     pub ssh_config: Option<PathBuf>,
+    /// The user's rules for masking, the same.
+    pub redact: Option<PathBuf>,
     pub clock: Clock,
 }
 
@@ -45,6 +48,7 @@ impl Setup {
             ways: Ways::find(env),
             hosts: tm_client::hosts::list_path(env),
             ssh_config: env("HOME").map(|home| PathBuf::from(home).join(".ssh").join("config")),
+            redact: Settings::path(env),
             clock: Clock::local(),
         }
     }

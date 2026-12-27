@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tm_collect::redact::redact;
+use tm_collect::rules::Masking;
 use tm_schema::limits::MAX_PATH_CHARS;
 use tm_schema::protocol::{HostSamples, NumberedSnapshot};
 use tm_schema::{Event, HistoryPoint, Series, Snapshot};
@@ -150,19 +150,18 @@ enum Reached {
 pub struct Session {
     reached: Reached,
     via: Via,
-    redact: bool,
+    masking: Masking,
     /// Snapshots the probe has taken.
     probed: u64,
 }
 
 impl Session {
-    /// Reaches `host`. With `redact`, command lines are masked by this
-    /// program's rules too, and without, by none that can be turned off
-    /// from here. What it starts to reach the host is held by `leash`.
-    pub fn open(host: &Host, ways: &Ways, redact: bool, leash: &Leash) -> Result<Self, Error> {
+    /// Reaches `host`. Command lines are masked here as `masking` says, and
+    /// if that is not at all, by nothing that can be turned off from here. What it starts to reach the host is held by `leash`.
+    pub fn open(host: &Host, ways: &Ways, masking: &Masking, leash: &Leash) -> Result<Self, Error> {
         let reach = Reach {
             ssh: ways.ssh.clone(),
-            redact,
+            masking: masking.clone(),
             leash: leash.clone(),
         };
         let (reached, via) = match host {
@@ -186,7 +185,7 @@ impl Session {
         Ok(Self {
             reached,
             via,
-            redact,
+            masking: masking.clone(),
             probed: 0,
         })
     }
@@ -261,9 +260,9 @@ impl Session {
         if let Some(snapshot) = &mut point.snapshot {
             self.mask(snapshot);
         }
-        if let Some(rollup) = point.rollup.as_mut().filter(|_| self.redact) {
+        if let Some(rollup) = point.rollup.as_mut() {
             for process in &mut rollup.processes {
-                redact(&mut process.cmdline);
+                self.masking.mask(&mut process.cmdline);
             }
         }
         Ok(point)
@@ -306,9 +305,9 @@ impl Session {
     }
 
     fn mask(&self, snapshot: &mut Snapshot) {
-        if self.redact {
+        if !self.masking.is_plain() {
             for process in &mut snapshot.processes {
-                redact(&mut process.cmdline);
+                self.masking.mask(&mut process.cmdline);
                 process.cmdline_redacted = true;
             }
         }
@@ -453,7 +452,8 @@ mod tests {
             tmcore: None,
             ssh: "ssh".into(),
         };
-        let Err(error) = Session::open(&Host::Local, &ways, true, &Leash::default()) else {
+        let Err(error) = Session::open(&Host::Local, &ways, &Masking::default(), &Leash::default())
+        else {
             panic!("nothing to reach");
         };
         assert!(error.to_string().contains("no tmcore to start"), "{error}");

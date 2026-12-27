@@ -76,6 +76,9 @@ Passed on to a recorder, they do not apply, except that a session that
 masks command lines (without --no-redact) is passed only to a recorder
 that does too
 
+What else to mask, and how much of a command line the history holds, is said
+in $XDG_CONFIG_HOME/tm/redact, else ~/.config/tm/redact, read at the start
+
 Options for events:
   --since <WHEN>        Oldest event wanted (default: all that are kept)
   --until <WHEN>        Newest event wanted (default: now)
