@@ -38,8 +38,8 @@ where a day averaged 0.85 to 0.87%.
 3. **Only the recorder's own cost counts.** It does not back off because
    the machine as a whole is under pressure: that is when its detail is
    most wanted, and its own budget already bounds what it adds. Put to
-   the maintainer on 2026-12-21 with this as the recommendation, and
-   built as recommended while the question is open.
+   the maintainer on 2026-12-21 with this as the recommendation, built
+   as recommended, and decided so by the maintainer on 2026-12-27.
 
 ## Consequences
 
