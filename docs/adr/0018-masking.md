@@ -51,7 +51,9 @@ how is the author's). Builds on [0013](0013-tm-command-line.md) and
    They hold from where the program is first named to the end of the
    command line, whatever else is named or separated there. Where a
    command ends is a guess that hostile or merely odd quoting defeats,
-   and the first version of this, which guessed, showed secrets.
+   and the first version of this, which guessed, showed secrets. For the
+   same reason, a value inside one argument (`sh -c`) that has a quote or a
+   backslash about it is masked with all that follows it there.
 
 ## Consequences
 
@@ -63,6 +65,8 @@ how is the author's). Builds on [0013](0013-tm-command-line.md) and
   `sudo vault`, `sh -c "vault ..."` and the title `vault: ...` are found.
   `grep vault notes` is hidden too, and in `backup; tar -k f` the `f` is
   masked by a rule for backup's `-k`.
+- Short options in a group are options of their own: `-vk x` needs a rule
+  `option backup -vk`.
 - Names match by whole words: `name pin` does not find `DBPIN`.
 - A `starts` rule knows a token by its beginning, and masks to the end of
   the letters, digits and `_-.+/=~` that follow. It is not looked for in

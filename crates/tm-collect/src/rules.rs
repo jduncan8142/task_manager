@@ -85,10 +85,26 @@ impl Rules {
             let Some((index, from)) = named(program, args, masked) else {
                 continue;
             };
+            let all = |text: &str| {
+                let next = |at| next_option(text, at, options).map(|(_, end, _)| end);
+                std::iter::successors(next(0), |end| next(*end)).count()
+            };
+            // Another rule took one of the options for a value, so what
+            // comes after it is not known to be one.
+            let lost = |arg: &str, masked: &str| all(arg) > all(masked);
+            if lost(&args[index], &masked[index]) {
+                masked[index].truncate(from);
+                masked[index].push_str(MASK);
+            }
             mask_in_text(&mut masked[index], from, options);
             let mut value = false;
-            for arg in &mut masked[index + 1..] {
+            for (arg, written) in masked[index + 1..].iter_mut().zip(&args[index + 1..]) {
                 if std::mem::take(&mut value) {
+                    *arg = MASK.to_owned();
+                    continue;
+                }
+                if lost(written, arg) {
+                    value = options.contains(written);
                     *arg = MASK.to_owned();
                     continue;
                 }
@@ -200,115 +216,53 @@ fn option_at(text: &str, options: &[String], over: impl Fn(&str) -> bool) -> Opt
     glued.map(|end| (end, false))
 }
 
-/// Masks the values of the options in a command line that is one argument,
-/// as given to `sh -c`, from `from` on.
-fn mask_in_text(text: &mut String, from: usize, options: &[String]) {
-    let boundary = |c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '"' | '\'' | ';' | '&' | '|' | '(' | ')' | '`' | '<' | '>'
-            )
-    };
-    let over = |rest: &str| rest.is_empty() || rest.starts_with(boundary) || rest.starts_with('\\');
-    let mut out = String::new();
-    let (mut done, mut at) = (0, from);
+/// The next option in `text` from `at` on, as [`option_at`] has it, with
+/// where it starts.
+fn next_option(text: &str, mut at: usize, options: &[String]) -> Option<(usize, usize, bool)> {
+    let boundary = |c: char| c.is_whitespace() || "\"';&|()`<>".contains(c);
+    let over = |rest: &str| rest.is_empty() || rest.starts_with(|c| boundary(c) || c == '\\');
     while let Some(dash) = text[at..].find('-') {
         let start = at + dash;
         at = start + 1;
         if start > 0 && !text[..start].ends_with(boundary) {
             continue;
         }
-        let Some((end, separate)) = option_at(&text[start..], options, over) else {
-            continue;
-        };
-        let mut value = start + end;
-        let quote = if separate {
-            // Behind the quote that closes the option's own.
-            let rest = text[value..].trim_start_matches(['\\', '"', '\'']);
-            let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\\');
-            value = text.len() - rest.len();
-            // Not into the quote of `\"a b\"`.
-            if text[..value].ends_with('\\') && rest.starts_with(['"', '\'']) {
-                value -= 1;
-            }
-            None
-        } else {
-            Quote::before(&text[..start])
-        };
-        let end = value + length_of_value(&text[value..], quote);
-        if end > value {
-            out.push_str(&text[done..value]);
-            out.push_str(MASK);
-            done = end;
+        if let Some((length, separate)) = option_at(&text[start..], options, over) {
+            return Some((start, start + length, separate));
         }
-        at = end.max(at);
+    }
+    None
+}
+
+/// Masks the values of the options in a command line that is one argument,
+/// as given to `sh -c`, from `from` on. A value ends at a blank, but if
+/// there is a quote or a backslash about, all that follows is masked:
+/// quotes nest in too many ways to tell which one closes.
+fn mask_in_text(text: &mut String, from: usize, options: &[String]) {
+    let quoting = |c: char| matches!(c, '"' | '\'' | '\\');
+    let mut out = String::new();
+    let (mut done, mut at) = (0, from);
+    while let Some((start, end, separate)) = next_option(text, at, options) {
+        let rest = &text[end..];
+        let blanks = match separate {
+            true => rest.len() - rest.trim_start().len(),
+            false => 0,
+        };
+        let value = &rest[blanks..];
+        let word = value.find(char::is_whitespace).unwrap_or(value.len());
+        let quoted = text[..start].ends_with(quoting) || value[..word].contains(quoting);
+        let length = if quoted { value.len() } else { word };
+        at = end + blanks + length;
+        if length > 0 {
+            out.push_str(&text[done..end + blanks]);
+            out.push_str(MASK);
+            done = at;
+        }
     }
     if done > 0 {
         out.push_str(&text[done..]);
         *text = out;
     }
-}
-
-/// A quote in a command line, and whether a backslash stands before it, as
-/// in a command line inside another one's quotes.
-#[derive(Clone, Copy)]
-struct Quote(char, bool);
-
-impl Quote {
-    /// The one that `text` ends with.
-    fn before(text: &str) -> Option<Self> {
-        let quote = text
-            .chars()
-            .next_back()
-            .filter(|c| matches!(c, '"' | '\''))?;
-        Some(Self(quote, text[..text.len() - 1].ends_with('\\')))
-    }
-
-    /// The length of `text` up to the next one like it; all of it if there
-    /// is none.
-    fn end(self, text: &str) -> usize {
-        let mut escaped = false;
-        for (at, c) in text.char_indices() {
-            if c == self.0 && escaped == self.1 {
-                return at - usize::from(escaped);
-            }
-            escaped = c == '\\' && !escaped;
-        }
-        text.len()
-    }
-}
-
-/// How much of `text` is the value that it starts with: up to `quote`, if
-/// it is inside one, and otherwise to the first blank outside of quotes.
-fn length_of_value(text: &str, quote: Option<Quote>) -> usize {
-    if let Some(quote) = quote {
-        return quote.end(text);
-    }
-    let mut at = 0;
-    while let Some(c) = text[at..].chars().next() {
-        let rest = at + c.len_utf8();
-        at = match c {
-            _ if c.is_whitespace() => return at,
-            '"' | '\'' => rest + Quote(c, false).end(&text[rest..]),
-            '\\' => match text[rest..].chars().next() {
-                Some(c @ ('"' | '\'')) => {
-                    let inside = rest + 1;
-                    let end = inside + Quote(c, true).end(&text[inside..]);
-                    // At its backslash, if it was closed.
-                    (end + 1).min(text.len())
-                }
-                Some(c) => rest + c.len_utf8(),
-                None => rest,
-            },
-            _ => rest,
-        };
-        // Past the quote that closes.
-        if text[at..].starts_with(['"', '\'']) && matches!(c, '"' | '\'' | '\\') {
-            at += 1;
-        }
-    }
-    at
 }
 
 /// Whether a token goes on with `c`.
@@ -635,24 +589,42 @@ mod tests {
                 &["sh", "-c", "backup $(date) 2>&1 -k S x"],
                 "sh -c backup $(date) 2>&1 -k *** x",
             ),
-            (&["sh", "-c", "backup '-kS S' x"], "sh -c backup '-k***' x"),
-            (
-                &["sh", "-c", "backup \"-k\" S x"],
-                "sh -c backup \"-k\" *** x",
-            ),
+            (&["sh", "-c", "backup '-kS S' x"], "sh -c backup '-k***"),
+            (&["sh", "-c", "backup \"-k\" S x"], "sh -c backup \"-k***"),
             (
                 &["sh", "-c", "backup \"--seed=S\" x"],
-                "sh -c backup \"--seed=***\" x",
+                "sh -c backup \"--seed=***",
             ),
             (
                 &["sh", "-c", "backup -k 'S S'\"S S\"S x"],
-                "sh -c backup -k *** x",
+                "sh -c backup -k ***",
             ),
-            (&["sh", "-c", "backup -k S\\ S x"], "sh -c backup -k *** x"),
+            (&["sh", "-c", "backup -k S\\ S x"], "sh -c backup -k ***"),
             (
                 &["sh", "-c", "sh -c \"backup -k \\\"S S\\\" x\""],
-                "sh -c sh -c \"backup -k *** x\"",
+                "sh -c sh -c \"backup -k ***",
             ),
+            (
+                &["sh", "-c", "backup -k S x -kS y"],
+                "sh -c backup -k *** x -k*** y",
+            ),
+            (&["sh", "-c", "backup -k\"S S\" x"], "sh -c backup -k***"),
+            (
+                &["sh", "-c", "a 'backup -k '\\''S S'\\'' x'"],
+                "sh -c a 'backup -k ***",
+            ),
+            (
+                &["sh", "-c", "backup -k a\\$\"S S\" x"],
+                "sh -c backup -k ***",
+            ),
+            (&["sh", "-c", "backup -k S\\\\ S x"], "sh -c backup -k ***"),
+            (
+                &["python3", "-c", "x(['backup', '-k', 'S'])"],
+                "python3 -c x(['backup', '-k***",
+            ),
+            // A built-in rule takes `-key` for the value of `--auth`.
+            (&["backup", "--auth", "-key", "S"], "backup --auth *** ***"),
+            (&["sh", "-c", "backup --auth -key S"], "sh -c backup***"),
             (&["sh", "-c", "backup -k 'S S"], "sh -c backup -k ***"),
             (
                 &["sh", "-c", "backup \"$@\"", "_", "-k", "S"],
