@@ -63,8 +63,11 @@ impl Clock {
     }
 
     /// `2023-11-14T16:13:20-06:00`: said in full, for a program or a
-    /// language model, and read again by [`Clock::parse`].
+    /// language model, and read again by [`Clock::parse`]. To the next
+    /// whole second: history answers with the last snapshot up to a time,
+    /// so the time of one, cut, would lead to the one before it.
     pub fn stamp(&self, at_ms: u64) -> String {
+        let at_ms = at_ms.div_ceil(1000).saturating_mul(1000);
         self.zoned(at_ms).map_or_else(
             || format!("@{}", at_ms / 1000),
             |at| at.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string(),
@@ -150,6 +153,8 @@ mod tests {
         assert_eq!(clock().minute(NOW), "16:13");
         assert_eq!(clock().stamp(NOW), "2023-11-14T16:13:20-06:00");
         assert_eq!(clock().parse(&clock().stamp(NOW)), Ok(NOW));
+        assert_eq!(clock().stamp(NOW - 999), clock().stamp(NOW));
+        assert!(clock().stamp(u64::MAX).starts_with('@'));
         // Past what a date can be: still something, and no panic.
         assert!(clock().show(u64::MAX).starts_with('@'));
     }

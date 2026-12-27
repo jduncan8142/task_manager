@@ -22,8 +22,9 @@ use tm_client::hosts::Host;
 use tm_client::session::Ways;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// Longest message read from the client. A call is a few hundred bytes.
-const MAX_MESSAGE_BYTES: usize = 1 << 20;
+/// Longest message read from the client. A call is a few hundred bytes. (What
+/// is wrong in one may be told back to the client in full.)
+const MAX_MESSAGE_BYTES: usize = 1 << 18;
 
 /// What the server finds on the machine it runs on, and whom it is for.
 #[derive(Debug, Clone)]

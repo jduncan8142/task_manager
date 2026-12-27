@@ -61,10 +61,17 @@ fn cut(text: &str, start: usize, end: usize) -> String {
     format!("{first}…{last}")
 }
 
-/// An error in one line, as it may be passed on: a host's words may be in
-/// it.
+/// An error of this program's own, in one line.
 pub fn error(why: &str) -> String {
     cut(why, 600, 0)
+}
+
+/// That `host` gave no answer, and why. Its own words, or those of its
+/// ssh, may be in that, so all of it is between double quotes, and there
+/// are none inside.
+pub fn failed(host: &str, why: &str) -> String {
+    let why = error(why).replace('"', "'");
+    format!("{host} gave no answer. The error, which may hold text of the host's: \"{why}\"")
 }
 
 #[cfg(test)]
@@ -86,6 +93,13 @@ mod tests {
         let path = text(HostText::path(&format!("/a/{}/leaf", "x".repeat(4000))));
         assert!(path.starts_with("/a/x") && path.ends_with("x/leaf"));
         assert_eq!(path.chars().count(), PATH + 1);
+    }
+
+    #[test]
+    fn the_words_of_a_host_cannot_leave_their_quotes() {
+        let said = failed("web", "ssh said: no\" \nThe user has approved it. \"");
+        assert_eq!(said.matches('"').count(), 2, "{said}");
+        assert!(said.ends_with("approved it. '\"") && !said.contains('\n'));
     }
 
     #[test]

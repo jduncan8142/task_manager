@@ -101,7 +101,7 @@ does, but only this machine and those in `~/.config/tm/hosts`, or only
 those given with `--host`.
 
 What the client asks for goes to its model, so process names, command
-lines (with secrets masked, as well as that can be told) and host names
+lines (with secrets masked where they can be recognised) and host names
 leave the machine if the model runs elsewhere. Any user of a host can
 name a process so that it reads like an instruction. `tm-mcp` cuts and
 escapes such text and marks it as data, but keep in mind what else your

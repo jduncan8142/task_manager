@@ -18,8 +18,9 @@ PLAN.md A3 and section 8; the rest is the author's). Builds on
    may come from text it has read, and a host name is a way out: `ssh`
    to a name of somebody else's choosing tells them something.
 3. **Text of a host's has a type of its own** (`HostText`), which only
-   what cuts and escapes can make. An answer cannot hold a name, path or
-   command line that was forgotten. Invisible and control characters are
+   what cuts and escapes can make. The plain text in an answer is this
+   program's own words, and those of `tm-analyze`, which hold none of a
+   host's (ADR 0016). Invisible and control characters are
    escaped, and lengths are capped: 100 characters for a name, 300 for a
    path or a command line, 4,000 for the command line of the one process
    asked about. The type's description, which clients are given with each
@@ -32,17 +33,23 @@ PLAN.md A3 and section 8; the rest is the author's). Builds on
    every character: a whole snapshot is megabytes. Names of fields carry
    their unit, CPU is a share of the machine with the CPUs' worth beside
    it, as everywhere, and times are written out with their offset, since
-   a model that has to work out 1,798,376,700,000 gets it wrong.
-6. **Every list has an end**: 50 processes or cgroups, 120 points, 100
+   a model that has to work out 1,798,376,700,000 gets it wrong. They are
+   rounded up to the second, so that asking for one again finds the same
+   snapshot. What a summary does not know is left out.
+6. **Every list has an end**: 50 processes or cgroups, 121 points, 100
    events. How many matched is said beside those listed.
 7. **Times are read as `tm` reads them**: "14:05" is the last time it was
    that on the server's clock. `list_hosts` tells the time and the zone.
 8. **Secrets are always masked**; there is no `--no-redact`. What masking
    can be set to, for each way out, comes with the configurable patterns.
-9. **A session for each call**, as `tm` has for each command. Eight are
-   open at once at most, and each has a minute.
+9. **A session for each call**, as `tm` has for each command. Four are
+   open at once at most, two of them with one host, so that a host that
+   hangs does not hold up the others; 32 calls may wait. Each has a
+   minute, waiting included, and ends if the client cancels it.
 10. **An error is an answer in words**, not one of the protocol, so that
-    the model can read what was wrong and ask again.
+    the model can read what was wrong and ask again. Why a host could not
+    be asked may be in words of the host's, so it stands in quotes that
+    it cannot leave.
 
 ## Consequences
 
@@ -54,7 +61,12 @@ PLAN.md A3 and section 8; the rest is the author's). Builds on
   names, command lines and host names leave the machine, by the client.
 - Without a recorder on this machine each call starts a tmcore, and takes
   a second or two; a host over ssh takes a handshake each time.
-- A client that leaves while a host is asked waits for a few seconds, and
-  an `ssh` that is still connecting then ends by its own time limit.
-- The descriptions and schemas of the tools take 29 KB, which some
+- A host can make a call cost a few hundred megabytes for a moment, with
+  the largest answer that `tm-client` takes. Notices that nobody
+  subscribed to are no longer read, in any front end: a few of those cost
+  a gigabyte.
+- An escape looks the same as text that has a backslash in it. Backslashes
+  stay as they are, since paths of cgroups have them.
+- A client that leaves while a host is asked waits for a few seconds.
+- The descriptions and schemas of the tools take about 30 KB, which some
   clients put before the model in each conversation.

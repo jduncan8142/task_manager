@@ -40,10 +40,15 @@ pub struct Taken {
     pub host: String,
     /// When the figures were taken; for a summary, the end of its minute.
     pub at: String,
+    /// The time asked about, if one was. `at` is the last time before it
+    /// that is recorded, which can be minutes earlier; from why_slow it
+    /// can also be the nearest that shows what was wrong.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
     /// The time up to `at` that rates are means of.
     pub over_seconds: f64,
-    /// Only a one-minute summary is left of this time: means, and only
-    /// the busiest processes and cgroups.
+    /// Only a one-minute summary is left of this time: its means, and
+    /// only the busiest processes and cgroups.
     pub summary: bool,
 }
 
@@ -65,7 +70,7 @@ pub struct Overview {
     pub status: Status,
     /// Why the status is not `ok`.
     pub why: Vec<String>,
-    /// Absent if it is not known for a time of the past.
+    /// Beside a summary, the machine as it is now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineSaid>,
     /// Of all CPUs together, 0 to 1.
@@ -100,10 +105,13 @@ pub struct MachineSaid {
     pub hostname: HostText,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub os: Option<HostText>,
-    pub kernel: HostText,
+    /// Absent beside a summary, as is `booted`: it may have been another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<HostText>,
     pub arch: HostText,
     pub cpus: u32,
-    pub booted: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub booted: Option<String>,
     pub memory_bytes: u64,
     pub swap_bytes: u64,
 }
@@ -156,12 +164,16 @@ pub struct ProcessSaid {
 pub struct ProcessDetail {
     pub taken: Taken,
     pub process: ProcessSaid,
-    /// Its parent, the parent of that, and so on.
-    pub parents: Vec<Relative>,
+    /// Its parent, the parent of that, and so on. Absent, as are the
+    /// children, for a summary, which does not tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parents: Option<Vec<Relative>>,
     /// How many children it has; those that use the most CPU follow, 20
     /// at most.
-    pub children_count: usize,
-    pub children: Vec<Relative>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub children_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub children: Option<Vec<Relative>>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -205,7 +217,8 @@ pub struct History {
     pub until: String,
     /// What each point covers.
     pub step_seconds: u64,
-    /// Oldest first. A step in which nothing was recorded has none.
+    /// Oldest first. A step in which nothing was recorded has none, and
+    /// neither have the last minute or two, which are not written yet.
     pub points: Vec<Point>,
     /// Records that were damaged and left out.
     pub damaged_records: u64,
@@ -290,11 +303,9 @@ pub enum EventSort {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WhySlow {
+    /// If it is a summary, `evidence` is the worst of its minute, and not
+    /// the mean that overview gives; causes are means.
     pub taken: Taken,
-    /// The time asked about, where `taken.at` is another one: the nearest
-    /// that shows what was wrong.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub asked: Option<String>,
     /// The worst status of the findings.
     pub status: Status,
     /// How many CPUs the host has.
@@ -376,7 +387,9 @@ pub struct SuspectProcessSaid {
 
 /// To four places: more only take room.
 fn round(value: f64) -> f64 {
-    (value * 10_000.0).round() / 10_000.0
+    let rounded = (value * 10_000.0).round() / 10_000.0;
+    // A host may say 1e308; JSON has no infinity.
+    if rounded.is_finite() { rounded } else { value }
 }
 
 fn seconds(ms: u64) -> f64 {
@@ -390,10 +403,11 @@ fn of_machine(of_one: Option<f64>, cpus: Option<u32>) -> Option<f64> {
 }
 
 impl Taken {
-    fn new(host: &Host, moment: &Moment, clock: &Clock) -> Self {
+    fn new(host: &Host, asked_ms: Option<u64>, moment: &Moment, clock: &Clock) -> Self {
         Self {
             host: host.name().to_owned(),
             at: clock.stamp(moment.at_ms),
+            asked: asked_ms.map(|at_ms| clock.stamp(at_ms)),
             over_seconds: seconds(moment.window_ms),
             summary: moment.summary,
         }
@@ -411,14 +425,15 @@ impl From<&Waiting> for Pressure {
 }
 
 impl MachineSaid {
-    fn new(machine: &Machine, clock: &Clock) -> Self {
+    /// With what a restart changes, if it is of the moment itself.
+    fn new(machine: &Machine, summary: bool, clock: &Clock) -> Self {
         Self {
             hostname: HostText::name(&machine.hostname),
             os: machine.os.as_deref().map(HostText::name),
-            kernel: HostText::name(&machine.kernel),
+            kernel: (!summary).then(|| HostText::name(&machine.kernel)),
             arch: HostText::name(&machine.arch),
             cpus: machine.cpus,
-            booted: clock.stamp(machine.boot_ms),
+            booted: (!summary).then(|| clock.stamp(machine.boot_ms)),
             memory_bytes: machine.memory_total,
             swap_bytes: machine.swap_total,
         }
@@ -426,7 +441,7 @@ impl MachineSaid {
 }
 
 impl Overview {
-    pub fn new(host: &Host, moment: &Moment, clock: &Clock) -> Self {
+    pub fn new(host: &Host, asked_ms: Option<u64>, moment: &Moment, clock: &Clock) -> Self {
         let (status, why) = status::of(moment);
         let load = [Some(moment.load1), moment.load5, moment.load15];
         let used = |machine: &Machine| {
@@ -435,10 +450,11 @@ impl Overview {
         };
         let killed = moment.killed.iter().take(KILLED);
         Self {
-            taken: Taken::new(host, moment, clock),
+            taken: Taken::new(host, asked_ms, moment, clock),
             status,
             why,
-            machine: (moment.machine.as_ref()).map(|machine| MachineSaid::new(machine, clock)),
+            machine: (moment.machine.as_ref())
+                .map(|machine| MachineSaid::new(machine, moment.summary, clock)),
             cpu_share: round(moment.cpu),
             load: load.into_iter().flatten().map(round).collect(),
             memory_available_bytes: moment.memory_available,
@@ -479,10 +495,16 @@ impl ProcessSaid {
 
 impl Processes {
     /// `moment`'s processes in the order they are in, `most` of them.
-    pub fn new(host: &Host, moment: &Moment, most: usize, clock: &Clock) -> Self {
+    pub fn new(
+        host: &Host,
+        asked_ms: Option<u64>,
+        moment: &Moment,
+        most: usize,
+        clock: &Clock,
+    ) -> Self {
         let shown = moment.processes.iter().take(most);
         Self {
-            taken: Taken::new(host, moment, clock),
+            taken: Taken::new(host, asked_ms, moment, clock),
             matching: moment.processes.len(),
             processes: shown
                 .map(|process| ProcessSaid::new(process, moment.cpus(), clock))
@@ -493,7 +515,13 @@ impl Processes {
 
 impl ProcessDetail {
     /// `None` if there is no process `pid`.
-    pub fn new(host: &Host, moment: &Moment, pid: u32, clock: &Clock) -> Option<Self> {
+    pub fn new(
+        host: &Host,
+        asked_ms: Option<u64>,
+        moment: &Moment,
+        pid: u32,
+        clock: &Clock,
+    ) -> Option<Self> {
         let find = |pid: u32| moment.processes.iter().find(|process| process.pid == pid);
         let relative = |process: &Proc| Relative {
             pid: process.pid,
@@ -505,25 +533,34 @@ impl ProcessDetail {
             .filter(|child| child.ppid == pid)
             .collect();
         children.sort_by(|a, b| tm_analyze::order::order_of_processes(a, b, By::Cpu));
+        let known = !moment.summary;
         Some(Self {
-            taken: Taken::new(host, moment, clock),
+            taken: Taken::new(host, asked_ms, moment, clock),
             process: ProcessSaid {
                 command: HostText::whole_command(&process.cmdline),
                 ..ProcessSaid::new(process, moment.cpus(), clock)
             },
             // A host may say that two are each other's parent.
-            parents: parents.take(PARENTS).map(relative).collect(),
-            children_count: children.len(),
-            children: (children.into_iter().take(CHILDREN))
-                .map(relative)
-                .collect(),
+            parents: known.then(|| parents.take(PARENTS).map(relative).collect()),
+            children_count: known.then_some(children.len()),
+            children: known.then(|| {
+                (children.into_iter().take(CHILDREN))
+                    .map(relative)
+                    .collect()
+            }),
         })
     }
 }
 
 impl Cgroups {
     /// `moment`'s cgroups in the order they are in, `most` of them.
-    pub fn new(host: &Host, moment: &Moment, most: usize, clock: &Clock) -> Self {
+    pub fn new(
+        host: &Host,
+        asked_ms: Option<u64>,
+        moment: &Moment,
+        most: usize,
+        clock: &Clock,
+    ) -> Self {
         let said = |group: &Group| CgroupSaid {
             path: HostText::path(&group.path),
             cpu_share: of_machine(group.cpu, moment.cpus()),
@@ -534,7 +571,7 @@ impl Cgroups {
             pressure: (&group.pressure).into(),
         };
         Self {
-            taken: Taken::new(host, moment, clock),
+            taken: Taken::new(host, asked_ms, moment, clock),
             matching: moment.cgroups.len(),
             cgroups: moment.cgroups.iter().take(most).map(said).collect(),
         }
@@ -641,15 +678,15 @@ impl EventSaid {
 }
 
 impl WhySlow {
-    pub fn new(host: &Host, diagnosis: &Diagnosis, clock: &Clock) -> Self {
+    pub fn new(host: &Host, asked_ms: Option<u64>, diagnosis: &Diagnosis, clock: &Clock) -> Self {
         Self {
             taken: Taken {
                 host: host.name().to_owned(),
                 at: clock.stamp(diagnosis.at_ms),
+                asked: asked_ms.map(|at_ms| clock.stamp(at_ms)),
                 over_seconds: seconds(diagnosis.window_ms),
                 summary: diagnosis.summary,
             },
-            asked: diagnosis.asked_ms.map(|at_ms| clock.stamp(at_ms)),
             status: diagnosis.status,
             cpus: diagnosis.cpus,
             findings: (diagnosis.findings.iter())
@@ -710,5 +747,50 @@ impl SuspectSaid {
             unit: suspect.unit,
             processes: suspect.processes.iter().map(process).collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_summary_does_not_say_what_it_does_not_know() {
+        let process = |pid| Proc {
+            pid,
+            name: "a".into(),
+            ..Proc::default()
+        };
+        let mut moment = Moment {
+            summary: true,
+            machine: Some(Machine {
+                kernel: "7.0".into(),
+                ..Machine::default()
+            }),
+            processes: vec![process(1), process(2)],
+            ..Moment::default()
+        };
+        let clock = Clock::local();
+        let detail = |moment: &Moment| {
+            let detail = ProcessDetail::new(&Host::Local, None, moment, 1, &clock);
+            serde_json::to_value(detail.unwrap()).unwrap()
+        };
+        let machine = |moment: &Moment| {
+            let overview = Overview::new(&Host::Local, None, moment, &clock);
+            serde_json::to_value(overview).unwrap()["machine"].clone()
+        };
+        assert!(detail(&moment).get("children_count").is_none());
+        assert!(detail(&moment).get("parents").is_none());
+        assert!(machine(&moment).get("kernel").is_none());
+        moment.summary = false;
+        moment.processes[1].ppid = 1;
+        assert_eq!(detail(&moment)["children_count"], 1);
+        assert_eq!(machine(&moment)["kernel"], "7.0");
+    }
+
+    #[test]
+    fn a_figure_is_a_number_whatever_a_host_says() {
+        assert_eq!(round(0.123456), 0.1235);
+        assert_eq!(round(1e308), 1e308);
     }
 }

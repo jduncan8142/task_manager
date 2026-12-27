@@ -27,4 +27,4 @@ tempfile = "3.27.0"
 tm = { path = "../tm" }
 tm-client = { path = "../tm-client" }
 tm-mcp = { path = "../tm-mcp" }
-tokio = { version = "1.53.0", default-features = false, features = ["io-util", "macros", "rt-multi-thread"] }
+tokio = { version = "1.53.0", default-features = false, features = ["io-util", "macros", "rt-multi-thread", "time"] }

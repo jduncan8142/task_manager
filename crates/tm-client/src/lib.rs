@@ -293,6 +293,9 @@ struct Conn {
     stderr: Option<Arc<Mutex<Vec<u8>>>>,
     stderr_reader: Option<thread::JoinHandle<()>>,
     next_id: u64,
+    /// Whether notices were asked for. Those that come all the same are
+    /// not even read: a few can be a gigabyte.
+    subscribed: bool,
     notices: VecDeque<Notice>,
     dropped: u64,
     /// The buffer lines are read into, kept between them.
@@ -490,6 +493,8 @@ impl Client {
     /// Asks to be sent new host samples, snapshots, both or (both false)
     /// neither; [`Client::next_notice`] returns them.
     pub fn subscribe(&mut self, host: bool, snapshots: bool) -> Result<(), Error> {
+        // The first may come before the answer.
+        self.conn.subscribed = true;
         let _: Box<RawValue> = self.conn.call(
             method::SUBSCRIBE,
             json!(SubscribeParams { host, snapshots }),
@@ -500,6 +505,7 @@ impl Client {
     /// Ends the subscription.
     pub fn unsubscribe(&mut self) -> Result<(), Error> {
         let _: Box<RawValue> = self.conn.call(method::UNSUBSCRIBE, json!({}))?;
+        self.conn.subscribed = false;
         Ok(())
     }
 
@@ -567,6 +573,7 @@ impl Conn {
             stderr: None,
             stderr_reader: None,
             next_id: 1,
+            subscribed: false,
             notices: VecDeque::new(),
             dropped: 0,
             line: Vec::new(),
@@ -713,6 +720,9 @@ impl Conn {
         name: Option<String>,
         params: Option<Box<RawValue>>,
     ) -> Result<(), Error> {
+        if !self.subscribed {
+            return Ok(());
+        }
         let params = params.as_deref().map_or("null", RawValue::get);
         let read = |error: serde_json::Error| {
             Error::Invalid(format!("a notice: {}", quoted(&error.to_string())))
@@ -917,6 +927,7 @@ mod tests {
         let notices: String = (1..=6).map(notice).collect();
         let (client, _) = session(&format!("{}{notices}{answer}\n", hello_line(1)));
         let mut client = client.unwrap();
+        client.conn.subscribed = true;
         assert!(client.live_snapshot(0, 0).unwrap().is_none());
         assert_eq!(client.notices_dropped(), 2);
         let mut numbers = Vec::new();
@@ -924,6 +935,17 @@ mod tests {
             numbers.push(notice.number);
         }
         assert_eq!(numbers, [3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn notices_nobody_asked_for_are_passed_over() {
+        let answer = json!({"jsonrpc": "2.0", "id": 2, "result": null});
+        let bad = notice(1).replace("\"hostname\":\"h\"", "\"hostname\":7");
+        let (client, _) = session(&format!("{}{bad}{}{answer}\n", hello_line(1), notice(2)));
+        let mut client = client.unwrap();
+        assert!(client.live_snapshot(0, 0).unwrap().is_none());
+        assert_eq!(client.notices_dropped(), 0);
+        assert!(client.next_notice().unwrap().is_none());
     }
 
     #[test]
@@ -935,6 +957,7 @@ mod tests {
         let answer = json!({"jsonrpc": "2.0", "id": 2, "result": null});
         let (client, _) = session(&format!("{}{bad}{answer}\n", hello_line(1)));
         let mut client = client.unwrap();
+        client.conn.subscribed = true;
         assert!(matches!(client.live_snapshot(0, 0), Err(Error::Invalid(_))));
         assert!(matches!(client.live_snapshot(0, 0), Err(Error::Invalid(_))));
     }

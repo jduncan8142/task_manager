@@ -28,13 +28,22 @@ fn main() -> ExitCode {
         }
     };
     let env = |name: &str| std::env::var_os(name);
+    let list = tm_client::hosts::list_path(env);
+    let hosts = if hosts.is_empty() {
+        Ok(Reachable::Listed(list))
+    } else {
+        Reachable::only(hosts, list.as_deref())
+    };
+    let hosts = match hosts {
+        Ok(hosts) => hosts,
+        Err(error) => {
+            eprintln!("tm-mcp: {}", printable(&error.to_string()));
+            return ExitCode::FAILURE;
+        }
+    };
     let setup = Setup {
         ways: Ways::find(env),
-        hosts: if hosts.is_empty() {
-            Reachable::Listed(tm_client::hosts::list_path(env))
-        } else {
-            Reachable::Only(hosts)
-        },
+        hosts,
         clock: Clock::local(),
     };
     let served = tokio::runtime::Builder::new_multi_thread()

@@ -1570,6 +1570,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "tm-analyze",
  "tm-client",
  "tm-schema",

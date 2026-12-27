@@ -45,8 +45,9 @@ impl Drop for Recorder {
     }
 }
 
-/// Stands in for ssh to three hosts: `web` has tmcore, `nas` has nothing,
-/// and `down` does not answer.
+/// Stands in for ssh to four hosts: `web` has tmcore, `nas` has nothing,
+/// `hang` never answers (and `hung` has a line for each try), and `down`
+/// is down.
 pub fn ways(dir: &Path) -> Ways {
     let ssh = dir.join("ssh");
     std::fs::write(
@@ -57,10 +58,12 @@ pub fn ways(dir: &Path) -> Ways {
              *' -- web tmcore stdio'*) exec env -u XDG_RUNTIME_DIR -u RUNTIME_DIRECTORY XDG_STATE_HOME='{}' '{TMCORE}' stdio --interval 1 --no-redact ;;\n\
              *' -- nas sh -s') exec sh -s ;;\n\
              *' -- nas tmcore stdio'*) echo 'sh: 1: tmcore: not found' >&2; exit 127 ;;\n\
+             *' -- hang '*) echo >> '{}'; exec sleep 600 ;;\n\
              esac\n\
              echo 'ssh: connect to host down port 22: No route to host' >&2\n\
              exit 255\n",
-            dir.join("none").display()
+            dir.join("none").display(),
+            dir.join("hung").display()
         ),
     )
     .unwrap();
@@ -72,15 +75,21 @@ pub fn ways(dir: &Path) -> Ways {
     }
 }
 
-/// A process with a secret on its command line, ended when dropped.
-pub struct Secret(Child);
+/// A process that waits, with a command line of its own choosing, ended
+/// when dropped.
+pub struct Named(Child);
 
-impl Secret {
-    pub fn start() -> Self {
+impl Named {
+    pub fn start(args: &[&str]) -> Self {
         let mut sh = Command::new("sh");
         // `read` waits on the pipe, so nothing else is started.
-        sh.args(["-c", "read x", "tm-test", "--password=hunter2"]);
+        sh.args(["-c", "read x"]).args(args);
         Self(sh.stdin(Stdio::piped()).spawn().unwrap())
+    }
+
+    /// One with a secret in it.
+    pub fn secret() -> Self {
+        Self::start(&["tm-test", "--password=hunter2"])
     }
 
     pub fn pid(&self) -> u32 {
@@ -88,7 +97,7 @@ impl Secret {
     }
 }
 
-impl Drop for Secret {
+impl Drop for Named {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();

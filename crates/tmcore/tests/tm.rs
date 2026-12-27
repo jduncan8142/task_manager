@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use hosts::{Recorder, Secret, TMCORE, record_trouble};
+use hosts::{Named, Recorder, TMCORE, record_trouble};
 use serde_json::Value;
 use tempfile::TempDir;
 use tm::clock::Clock;
@@ -309,7 +309,7 @@ fn several_hosts_answer_together_and_one_that_is_down_is_said() {
 fn a_secret_is_masked_here_whatever_the_host_does_unless_asked_not_to() {
     let dir = TempDir::new().unwrap();
     let setup = setup(dir.path());
-    let _secret = Secret::start();
+    let _secret = Named::secret();
     // `web` runs tmcore without masking; `nas` is read by the probe; and
     // a tmcore is started here.
     for host in ["web", "nas", "local"] {
