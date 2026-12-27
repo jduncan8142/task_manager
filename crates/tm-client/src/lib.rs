@@ -19,6 +19,7 @@ pub mod leash;
 pub mod probe;
 pub mod session;
 pub mod ssh_config;
+pub mod why;
 
 use std::collections::VecDeque;
 use std::ffi::OsString;

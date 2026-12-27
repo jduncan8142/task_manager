@@ -14,7 +14,7 @@ use tm_client::leash::Leash;
 use tm_client::session::{Session, Via, Ways};
 use tm_schema::{Event, HostSample, Series};
 
-use crate::view::{Beside, Machine, Moment};
+use crate::view::{Machine, Moment};
 
 /// How long a question for something newer waits: how late the answer to
 /// a key can be while the host is watched live.
@@ -396,7 +396,7 @@ impl Worker {
         let none = "no history is recorded there";
         if let Some(at_ms) = wish.at_ms {
             let found = match known {
-                true => refused(moment_at(session, at_ms, machine)),
+                true => refused(session.moment_at(at_ms, machine.clone())),
                 false => Ok(Err(none.to_owned())),
             };
             // Nobody left to hear it: the next wish is to quit.
@@ -441,16 +441,6 @@ fn refused<T>(result: Result<T, Error>) -> Result<Result<T, String>, Error> {
         Err(Error::Remote { message, .. }) => Ok(Err(message)),
         Err(error) => Err(error),
     }
-}
-
-fn moment_at(
-    session: &mut Session,
-    at_ms: u64,
-    machine: &Option<Machine>,
-) -> Result<Moment, Error> {
-    let point = session.at(at_ms)?;
-    let beside = Beside::of(&point, machine.clone(), session);
-    Moment::from_history(point, beside)
 }
 
 fn timeline(session: &mut Session, period: Period) -> Result<Timeline, Error> {

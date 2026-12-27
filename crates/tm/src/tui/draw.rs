@@ -15,14 +15,15 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Axis, Block, Cell, Chart, Clear, Dataset, GraphType, Paragraph, Row, Table, Wrap,
 };
+use tm_analyze::status::{self, Status};
 use tm_client::hosts::Host;
 use tm_client::session::Via;
 use tm_schema::EventKind;
 
 use super::app::{App, Graph, Key, Link, List, Over, Seat, Standing};
 use super::worker::Period;
+use crate::diagnosis;
 use crate::format::{bytes, clean, cpu, duration, number, percent, share, width};
-use crate::status::{self, Status};
 use crate::users::Users;
 use crate::view::{self, By, Group, Moment, Proc, Waiting};
 
@@ -749,13 +750,25 @@ fn over(frame: &mut Frame, app: &App, paint: &Paint) {
         Over::Nothing | Over::Filter(_) | Over::Time(..) => {}
         Over::Help => panel(frame, " Help ", help()),
         Over::Reasons => {
-            let mut lines = match status_now(app) {
-                Some((status, why)) => {
+            let known = status_now(app).and(app.diagnosis.as_ref());
+            let mut lines = match known {
+                Some(diagnosis) => {
+                    let status = diagnosis.status;
                     let word = Span::styled(status.word(), paint.status(status).patch(BOLD));
-                    let why = why.into_iter().map(Line::from);
-                    [Line::from(word)].into_iter().chain(why).collect()
+                    let of = match diagnosis.summary {
+                        true => "  at the worst of the minute",
+                        false => "",
+                    };
+                    let (live, width) = (app.at_ms.is_none(), inside(frame.area()));
+                    let said = diagnosis::lines(diagnosis, &app.clock, live, 1, Some(width));
+                    let said = said.into_iter().map(|said| match said.heading {
+                        true => Line::styled(said.text, BOLD),
+                        false => Line::from(said.text),
+                    });
+                    let first = Line::from(vec![word, Span::raw(of)]);
+                    [first].into_iter().chain(said).collect()
                 }
-                None => vec![Line::from("Not known")],
+                _ => vec![Line::from("Not known")],
             };
             lines.extend(trouble(app).map(Line::from));
             if let Link::Up { via, .. } = app.seat().link {
@@ -766,7 +779,7 @@ fn over(frame: &mut Frame, app: &App, paint: &Paint) {
                     Via::Agentless => "Read over ssh, without tmcore: no history",
                 }));
             }
-            panel(frame, " Status ", lines);
+            panel(frame, " Diagnosis ", lines);
         }
         Over::Details => {
             let lines = details(app, paint).unwrap_or_else(|| vec!["No longer there".into()]);
@@ -776,11 +789,20 @@ fn over(frame: &mut Frame, app: &App, paint: &Paint) {
     }
 }
 
+fn panel_width(screen: Rect) -> u16 {
+    screen.width.saturating_sub(4).min(100)
+}
+
+/// Columns of text in a panel.
+fn inside(screen: Rect) -> usize {
+    usize::from(panel_width(screen).saturating_sub(4)).max(1)
+}
+
 /// `lines` in a frame over the middle of the screen.
 fn panel(frame: &mut Frame, title: &'static str, lines: Vec<Line<'static>>) {
     let area = frame.area();
-    let width = area.width.saturating_sub(4).min(100);
-    let inside = usize::from(width.saturating_sub(4)).max(1);
+    let width = panel_width(area);
+    let inside = inside(area);
     // As many as they take once they are folded.
     let height: usize = lines
         .iter()
@@ -835,7 +857,7 @@ fn help() -> Vec<Line<'static>> {
         ("r", "try a host that does not answer again now"),
         (
             "i",
-            "why the status is what it is, or the host does not answer",
+            "diagnosis: what is behind the status, or why there is none",
         ),
         ("Tab, 1 2 3", "processes, cgroups, events"),
         ("s", "next order of the list"),
@@ -1080,6 +1102,52 @@ mod tests {
             },
         );
         has(&screen(&mut app, 100, 24), "nothing was recorded");
+    }
+
+    #[test]
+    fn the_diagnosis_is_of_the_moment_shown_and_a_summary_goes_by_its_worst() {
+        let mut app = app(vec![Host::Local]);
+        let mut now = busy();
+        now.pressure.memory = Some(0.3);
+        app.news(0, News::Now(Box::new(now)));
+        press(&mut app, &[KeyCode::Char('i')]);
+        let shown = screen(&mut app, 100, 30);
+        for text in [
+            "Diagnosis",
+            "Degraded",
+            "Tasks waited for memory 30.0%",
+            "large",
+        ] {
+            has(&shown, text);
+        }
+        // The next snapshot is of a quiet host.
+        app.news(0, News::Now(Box::new(busy())));
+        assert!(!screen(&mut app, 100, 30).concat().contains("Tasks waited"));
+
+        // Keys that come together leave no drawing between them.
+        assert!(app.diagnosis.is_some());
+        for key in [KeyCode::Esc, KeyCode::Left, KeyCode::Char('i')] {
+            app.key(key.into());
+        }
+        assert!(app.diagnosis.is_none());
+        press(&mut app, &[KeyCode::Esc]);
+        let at_ms = app.at_ms.unwrap();
+        let mut then = busy();
+        (then.at_ms, then.summary, then.window_ms) = (at_ms, true, 60_000);
+        then.peak = Some(tm_analyze::moment::Peak {
+            memory_available: then.memory_available,
+            pressure: Waiting {
+                io: Some(0.7),
+                ..Waiting::default()
+            },
+            ..Default::default()
+        });
+        let found = Ok(Box::new(then));
+        app.news(0, News::Then { at_ms, found });
+        press(&mut app, &[KeyCode::Char('i')]);
+        let shown = screen(&mut app, 100, 30);
+        has(&shown, "Busy  at the worst of the minute");
+        has(&shown, "Tasks waited for storage up to 70.0% of the time");
     }
 
     #[test]

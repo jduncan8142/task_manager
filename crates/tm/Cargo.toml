@@ -24,6 +24,7 @@ serde_json = "1.0.154"
 # The live view puts the terminal back when it is told to end.
 signal-hook = "0.4.6"
 tm-client = { path = "../tm-client" }
+tm-analyze = { path = "../tm-analyze" }
 tm-schema = { path = "../tm-schema" }
 unicode-width = "0.2.3"
 

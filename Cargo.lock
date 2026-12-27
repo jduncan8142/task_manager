@@ -1298,9 +1298,20 @@ dependencies = [
  "serde_json",
  "signal-hook 0.4.6",
  "tempfile",
+ "tm-analyze",
  "tm-client",
  "tm-schema",
  "unicode-width",
+]
+
+[[package]]
+name = "tm-analyze"
+version = "0.0.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "tm-schema",
 ]
 
 [[package]]
@@ -1311,6 +1322,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tm-analyze",
  "tm-collect",
  "tm-schema",
 ]

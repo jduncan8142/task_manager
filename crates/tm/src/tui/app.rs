@@ -6,6 +6,8 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tm_analyze::diagnose::Figures;
+use tm_analyze::{Around, Diagnosis, diagnose};
 use tm_client::hosts::Host;
 use tm_client::session::Via;
 use tm_schema::{Event, HostSample};
@@ -97,7 +99,7 @@ pub enum List {
 pub enum Over {
     Nothing,
     Help,
-    /// Why the host has the status it has.
+    /// The diagnosis: why the host has the status it has.
     Reasons,
     /// The line picked, in full.
     Details,
@@ -176,6 +178,16 @@ pub struct Sample {
     pub cpu: f64,
     pub memory_available: u64,
     pub pressure: Waiting,
+}
+
+impl From<&Sample> for Figures {
+    fn from(sample: &Sample) -> Self {
+        Self {
+            cpu: sample.cpu,
+            memory_available: sample.memory_available,
+            pressure: sample.pressure.clone(),
+        }
+    }
 }
 
 impl From<&HostSample> for Sample {
@@ -265,6 +277,9 @@ pub struct App {
     /// The places in the moment of what the list shows, in its order: kept
     /// from one drawing to the next, as a moment may have many.
     order: Option<Vec<usize>>,
+    /// Of the moment shown, while its panel is open: kept from one drawing
+    /// to the next for the same reason.
+    pub diagnosis: Option<Diagnosis>,
     /// What was wrong with tm's own list of hosts.
     pub list_error: Option<String>,
     pub over: Over,
@@ -309,6 +324,7 @@ impl App {
             top: 0,
             room: 10,
             order: None,
+            diagnosis: None,
             list_error: None,
             over: Over::Nothing,
             quit: false,
@@ -387,6 +403,23 @@ impl App {
             Some((_, Err(why))) => Err(why),
             None => Ok(seat.now.as_deref()),
         }
+    }
+
+    /// What is behind the status of the moment shown.
+    fn diagnosed(&self) -> Option<Diagnosis> {
+        let moment = self.moment().ok()??;
+        let around = match (self.at_ms, &self.seat().past) {
+            (None, _) => {
+                let samples = self.seat().samples.iter();
+                Around::of_samples(samples.map(|sample| (sample.at_ms, sample.into())))
+            }
+            // The worst of a longer step says little of how long it was.
+            (Some(_), Some((_, Ok(past)))) if past.series.step_ms <= MINUTE_MS => {
+                Around::of_series(&past.series)
+            }
+            _ => Around::default(),
+        };
+        Some(diagnose(moment, &around))
     }
 
     /// Whether the time shown is still being asked about.
@@ -522,6 +555,9 @@ impl App {
         let Some(seat) = self.seats.get_mut(index) else {
             return;
         };
+        if index == self.current && !matches!(news, News::Samples(_) | News::Same) {
+            self.diagnosis = None;
+        }
         if index == self.current
             && !matches!(news, News::Samples(_) | News::Same | News::Past { .. })
         {
@@ -647,6 +683,7 @@ impl App {
     fn watch(&mut self) {
         let index = self.current;
         self.order = None;
+        self.diagnosis = None;
         let at_ms = self.at_ms;
         let seat = &mut self.seats[index];
         seat.open = true;
@@ -785,6 +822,11 @@ impl App {
 
     /// Before each drawing: `room` is how many lines of the list fit.
     pub fn fit(&mut self, room: usize) {
+        if self.over != Over::Reasons {
+            self.diagnosis = None;
+        } else if self.diagnosis.is_none() {
+            self.diagnosis = self.diagnosed();
+        }
         self.room = room;
         if self.list == List::Events {
             self.top = self.top.min(self.events().len().saturating_sub(room));

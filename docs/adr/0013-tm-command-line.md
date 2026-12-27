@@ -41,8 +41,8 @@ author's). Builds on [0010](0010-client.md) and
    OOM kill in the window, under 5% of memory available, or memory
    pressure at 20% or more. Busy: under 10% available, CPU or I/O
    pressure at 20% or more, or CPU at 85% or more. The reasons are
-   printed beside it. Phase 5's analysis replaces the reasons with
-   causes.
+   printed beside it. For the causes there are `tm why` and the
+   Diagnosis panel ([0016](0016-analysis.md)).
 7. **Times are typed and shown in the time zone of the machine `tm` runs
    on**, from the system's zone files (the `jiff` crate). `14:05` is the
    last time the clock here showed that, also in the hour that is shown

@@ -11,8 +11,8 @@
 pub mod args;
 pub mod clock;
 mod commands;
+mod diagnosis;
 pub mod format;
-pub mod status;
 mod table;
 pub mod tui;
 pub mod users;
