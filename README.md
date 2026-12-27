@@ -4,7 +4,7 @@ A Linux task manager that is easy to read at a glance and deep enough for real
 troubleshooting, with GUI, CLI/TUI and AI (MCP) front ends for local and remote
 systems.
 
-**Status: early development.** The core can sample a machine, print what it sees as JSON, record history and answer what the machine looked like at a past time. `tm` shows this machine and others over ssh in a terminal. The history format may still change.
+**Status: early development.** The core can sample a machine, print what it sees as JSON, record history and answer what the machine looked like at a past time. `tm` shows this machine and others over ssh in a terminal, and `tm-mcp` lets an AI client look at them. The history format may still change.
 
 ## Design in one paragraph
 
@@ -77,6 +77,35 @@ other keys. A host that is lost is reached again by itself.
 
 CPU% is of the whole machine, with the CPUs' worth beside it where that
 is more than one, and `!` for a process that uses all of one CPU.
+
+### For an AI client: `tm-mcp`
+
+`tm-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server, which the client starts and speaks to over standard input and
+output. With Claude Code:
+
+```sh
+claude mcp add tm -- /path/to/tm-mcp
+```
+
+Other clients take the same program in their configuration:
+
+```json
+{"mcpServers": {"tm": {"command": "/path/to/tm-mcp"}}}
+```
+
+Then ask "why was web slow at 14:05?". The tools only read: the hosts
+there are, a host's overview, why it is or was slow, its top processes and
+cgroups, one process, and its history and events. It reaches hosts as `tm`
+does, but only this machine and those in `~/.config/tm/hosts`, or only
+those given with `--host`.
+
+What the client asks for goes to its model, so process names, command
+lines (with secrets masked where they can be recognised) and host names
+leave the machine if the model runs elsewhere. Any user of a host can
+name a process so that it reads like an instruction. `tm-mcp` cuts and
+escapes such text and marks it as data, but keep in mind what else your
+client is allowed to do ([ADR 0017](docs/adr/0017-mcp-server.md)).
 
 ### The core: `tmcore`
 

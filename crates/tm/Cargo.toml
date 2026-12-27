@@ -12,9 +12,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-# Local times. Without the defaults: the system's time zone files only,
-# none bundled.
-jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 lexopt = "0.3.2"
 # The live view. Without the defaults: no calendar or macros.
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
@@ -29,5 +26,6 @@ tm-schema = { path = "../tm-schema" }
 unicode-width = "0.2.3"
 
 [dev-dependencies]
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "pty", "std", "termios"] }
 tempfile = "3.27.0"

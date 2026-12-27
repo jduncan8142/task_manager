@@ -1,0 +1,29 @@
+[package]
+name = "tm-mcp"
+description = "Lets an AI client look at hosts, read-only, over the Model Context Protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lexopt = "0.3.2"
+# Without the defaults: no chrono, and no HTTP.
+rmcp = { version = "3.17.0", default-features = false, features = ["macros", "server", "transport-io"] }
+schemars = "1.2.3"
+serde = { version = "1.0.229", features = ["derive"] }
+tm-analyze = { path = "../tm-analyze" }
+tm-client = { path = "../tm-client" }
+tm-schema = { path = "../tm-schema" }
+tokio = { version = "1.53.0", default-features = false, features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+rmcp = { version = "3.17.0", default-features = false, features = ["client", "transport-child-process"] }
+serde_json = "1.0.154"
+tempfile = "3.27.0"
+tokio = { version = "1.53.0", default-features = false, features = ["macros", "process"] }

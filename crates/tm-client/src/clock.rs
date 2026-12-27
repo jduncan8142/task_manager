@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Times as a person reads and types them, in the time zone of the
-//! machine `tm` runs on (also for what another host recorded).
+//! machine the front end runs on (also for what another host recorded).
 
 use std::time::SystemTime;
 
@@ -60,6 +60,17 @@ impl Clock {
         } else {
             at.strftime("%Y-%m-%d %H:%M:%S").to_string()
         }
+    }
+
+    /// `2023-11-14T16:13:20-06:00`: said in full, for a program or a
+    /// language model, and read again by [`Clock::parse`]. With the
+    /// milliseconds, if there are any: history answers with the last
+    /// snapshot up to a time, so the time of one, cut, leads to another.
+    pub fn stamp(&self, at_ms: u64) -> String {
+        self.zoned(at_ms).map_or_else(
+            || format!("@{}", at_ms / 1000),
+            |at| at.strftime("%Y-%m-%dT%H:%M:%S%.f%:z").to_string(),
+        )
     }
 
     /// `14:05`.
@@ -139,6 +150,11 @@ mod tests {
         assert_eq!(clock().show(NOW), "16:13:20");
         assert_eq!(clock().show(NOW - 86_400_000), "2023-11-13 16:13:20");
         assert_eq!(clock().minute(NOW), "16:13");
+        assert_eq!(clock().stamp(NOW), "2023-11-14T16:13:20-06:00");
+        assert_eq!(clock().parse(&clock().stamp(NOW)), Ok(NOW));
+        assert_eq!(clock().stamp(NOW + 70), "2023-11-14T16:13:20.07-06:00");
+        assert_eq!(clock().parse(&clock().stamp(NOW + 70)), Ok(NOW + 70));
+        assert!(clock().stamp(u64::MAX).starts_with('@'));
         // Past what a date can be: still something, and no panic.
         assert!(clock().show(u64::MAX).starts_with('@'));
     }

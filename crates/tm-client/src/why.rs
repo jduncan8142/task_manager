@@ -140,8 +140,9 @@ impl Session {
         times.extend(kill.map(|kill_ms| (kill_ms.abs_diff(at_ms), kill_ms)));
         // Stable: in the order above for one minute.
         times.sort_by_key(|(far, _)| *far);
-        // History answers to the second: with the last snapshot before the
-        // one an event came with, if it is not asked for the next.
+        // An older tmcore answers to the second: with the last snapshot
+        // before the one an event came with, if it is not asked for the
+        // next.
         let times = times.into_iter();
         let mut times: Vec<u64> = times
             .map(|(_, time)| time.div_ceil(1000).saturating_mul(1000))

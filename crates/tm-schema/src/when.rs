@@ -13,10 +13,14 @@ pub fn parse(text: &str, now_ms: u64) -> Result<u64, String> {
     } else if let Some(age) = text.strip_suffix("ago") {
         ago(age.trim()).map(|age_ms| now_ms.saturating_sub(age_ms))
     } else if let Some(seconds) = text.strip_prefix('@') {
+        let (seconds, millis) = match seconds.split_once('.') {
+            Some((seconds, fraction)) => (seconds, millis(fraction)),
+            None => (seconds, Some(0)),
+        };
         seconds
             .parse::<u64>()
             .ok()
-            .and_then(|seconds| seconds.checked_mul(1000))
+            .and_then(|seconds| seconds.checked_mul(1000)?.checked_add(millis?))
     } else {
         rfc3339(text)
     };
@@ -50,14 +54,7 @@ fn rfc3339(text: &str) -> Option<u64> {
     let day = number(date.next()?, 2)?;
 
     let (time, millis) = match time.split_once('.') {
-        Some((time, fraction)) => {
-            if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            // Only the first three digits matter at millisecond resolution.
-            let padded: String = fraction.chars().chain("00".chars()).take(3).collect();
-            (time, padded.parse::<u64>().ok()?)
-        }
+        Some((time, fraction)) => (time, millis(fraction)?),
         None => (time, 0),
     };
     let mut time = time.splitn(3, ':');
@@ -103,6 +100,15 @@ fn rfc3339(text: &str) -> Option<u64> {
         .checked_add(millis)
 }
 
+/// The digits after a point, as milliseconds: the first three count.
+fn millis(fraction: &str) -> Option<u64> {
+    if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let padded: String = fraction.chars().chain("00".chars()).take(3).collect();
+    padded.parse().ok()
+}
+
 /// An unsigned number of exactly `digits` ASCII digits.
 fn number(text: &str, digits: usize) -> Option<u64> {
     (text.len() == digits && text.bytes().all(|byte| byte.is_ascii_digit()))
@@ -143,6 +149,10 @@ mod tests {
     fn unix_seconds() {
         assert_eq!(parse("@1700000000", NOW), Ok(1_700_000_000_000));
         assert_eq!(parse("@0", NOW), Ok(0));
+        assert_eq!(parse("@1700000000.07", NOW), Ok(1_700_000_000_070));
+        for bad in ["@1.", "@.5", "@1.x", "@1.5.5"] {
+            assert!(parse(bad, NOW).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -185,7 +195,7 @@ mod tests {
             "-5m ago",
             "@",
             "@-1",
-            "@12.5",
+            "@12.x",
             "@99999999999999999999",
             "2023-11-14",
             "2023-11-14T22:13:20",

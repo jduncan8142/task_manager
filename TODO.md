@@ -137,7 +137,7 @@ Then:
 - [x] Bound and validate snapshots read from another host (sizes, counts, `schema_version`, 128 MiB line cap): `tm_client::check`, ADR 0010
   - [x] Control characters: passed on as they come, as in local snapshots, for front ends to escape when they show them (the author's reading, told to the maintainer 2026-12-21); `tm` escapes them with what tmcore uses (`tm_schema::text`)
   - [x] Events are read a field at a time: an unknown one is passed over and not kept (it cost a reader many times its bytes, ADR 0010)
-- [ ] Every sink re-applies redaction to data it did not collect (`tm` does, through `tm-client`'s sessions, ADR 0013; export and MCP to come)
+- [ ] Every sink re-applies redaction to data it did not collect (`tm` does, through `tm-client`'s sessions, ADR 0013, and `tm-mcp`, ADR 0017; export to come)
 
 ## Phase 4 — CLI/TUI
 
@@ -155,8 +155,8 @@ Carried from phase 3 through phase 4 (open boxes under phase 3's heading): the r
 - [x] `tm-analyze`: PSI-first triage with evidence (ADR 0016)
 - [x] `tm why` in the CLI, and the Diagnosis panel (`i`) of the live view
 - [ ] Configurable redaction patterns and per-sink overrides (collection-time redaction already exists)
-- [ ] `tm-mcp` read-only tools over stdio; text capping
-- [ ] Test with an MCP client end to end
+- [x] `tm-mcp` read-only tools over stdio; text capping (ADR 0017)
+- [x] Test with an MCP client end to end (`crates/tmcore/tests/mcp.rs`)
 - [ ] MCP HTTP auth spike (T7) and threat-model review
 - [ ] `tm-mcp` HTTP service mode: loopback bind, mandatory auth, Host/Origin checks, call log
 

@@ -87,10 +87,11 @@ A second `subscribe` replaces the first; `unsubscribe` ends it. No
 notification of a new subscription comes before the answer to
 `subscribe`, and none of an ended one after the answer.
 
-History questions are answered to the second. They are answered by a
-reader process of their own (the server's own binary, which limits
-itself to 1 GiB of address space and 60 seconds, given no environment),
-whose output is passed on as the result; at most two run at once for
+A question about a time (`history.at`) is answered to the millisecond, and
+one about a period to the second. They are answered by a reader process
+of their own (the server's own binary, which limits itself to 1 GiB of
+address space and 60 seconds, given no environment), whose output is
+passed on as the result; at most two run at once for
 all clients, and a third question is answered `-32004`. A history the server has none
 of is `-32002`, and so is a time nothing was recorded around. Answers
 from history carry the redaction the recorder applied when it recorded

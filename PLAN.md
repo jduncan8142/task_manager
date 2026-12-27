@@ -1,6 +1,6 @@
 # Task Manager — Development Plan
 
-Status: v17, 2026-12-27. Phases 0 to 4 closed; phase 5 begun, with phase 3's open boxes carried on to it (`TODO.md`). History is kept in segment files (the maintainer, 2026-12-05; SQLite has been removed), how often it is written is adjustable, and a recorder that starts makes again the summaries a kill left out. Names: `tmcore` (core), `tm` (cli/tui), `tm-gui`, `tm-mcp`, `tm-helper`; crates prefixed `tm-`. They do not clash with binaries installed or packaged on Ubuntu 26.04. On crates.io, `tm` and `tm-store` belong to unrelated projects (see open questions).
+Status: v18, 2026-12-27. Phases 0 to 4 closed; phase 5 begun, with phase 3's open boxes carried on to it (`TODO.md`). History is kept in segment files (the maintainer, 2026-12-05; SQLite has been removed), how often it is written is adjustable, and a recorder that starts makes again the summaries a kill left out. Names: `tmcore` (core), `tm` (cli/tui), `tm-gui`, `tm-mcp`, `tm-helper`; crates prefixed `tm-`. They do not clash with binaries installed or packaged on Ubuntu 26.04. On crates.io, `tm` and `tm-store` belong to unrelated projects (see open questions).
 
 ## 1. Goal
 
@@ -87,7 +87,7 @@ Collectors (each a feature flag from phase 6 on): `host` (cpu, mem, swap/zram, l
 | A0 | `tm-client` (lib) | Connects to local socket or `ssh host tmcore stdio` using system `ssh(1)`; host list from `~/.ssh/config` plus own config; agentless probe fallback; reconnect; multi-host fan-out |
 | A1 | `tm` (cli/tui) | Human CLI (tables, `--json`, `--at`, `--host`) and ratatui TUI with time scrubbing and the "why slow" view |
 | A2 | `tm-gui` | Native Wayland GUI. Simple overview by default, expert panes one click away, time slider, host switcher. App grouping via systemd scopes; KWin/COSMIC window mapping where available. |
-| A3 | `tm-mcp` | MCP server (rmcp). stdio by default; optional authenticated HTTP mode that can run as a service. Read-only tools: overview, top consumers, process detail, cgroup/unit view, history query, why-slow, events. Runs on the workstation and reaches remote hosts through A0. |
+| A3 | `tm-mcp` | MCP server (rmcp). stdio by default; optional authenticated HTTP mode that can run as a service. Read-only tools: overview, top consumers, process detail, cgroup/unit view, history query, why-slow, events. Runs on the workstation and reaches remote hosts through A0, and only those the user named (ADR 0017). |
 
 ### What gets installed where
 
@@ -142,7 +142,7 @@ Non-systemd and container hosts: `systemd`/`journal` collectors report unavailab
 - Remote: recommend a dedicated key restricted to a forced command (`restrict,command="/usr/bin/tmcore stdio"`), so the key cannot open a shell or forward ports, agents or X11. With it the client cannot add arguments, so cannot turn redaction off.
 - Input is untrusted: `/proc` text from remote hosts and process names/command lines are attacker-controllable. Parsers get fuzz targets (phase 3, before they first read text from another host; until then they are covered by unit tests on malformed input), and collectors clip all strings to the limits published in `tm-schema`. A reader of snapshots from another host cannot assume the sender did so: it bounds sizes and counts itself, treats the hostname as a claim rather than an identity, and re-applies its own redaction (phase 3).
 - Redaction: secret-looking command-line arguments are masked by the collector, so before they reach history, export or MCP. On by default; it can be turned off, and configurable patterns and per-sink overrides come later (phase 5). It is a heuristic keyed on argument names, URL shapes and a short table of known programs. It cannot catch a secret passed as a bare argument, under a name that does not sound secret, or under an uninformative option of a program it has no rule for, so a snapshot is as sensitive as `ps` output and is handled that way. Environment variables are never collected.
-- AI interface: process names and command lines can carry prompt-injection text. MCP returns structured fields and caps and escapes free text. Read-only in v1.
+- AI interface: process names and command lines can carry prompt-injection text. MCP returns structured fields and caps and escapes free text, and reaches only the hosts the user named, whatever a call asks for ([ADR 0017](docs/adr/0017-mcp-server.md)). Read-only in v1.
 - MCP HTTP mode is the largest attack surface in the project and is off by default. It binds to loopback, refuses to start without authentication configured, checks Host/Origin (DNS rebinding), rate-limits and logs every call. Reaching it from a cloud AI means the user deliberately puts a tunnel or reverse proxy in front, and process data then leaves the machine; turning redaction off for this mode needs a separate explicit setting.
 - Export credentials live in a 0600 file or systemd credentials; TLS for non-loopback targets.
 - The recorder's CPU budget means another local user can make it sample less, down to a snapshot every eight intervals, by making samples expensive; host samples keep their pace ([ADR 0007](docs/adr/0007-footprint-budget.md)).
