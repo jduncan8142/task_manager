@@ -23,8 +23,9 @@ Documentation=https://github.com/jduncan8142/task_manager
 Type=exec
 ExecStart=%h/.local/bin/tmcore run
 Restart=on-failure
-# A mistake on the command line (2), or a history directory that is
-# refused or already in use (3), is not mended by starting again.
+# A mistake on the command line (2), or in ~/.config/tm/redact or a history
+# directory that is refused or already in use (3), is not mended by
+# starting again.
 RestartPreventExitStatus=2 3
 RestartSec=10
 # Where the socket goes ($RUNTIME_DIRECTORY): $XDG_RUNTIME_DIR/tm, which

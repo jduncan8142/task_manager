@@ -55,6 +55,7 @@ Options for run:
                             $XDG_RUNTIME_DIR/tm
   --no-redact               Do not mask secret-looking command-line
                             arguments, on output or in the history
+                            (for which the file below may still say so)
   --state-dir <DIR>         Where the history is kept
   --keep-full-hours <N>     How long full snapshots are kept at least
                             (default 24; about an hour more at most)
@@ -75,6 +76,9 @@ Options for stdio: --interval, --host-interval, --cpu-budget and
 Passed on to a recorder, they do not apply, except that a session that
 masks command lines (without --no-redact) is passed only to a recorder
 that does too
+
+What else to mask, and how much of a command line the history holds, is said
+in $XDG_CONFIG_HOME/tm/redact, else ~/.config/tm/redact, read at the start
 
 Options for events:
   --since <WHEN>        Oldest event wanted (default: all that are kept)

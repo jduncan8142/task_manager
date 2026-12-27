@@ -43,6 +43,8 @@ PLAN.md A3 and section 8; the rest is the author's). Builds on
    that on the server's clock. `list_hosts` tells the time and the zone.
 8. **Secrets are always masked**; there is no `--no-redact`. What masking
    can be set to, for each way out, comes with the configurable patterns.
+   (Since [0018](0018-masking.md) the user's file sets it, `plain`
+   included. A call still cannot.)
 9. **A session for each call**, as `tm` has for each command. Four are
    open at once at most, two of them with one host, so that one host
    that hangs does not hold up the others (two can, for that minute). At

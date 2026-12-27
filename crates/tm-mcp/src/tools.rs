@@ -439,7 +439,7 @@ impl Server {
             let turns = each.entry(host.name().to_owned());
             Arc::clone(turns.or_insert_with(|| Arc::new(Semaphore::new(AT_ONCE_EACH))))
         };
-        let (ways, asked) = (self.setup.ways.clone(), host.clone());
+        let (setup, asked) = (Arc::clone(&self.setup), host.clone());
         let until = Instant::now() + CALL_TIME;
         // They are never closed. The host's first: waiting for that takes
         // none of the others' turns.
@@ -456,7 +456,12 @@ impl Server {
         // The turn is over when the thread is.
         let answer = spawn_blocking(move || {
             let _turn = turn;
-            ask(&mut Session::open(&asked, &ways, true, &leash)?)
+            ask(&mut Session::open(
+                &asked,
+                &setup.ways,
+                &setup.masking,
+                &leash,
+            )?)
         });
         match timeout_at(until, answer).await {
             Ok(Ok(Ok(answer))) => Ok((host, answer)),

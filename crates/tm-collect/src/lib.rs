@@ -11,6 +11,7 @@
 mod error;
 pub mod parse;
 pub mod redact;
+pub mod rules;
 mod sampler;
 mod source;
 

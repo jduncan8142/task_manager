@@ -11,13 +11,15 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use tm_collect::rules::Masking;
+
 /// How a host is reached.
 #[derive(Debug, Clone)]
 pub struct Reach {
     /// The program run as `ssh`.
     pub ssh: PathBuf,
-    /// Have the other end mask command lines.
-    pub redact: bool,
+    /// How command lines are masked. The other end is only told whether to.
+    pub masking: Masking,
     pub leash: Leash,
 }
 
@@ -26,7 +28,7 @@ impl Reach {
     pub fn by(ssh: impl Into<PathBuf>) -> Self {
         Self {
             ssh: ssh.into(),
-            redact: true,
+            masking: Masking::default(),
             leash: Leash::default(),
         }
     }

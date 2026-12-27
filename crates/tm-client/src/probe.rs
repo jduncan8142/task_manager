@@ -17,6 +17,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use tm_collect::rules::Masking;
 use tm_collect::{HostFacts, MAX_FILE_BYTES, MemSource, Options, Sampler};
 use tm_schema::{Mode, Snapshot};
 
@@ -143,11 +144,11 @@ pub fn snapshot(host: &str, reach: &Reach) -> Result<Snapshot, Error> {
             "the probe did not finish ({status}); ssh said: {said}"
         )));
     }
-    snapshot_from(&output, reach.redact)
+    snapshot_from(&output, &reach.masking)
 }
 
 /// A snapshot from what the script wrote.
-pub fn snapshot_from(output: &[u8], redact: bool) -> Result<Snapshot, Error> {
+pub fn snapshot_from(output: &[u8], masking: &Masking) -> Result<Snapshot, Error> {
     let Probed {
         facts,
         captures,
@@ -168,7 +169,7 @@ pub fn snapshot_from(output: &[u8], redact: bool) -> Result<Snapshot, Error> {
     let options = Options {
         // Two readings: each process's owner and command line at both.
         identity_refresh: 1,
-        redact,
+        masking: masking.clone(),
         ..Options::default()
     };
     let mut sampler = Sampler::new(facts, options);
@@ -389,7 +390,7 @@ mod tests {
             capture("1e20 0\n")
         );
         assert!(matches!(
-            snapshot_from(output.as_bytes(), true),
+            snapshot_from(output.as_bytes(), &Masking::default()),
             Err(Error::Protocol(_))
         ));
     }
@@ -449,7 +450,7 @@ mod tests {
                     _ => altered.insert(at, b"F proc/1/stat\n"[(next() % 14) as usize]),
                 }
             }
-            let _ = snapshot_from(&altered, true);
+            let _ = snapshot_from(&altered, &Masking::default());
         }
     }
 
@@ -473,7 +474,7 @@ mod tests {
     /// machine.
     #[test]
     fn the_script_makes_a_snapshot_of_this_machine() {
-        let snapshot = snapshot_from(&run_here(), true).unwrap();
+        let snapshot = snapshot_from(&run_here(), &Masking::default()).unwrap();
         assert!(!snapshot.processes.is_empty());
         let me = std::process::id();
         assert!(snapshot.processes.iter().any(|process| process.pid == me));

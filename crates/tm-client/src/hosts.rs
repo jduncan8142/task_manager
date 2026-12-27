@@ -11,6 +11,8 @@ use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use tm_collect::rules::config_dir;
+
 use crate::{Error, Target, quoted, ssh_config};
 
 /// What this machine is called where a host is named.
@@ -62,12 +64,7 @@ pub enum Origin {
 
 /// Where the list is, whether or not there is one.
 pub fn list_path(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let absolute = |name: &str| {
-        let value = PathBuf::from(env(name)?);
-        value.is_absolute().then_some(value)
-    };
-    let config = absolute("XDG_CONFIG_HOME").or_else(|| Some(absolute("HOME")?.join(".config")))?;
-    Some(config.join("tm").join("hosts"))
+    Some(config_dir(env)?.join("hosts"))
 }
 
 /// The hosts in the text of a list, once each. A line that does not name

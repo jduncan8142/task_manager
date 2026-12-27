@@ -22,6 +22,8 @@ pub mod session;
 pub mod ssh_config;
 pub mod why;
 
+pub use tm_collect::rules;
+
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fmt;
@@ -337,7 +339,7 @@ impl Client {
                     .arg("--")
                     .arg(host)
                     .args(["tmcore", "stdio"]);
-                if !reach.redact {
+                if reach.masking.is_plain() {
                     command.arg("--no-redact");
                 }
                 Self::run(command, SSH, &reach.leash)
@@ -350,7 +352,7 @@ impl Client {
     pub fn start(tmcore: &Path, reach: &Reach) -> Result<Self, Error> {
         let mut command = Command::new(tmcore);
         command.arg("stdio");
-        if !reach.redact {
+        if reach.masking.is_plain() {
             command.arg("--no-redact");
         }
         Self::run(command, "tmcore", &reach.leash)

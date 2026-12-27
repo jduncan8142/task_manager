@@ -19,6 +19,7 @@ use rmcp::ServiceExt;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use tm_client::clock::Clock;
 use tm_client::hosts::Host;
+use tm_client::rules::Masking;
 use tm_client::session::Ways;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -31,6 +32,8 @@ const MAX_MESSAGE_BYTES: usize = 1 << 18;
 pub struct Setup {
     pub ways: Ways,
     pub hosts: Reachable,
+    /// How command lines are masked.
+    pub masking: Masking,
     pub clock: Clock,
 }
 

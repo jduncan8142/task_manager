@@ -18,6 +18,7 @@ use rustix::io::Errno;
 use signal_hook::consts::{SIGHUP, SIGTERM};
 use signal_hook::iterator::Signals;
 use tm_client::hosts::Host;
+use tm_client::rules::Masking;
 
 use crate::Setup;
 use crate::users::Users;
@@ -47,7 +48,7 @@ pub struct Start {
     /// when they are shown.
     pub open: usize,
     pub at_ms: Option<u64>,
-    pub redact: bool,
+    pub masking: Masking,
     /// What was wrong with tm's own list of hosts, if it could not be read.
     pub list_error: Option<String>,
 }
@@ -122,7 +123,7 @@ pub fn run(start: Start, setup: &Setup, color: bool) -> io::Result<()> {
             index,
             host: host.clone(),
             ways: setup.ways.clone(),
-            redact: start.redact,
+            masking: start.masking.clone(),
             desk,
             news: sender.clone(),
         }

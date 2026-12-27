@@ -20,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
+use tm_collect::rules::{Masking, Settings};
 use tm_collect::{HostFacts, LocalFs, Options, Sampler};
 use tm_schema::text::{TerminalSafe, printable};
 use tm_schema::{Mode, Snapshot, when};
@@ -112,9 +113,30 @@ fn main() -> ExitCode {
     }
 }
 
+/// What this user's file says of masking. A service may have no home, and
+/// so no file: that is said, in case there is one that was meant.
+fn settings() -> io::Result<Settings> {
+    let path = Settings::path(|name| std::env::var_os(name));
+    if path.is_none() {
+        let _ = writeln!(
+            io::stderr(),
+            "tmcore: neither XDG_CONFIG_HOME nor HOME is set, so no masking rules are read"
+        );
+    }
+    Settings::read(path.as_deref())
+}
+
+/// How command lines are masked as they are collected.
+fn collected(redact: bool) -> io::Result<Masking> {
+    match redact {
+        true => Ok(settings()?.collected()),
+        false => Ok(Masking::plain()),
+    }
+}
+
 /// Takes the two readings a snapshot needs and prints it.
 fn query(args: &QueryArgs) -> io::Result<()> {
-    let mut probe = Probe::new(args.redact, args.interval);
+    let mut probe = Probe::new(collected(args.redact)?, args.interval);
     probe.sample()?;
     thread::sleep(args.interval);
     let snapshot = probe
@@ -202,7 +224,8 @@ fn history(args: &HistoryArgs) -> io::Result<()> {
 /// Why `tmcore run` ended other than by being asked to.
 enum Ended {
     /// The history could not be opened: the directory was refused, or
-    /// another recorder has it. Starting again changes nothing until
+    /// another recorder has it. Or the user's file on masking is not
+    /// understood. Starting again changes nothing until
     /// someone does something about it, so it has a status of its own.
     Refused(io::Error),
     /// Something went wrong while running.
@@ -230,6 +253,17 @@ const SAMPLE_FAILURES_AT_MOST: u32 = 10;
 /// it: as many failed samples in a row as [`SAMPLE_FAILURES_AT_MOST`], a
 /// history directory that has gone, and a lock file removed or replaced.
 fn run(args: &RunArgs, stdio: bool) -> Result<(), Ended> {
+    // A session that is not to mask needs no rules, and is not to fail for
+    // them. A recorder may have some for its history.
+    let settings = match stdio && !args.redact {
+        true => Settings::default(),
+        false => settings().map_err(Ended::Refused)?,
+    };
+    let for_history = settings.history();
+    let masking = match args.redact {
+        true => settings.collected(),
+        false => Masking::plain(),
+    };
     // With `stdio`, what `store` holds is where to read history from.
     let mut store = args
         .store
@@ -258,7 +292,7 @@ fn run(args: &RunArgs, stdio: bool) -> Result<(), Ended> {
             return Err(Ended::Failed(error));
         }
     };
-    let mut probe = Probe::new(args.redact, args.interval);
+    let mut probe = Probe::new(masking, args.interval);
     let mut budget = budget::Budget::new(args.cpu_budget_permille as f64 / 1000.0, args.interval);
     // The snapshot interval, stretched while over budget.
     let mut every = args.interval;
@@ -384,7 +418,16 @@ fn run(args: &RunArgs, stdio: bool) -> Result<(), Ended> {
                     break 'store Ok(());
                 };
                 let written = store.written();
-                match store.record(&mut snapshot) {
+                // What is live stays as it was collected.
+                let mut copy = for_history.as_ref().map(|masking| {
+                    let mut copy = snapshot.clone();
+                    for process in &mut copy.processes {
+                        masking.mask(&mut process.cmdline);
+                        process.cmdline_redacted = true;
+                    }
+                    copy
+                });
+                match store.record(copy.as_mut().unwrap_or(&mut snapshot)) {
                     // Most snapshots are only held until their stretch
                     // ends: writing works when something was written.
                     Ok(()) if store.written() == written => {}
@@ -810,7 +853,7 @@ const SLOW_TIER: Duration = Duration::from_secs(60);
 
 impl Probe {
     /// A probe that takes a snapshot every `interval`.
-    fn new(redact: bool, interval: Duration) -> Self {
+    fn new(masking: Masking, interval: Duration) -> Self {
         let facts = HostFacts {
             clock_ticks_per_s: rustix::param::clock_ticks_per_second(),
             page_size: rustix::param::page_size() as u64,
@@ -825,7 +868,7 @@ impl Probe {
             },
         };
         let options = Options {
-            redact,
+            masking,
             identity_refresh: slow_tier_readings(interval),
             ..Options::default()
         };
@@ -920,12 +963,13 @@ fn print_line(text: &str) -> io::Result<()> {
 }
 
 /// The exit status of a recorder that could not open its history: the
-/// directory was refused or another recorder has it. The shipped unit
+/// directory was refused or another recorder has it, or that does not
+/// understand the user's file on masking. The shipped unit
 /// names it, and 2, in `RestartPreventExitStatus=`: starting again would
 /// meet the same.
 const REFUSED: u8 = 3;
 
-/// Reports a history that could not be opened for recording.
+/// Reports what [`REFUSED`] is for.
 fn refused(error: &io::Error) -> ExitCode {
     let _ = writeln!(io::stderr(), "tmcore: {}", printable(&error.to_string()));
     ExitCode::from(REFUSED)

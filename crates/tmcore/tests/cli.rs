@@ -250,6 +250,53 @@ fn with_state<S: AsRef<OsStr>>(args: &[S], state: &Path) -> Output {
         .unwrap()
 }
 
+/// What the user's file says is for the history alone, if that is all it
+/// is for: what is printed live stays as asked for on the command line.
+#[test]
+fn the_history_can_hold_less_of_command_lines_than_is_shown_live() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("tm")).unwrap();
+    let rules = dir.path().join("tm/redact");
+    std::fs::write(&rules, "output history hidden\n").unwrap();
+    let run = |more: &[&str]| {
+        let mut run = command();
+        run.env("XDG_CONFIG_HOME", dir.path());
+        run.args(["run", "--interval", "1", "--jsonl"]).args(more);
+        run.arg("--state-dir").arg(dir.path());
+        run.stdout(Stdio::piped()).stderr(Stdio::piped());
+        run.spawn().unwrap()
+    };
+    let line_of = |snapshot: &Snapshot, pid: u32| {
+        let mut found = snapshot.processes.iter().filter(|p| p.pid == pid);
+        found.next().unwrap().cmdline.clone()
+    };
+
+    let mut recording = run(&["--no-redact"]);
+    let mut lines = BufReader::new(recording.stdout.take().unwrap()).lines();
+    let live: Snapshot = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    let shown = line_of(&live, recording.id());
+    assert!(shown.contains(&"--no-redact".to_owned()), "{shown:?}");
+    // Once the second is out, the first is in the history.
+    lines.next().unwrap().unwrap();
+    terminate(&recording);
+    assert!(recording.wait().unwrap().success());
+    let answer = with_state(&["query", "--at", "now"], dir.path());
+    let point: HistoryPoint = serde_json::from_str(&stdout(&answer)).unwrap();
+    let kept = point.snapshot.unwrap();
+    assert_eq!(line_of(&kept, recording.id()), [&shown[0], "***"]);
+    assert!(
+        kept.processes
+            .iter()
+            .all(|process| process.cmdline_redacted)
+    );
+
+    std::fs::write(&rules, "output history hiden\n").unwrap();
+    let refused = run(&[]).wait_with_output().unwrap();
+    assert_eq!(refused.status.code(), Some(3));
+    assert!(refused.stdout.is_empty());
+    assert!(stderr(&refused).contains("tm/redact: line 1: "));
+}
+
 #[test]
 fn run_records_history_that_survives_a_stop_and_can_be_queried() {
     let state = TempDir::new().unwrap();

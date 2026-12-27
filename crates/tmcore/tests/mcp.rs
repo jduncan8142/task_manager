@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tm_client::clock::Clock;
 use tm_client::hosts::Host;
+use tm_client::rules::Masking;
 use tm_mcp::{Reachable, Setup};
 
 /// A client of a server of its own.
@@ -32,6 +33,7 @@ impl Client {
                 Some(only) => Reachable::Only(only.iter().map(named).collect()),
                 None => Reachable::Listed(Some(dir.join("hosts"))),
             },
+            masking: Masking::default(),
             clock: Clock::local(),
         };
         let (ours, theirs) = tokio::io::duplex(1 << 16);

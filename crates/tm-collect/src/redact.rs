@@ -29,7 +29,9 @@
 //! `sshpass -p`, `docker login -p` (and `podman`, `nerdctl`),
 //! `redis-cli -a`, and `-pSECRET` for the `mysql` and `mariadb` clients.
 //!
-//! What it cannot recognise:
+//! The user can add to these rules ([`crate::rules`]).
+//!
+//! What it cannot recognise by itself:
 //!
 //! - a secret passed as a bare positional argument (`login hunter2`)
 //! - a secret glued to a short option, or under an uninformative option,
@@ -57,6 +59,8 @@
 //! `-u a:b` is read as a user and password whatever the program.
 
 use std::borrow::Cow;
+
+use crate::rules::Rules;
 
 /// What a masked value is replaced with.
 pub const MASK: &str = "***";
@@ -177,12 +181,15 @@ const PROGRAMS: &[Program] = &[
     },
 ];
 
-/// Masks secret-looking values in place. The number and order of arguments
-/// never change. The time taken is linear in the length of the arguments.
-pub fn redact(args: &mut [String]) {
-    let redacted = redact_sequence(args.iter().map(String::as_str), false);
+/// Masks secret-looking values in place, by the rules here and `rules`.
+/// The number and order of arguments never change. The time taken is
+/// linear in the length of the arguments, for each of `rules`.
+pub fn redact(args: &mut [String], rules: &Rules) {
+    let mut redacted = redact_sequence(args.iter().map(String::as_str), false, rules);
+    // After the built-in rules, so that these can only mask more.
+    rules.mask_programs(args, &mut redacted);
     for (arg, redacted) in args.iter_mut().zip(redacted) {
-        *arg = redacted;
+        *arg = rules.mask_starts(redacted);
     }
 }
 
@@ -211,7 +218,11 @@ enum Until {
 /// Redacts a list of arguments, or (`words`) the whitespace-separated words
 /// of a command line that was passed as a single argument. One output per
 /// input, except that words swallowed by a masked value come out empty.
-fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec<String> {
+fn redact_sequence<'a>(
+    items: impl Iterator<Item = &'a str>,
+    words: bool,
+    rules: &Rules,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut next = Next::Ordinary;
     let mut swallowing: Option<Until> = None;
@@ -233,7 +244,7 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
         let item = if words {
             item
         } else {
-            unquoted = mask_quoted_pairs(item);
+            unquoted = mask_quoted_pairs(item, rules);
             unquoted.as_ref()
         };
         if let Some(until) = swallowing {
@@ -351,7 +362,7 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
         }
 
         if !words && item.contains(char::is_whitespace) {
-            if let Some(masked) = mask_whole_value(item, is_command_line) {
+            if let Some(masked) = mask_whole_value(item, is_command_line, rules) {
                 out.push(masked);
                 continue;
             }
@@ -363,13 +374,13 @@ fn redact_sequence<'a>(items: impl Iterator<Item = &'a str>, words: bool) -> Vec
             let pair_data = pair_name(item).is_some()
                 || !item.split_whitespace().any(|word| word.starts_with('-'));
             if !is_command_line && pair_data {
-                mask_pairs(&mut text);
+                mask_pairs(&mut text, rules);
             }
             // A whole command line in one argument, as given to `sh -c`.
-            out.push(redact_command_line(&text));
+            out.push(redact_command_line(&text, rules));
             continue;
         }
-        let (text, more) = redact_word(item, &mut next, MAX_NESTING);
+        let (text, more) = redact_word(item, &mut next, MAX_NESTING, rules);
         if words {
             swallowing = more;
         }
@@ -390,10 +401,10 @@ fn is_dash_c(item: &str) -> bool {
 /// Redacts the words of a command line, keeping the whitespace between
 /// them. Words that a masked value swallowed go, with the whitespace in
 /// front of them.
-fn redact_command_line(line: &str) -> String {
+fn redact_command_line(line: &str, rules: &Rules) -> String {
     let words: Vec<&str> = line.split(char::is_whitespace).collect();
     let mut spaces = line.chars().filter(|c| c.is_whitespace());
-    let redacted = redact_sequence(words.iter().copied(), true);
+    let redacted = redact_sequence(words.iter().copied(), true, rules);
     let mut text = String::with_capacity(line.len());
     for (index, (word, original)) in redacted.iter().zip(&words).enumerate() {
         let space = if index > 0 { spaces.next() } else { None };
@@ -416,7 +427,7 @@ fn redact_command_line(line: &str) -> String {
 /// `command_line`: the argument is a shell command line, where a leading
 /// `NAME=value` is followed by the command it applies to, not by more of
 /// the value.
-fn mask_whole_value(item: &str, command_line: bool) -> Option<String> {
+fn mask_whole_value(item: &str, command_line: bool, rules: &Rules) -> Option<String> {
     let mut start = 0;
     for _ in 0..=MAX_NESTING {
         let rest = &item[start..];
@@ -424,7 +435,7 @@ fn mask_whole_value(item: &str, command_line: bool) -> Option<String> {
         let (name, value) = (&rest[..at], &rest[at + 1..]);
         let assignment = rest[at..].starts_with('=');
         let before = &item[..start];
-        if is_name(name) && is_secret_name(name) {
+        if is_name(name) && is_secret_name(name, rules) {
             if value.trim().is_empty() || (command_line && assignment && start == 0) {
                 return None;
             }
@@ -448,9 +459,14 @@ fn mask_whole_value(item: &str, command_line: bool) -> Option<String> {
 /// Redacts one word. Sets `next` when the word is an option whose value
 /// follows, and returns how far a masked value continues past this word
 /// (only meaningful between the words of one command line).
-fn redact_word(word: &str, next: &mut Next, nesting: usize) -> (String, Option<Until>) {
+fn redact_word(
+    word: &str,
+    next: &mut Next,
+    nesting: usize,
+    rules: &Rules,
+) -> (String, Option<Until>) {
     let Some(quote) = leading_quote(word) else {
-        return redact_bare(word, next, nesting);
+        return redact_bare(word, next, nesting, rules);
     };
     // Quoted, as inside a command line: "DB_PASSWORD=x", 'user:password'.
     let body = &word[quote.len_utf8()..];
@@ -459,7 +475,7 @@ fn redact_word(word: &str, next: &mut Next, nesting: usize) -> (String, Option<U
         Some(inner) if closed => inner,
         _ => body,
     };
-    let (text, more) = redact_bare(inner, next, nesting);
+    let (text, more) = redact_bare(inner, next, nesting, rules);
     if closed && inner.len() < body.len() {
         return (format!("{quote}{text}{quote}"), None);
     }
@@ -474,12 +490,17 @@ fn redact_word(word: &str, next: &mut Next, nesting: usize) -> (String, Option<U
 }
 
 /// Redacts a word that does not start with a quote.
-fn redact_bare(word: &str, next: &mut Next, nesting: usize) -> (String, Option<Until>) {
+fn redact_bare(
+    word: &str,
+    next: &mut Next,
+    nesting: usize,
+    rules: &Rules,
+) -> (String, Option<Until>) {
     // The whole word is a secret's value: nothing in it is looked at, so
     // that no part of it survives.
     if let Some((name, value)) = word.split_once('=')
         && is_name(name)
-        && is_secret_name(name)
+        && is_secret_name(name, rules)
     {
         if value.is_empty() {
             return (word.to_owned(), None);
@@ -490,7 +511,7 @@ fn redact_bare(word: &str, next: &mut Next, nesting: usize) -> (String, Option<U
     let mut text = word.to_owned();
     mask_url_userinfo(&mut text);
     // If the last pair was masked, its value may go on in the next word.
-    let tail = mask_pairs(&mut text);
+    let tail = mask_pairs(&mut text, rules);
 
     if let Some((name, value)) = text.split_once('=')
         && is_name(name)
@@ -503,7 +524,7 @@ fn redact_bare(word: &str, next: &mut Next, nesting: usize) -> (String, Option<U
         if nesting > 0 {
             // The value may itself name a secret: --env=DB_PASSWORD=x,
             // --header=Authorization: x.
-            let (value, more) = redact_word(value, &mut Next::Ordinary, nesting - 1);
+            let (value, more) = redact_word(value, &mut Next::Ordinary, nesting - 1, rules);
             return (format!("{name}={value}"), more.or(tail));
         }
         return (text, tail);
@@ -511,7 +532,7 @@ fn redact_bare(word: &str, next: &mut Next, nesting: usize) -> (String, Option<U
 
     if let Some((name, value)) = text.split_once(':')
         && is_name(name)
-        && is_secret_name(name)
+        && is_secret_name(name, rules)
     {
         // A header. With nothing after the colon, its value is the words
         // that follow, to the end of the text.
@@ -526,7 +547,7 @@ fn redact_bare(word: &str, next: &mut Next, nesting: usize) -> (String, Option<U
     if text.starts_with('-') {
         // `--password-stdin` says where the secret comes from and takes no
         // value.
-        if is_secret_name(&text) && !text.ends_with("-stdin") {
+        if is_secret_name(&text, rules) && !text.ends_with("-stdin") {
             *next = Next::Secret;
         } else if USER_OPTIONS.contains(&text.as_str()) {
             *next = Next::UserPassword;
@@ -588,7 +609,7 @@ fn continues(text: &str) -> Option<Until> {
 /// Whether `text` looks like an option, variable or header name. Anything
 /// else in front of a separator may itself be part of a secret, and must not
 /// be echoed back as a "name".
-fn is_name(text: &str) -> bool {
+pub(crate) fn is_name(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(is_name_byte)
 }
 
@@ -596,14 +617,14 @@ fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
 }
 
-fn is_secret_name(name: &str) -> bool {
-    let words = words(name);
-    // `password2` is as secret as `password`.
-    let words: Vec<&str> = words
-        .iter()
-        .map(|word| word.trim_end_matches(|c: char| c.is_ascii_digit()))
-        .filter(|word| !word.is_empty())
-        .collect();
+fn is_secret_name(name: &str, rules: &Rules) -> bool {
+    let written = words(name);
+    let words = without_digits(written.clone());
+    // What the user says of a name comes before what is guessed.
+    if let Some(secret) = rules.name(&written, &words) {
+        return secret;
+    }
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
     words
         .iter()
         .any(|word| SECRET_WORDS.iter().any(|secret| word.ends_with(secret)))
@@ -621,9 +642,20 @@ fn is_secret_name(name: &str) -> bool {
         })
 }
 
+/// The words of a name that say whether it is a secret's: without the
+/// digits they end in, as `password2` is as secret as `password`.
+pub(crate) fn without_digits(mut words: Vec<String>) -> Vec<String> {
+    for word in &mut words {
+        let kept = word.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        word.truncate(kept);
+    }
+    words.retain(|word| !word.is_empty());
+    words
+}
+
 /// The lowercase words of a name, split at anything that is not a letter or
 /// digit and at camelCase boundaries.
-fn words(name: &str) -> Vec<String> {
+pub(crate) fn words(name: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut after_lower = false;
@@ -679,7 +711,7 @@ fn mask_user_password(arg: &str) -> Option<String> {
 /// `"name": "value"` where the name is secret, as in JSON given to
 /// `curl -d`. The quotes may be single, or escaped (`\"`); the value may
 /// also be a number, a bare word, or a list of those.
-fn mask_quoted_pairs(text: &str) -> Cow<'_, str> {
+fn mask_quoted_pairs<'a>(text: &'a str, rules: &Rules) -> Cow<'a, str> {
     if !text.contains(['"', '\'']) {
         return Cow::Borrowed(text);
     }
@@ -714,7 +746,7 @@ fn mask_quoted_pairs(text: &str) -> Cow<'_, str> {
             .trim_start()
             .strip_prefix(':')
             .map(str::trim_start)
-            .filter(|_| is_secret_name(&rest[name_start..name_end]));
+            .filter(|_| is_secret_name(&rest[name_start..name_end], rules));
         let Some(value) = value else {
             out.push_str(&rest[..after_name]);
             rest = &rest[after_name..];
@@ -799,7 +831,7 @@ fn pair_name(text: &str) -> Option<&str> {
 ///
 /// Returns how far the value of the last pair goes on past the text, if
 /// that pair was masked.
-fn mask_pairs(text: &mut String) -> Option<Until> {
+fn mask_pairs(text: &mut String, rules: &Rules) -> Option<Until> {
     const SEPARATORS: [char; 5] = ['&', ',', ';', '?', '#'];
     if !text.contains('=') || !text.contains(SEPARATORS) {
         return None;
@@ -818,7 +850,7 @@ fn mask_pairs(text: &mut String) -> Option<Until> {
         let end = starts.get(index + 1).map_or(text.len(), |next| next - 1);
         let piece = &text[*start..end];
         match pair_name(piece) {
-            Some(name) if is_secret_name(name) && piece.len() > name.len() + 1 => {
+            Some(name) if is_secret_name(name, rules) && piece.len() > name.len() + 1 => {
                 changed = true;
                 out.push_str(name);
                 out.push('=');
@@ -888,8 +920,11 @@ fn unescaped_password(rest: &str, authority: &str) -> Option<std::ops::Range<usi
     // This URL ends where another one starts, or at whitespace.
     let url = &rest[..rest.find("://").unwrap_or(rest.len())];
     let url = &url[..url.find(char::is_whitespace).unwrap_or(url.len())];
-    let at = url.rfind('@')?;
-    Some(colon + 1..at)
+    match url.rfind('@') {
+        Some(at) => Some(colon + 1..at),
+        // Whoever collected this cut it before the `@`, if there was one.
+        None => url.ends_with('\u{2026}').then_some(colon + 1..url.len()),
+    }
 }
 
 #[cfg(test)]
@@ -898,7 +933,7 @@ mod tests {
 
     fn redacted(args: &[&str]) -> Vec<String> {
         let mut args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-        redact(&mut args);
+        redact(&mut args, &Rules::default());
         args
     }
 
@@ -1744,6 +1779,13 @@ mod tests {
     /// Command lines are written by whoever starts the process, and can be
     /// long. None of these may take time that grows with the square of the
     /// length; before the passes were made linear, the first took minutes.
+    #[test]
+    fn a_url_that_was_cut_before_its_at_sign_is_masked() {
+        assert_eq!(one("https://bob:hunt\u{2026}"), "https://bob:***");
+        assert_eq!(one("https://h:80/a:b\u{2026}"), "https://h:80/a:b\u{2026}");
+        assert_eq!(one("https://h/a\u{2026}"), "https://h/a\u{2026}");
+    }
+
     #[test]
     fn hostile_arguments_are_redacted_in_linear_time() {
         const LENGTH: usize = 200_000;
