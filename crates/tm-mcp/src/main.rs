@@ -83,12 +83,20 @@ fn setup(hosts: Vec<Host>, over_http: bool) -> Result<Setup, String> {
     } else {
         Reachable::only(hosts, list.as_deref()).map_err(|error| error.to_string())?
     };
-    let settings = Settings::read(Settings::path(env).as_deref());
+    let path = Settings::path(env);
+    let settings = Settings::read(path.as_deref());
     let settings = settings.map_err(|error| error.to_string())?;
     let masking = match over_http {
         true => settings.mcp_http(),
         false => settings.mcp(),
     };
+    if over_http {
+        // A service may have another idea of where this is than a shell.
+        match path.filter(|path| path.exists()) {
+            Some(path) => say(&format!("masking as {} says", path.display())),
+            None => say("masking by the built-in rules: there is no file redact"),
+        }
+    }
     if over_http && masking.is_plain() {
         say("secrets in command lines are not masked: `output mcp-http plain` is set");
     }

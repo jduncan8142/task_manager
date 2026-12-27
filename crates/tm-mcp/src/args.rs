@@ -83,11 +83,12 @@ pub fn parse(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
 }
 
 /// A host's name, and not a URL: what would match nothing is a mistake.
+/// Without a port, since a request leaves the usual one out. It is taken
+/// with any.
 fn public_name(name: String) -> Result<String, lexopt::Error> {
     let of_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.');
-    let (host, port) = name.split_once(':').unwrap_or((&name, "443"));
-    if host.is_empty() || !host.chars().all(of_name) || port.parse::<u16>().is_err() {
-        return Err("--public-name is a host name, such as tm.example.com".into());
+    if name.is_empty() || !name.chars().all(of_name) {
+        return Err("--public-name is a host's name alone, such as tm.example.com".into());
     }
     Ok(name)
 }
@@ -132,6 +133,7 @@ mod tests {
             &["--http", "0.0.0.0:7433"],
             &["--http", "1", "--public-name", "https://tm.example.com"],
             &["--http", "1", "--public-name", "*"],
+            &["--http", "1", "--public-name", "tm.example.com:443"],
         ] {
             assert!(read(wrong).is_err(), "{wrong:?}");
         }

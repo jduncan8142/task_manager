@@ -7,6 +7,7 @@
 # installs or enables this file for you:
 #
 #   install -Dm755 target/release/tm-mcp ~/.local/bin/tm-mcp
+#   mkdir -p ~/.config/tm
 #   (umask 077; openssl rand -hex 32 > ~/.config/tm/mcp-token)
 #   install -Dm644 dist/systemd/user/tm-mcp.service \
 #       ~/.config/systemd/user/tm-mcp.service
@@ -14,6 +15,11 @@
 #   systemctl --user enable --now tm-mcp
 #
 # Its log says each call: journalctl --user -u tm-mcp
+#
+# It runs only while that user has a session, unless lingering is on
+# (loginctl enable-linger). If XDG_CONFIG_HOME is set in your shell and not
+# for services, it does not find the files there: the log says at the start
+# which masking file it read.
 
 [Unit]
 Description=Task manager for AI clients: MCP over HTTP, read-only
@@ -21,7 +27,8 @@ Documentation=https://github.com/jduncan8142/task_manager
 
 [Service]
 Type=exec
-# Name the hosts it may reach with --host, or it is all in ~/.config/tm/hosts.
+# Name the hosts it may reach with --host, or it is this machine and all in
+# ~/.config/tm/hosts.
 # With a proxy in front: --public-name tm.example.com
 ExecStart=%h/.local/bin/tm-mcp --http 7433
 Restart=on-failure

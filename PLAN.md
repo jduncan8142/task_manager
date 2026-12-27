@@ -131,7 +131,7 @@ Non-systemd and container hosts: `systemd`/`journal` collectors report unavailab
 | T4 | Reuse vs rewrite for GPU: bind nvtop's C code, reuse Magpie libs, or native DRM fdinfo + NVML | Prototype on Radeon 680M and the NVIDIA box; Intel untested (no hardware) | Phase 6 |
 | T5 | eBPF helper: aya vs libbpf-rs; minimum kernel; capability set | Prototype per-process net accounting | Phase 6 |
 | T6 | GUI toolkit | Same one screen (live process table + 2 graphs) in two toolkits; measure RSS, idle CPU, theme fit on Plasma | Phase 8 |
-| T7 | MCP over HTTP for cloud AI clients: what auth do the target clients require (bearer token vs OAuth), and how is it exposed safely (tunnel / reverse proxy)? | Prototype against one cloud client; threat-model review before shipping | Phase 5 |
+| T7 | MCP over HTTP for cloud AI clients: what auth do the target clients require (bearer token vs OAuth), and how is it exposed safely (tunnel / reverse proxy)? | Prototype against one cloud client; threat-model review before shipping | Phase 5: a bearer token, which Claude takes, behind the user's proxy or tunnel ([record](docs/spikes/T7-mcp-http.md), ADR 0019). Not yet tried with a cloud client |
 | T8 | First export sink | Decided by the records server in use; verify backfill after a forced gap | Phase 7 |
 
 ## 8. Security model

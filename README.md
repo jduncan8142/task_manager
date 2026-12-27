@@ -113,16 +113,27 @@ For a client that cannot start a program here, such as Claude on the web.
 It is off unless you start it, serves 127.0.0.1 only, and needs a token:
 
 ```sh
+mkdir -p ~/.config/tm
 (umask 077; openssl rand -hex 32 > ~/.config/tm/mcp-token)
 tm-mcp --http 7433
 ```
 
-Another client on this machine then connects with
-`claude mcp add --transport http tm http://127.0.0.1:7433/mcp --header
-"Authorization: Bearer $(cat ~/.config/tm/mcp-token)"`. To let a cloud
-client in, put a proxy or a tunnel with TLS in front, tell `tm-mcp` its name
-(`--public-name tm.example.com`), and enter `https://tm.example.com/mcp`
-and the token in the client. Before you do:
+Claude Code on this machine then connects with the token from its
+environment, where other users do not see it:
+
+```sh
+claude mcp add --transport http tm http://127.0.0.1:7433/mcp \
+    --header 'Authorization: Bearer ${TM_MCP_TOKEN}'
+TM_MCP_TOKEN=$(cat ~/.config/tm/mcp-token) claude
+```
+
+To let a cloud client in, put a proxy or a tunnel with TLS in front, which
+passes requests on to `127.0.0.1` (not `localhost`), and tell `tm-mcp` its
+name (`--public-name tm.example.com`). In Claude, add a custom connector for
+`https://tm.example.com/mcp` with the token as its API key, or as a request
+header `Authorization` with the value `Bearer` and the token. That is by
+Claude's documentation: it has not been tried with a cloud client yet.
+ChatGPT takes no token, so it needs a proxy that does OAuth. Before you do:
 
 - Whoever has the token, and whoever runs the tunnel, can see the processes
   and history of every host it reaches. Narrow that with `--host`.

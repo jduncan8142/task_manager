@@ -55,6 +55,9 @@ impl Server {
         let mut log = BufReader::new(child.stderr.take().unwrap());
         let mut line = String::new();
         log.read_line(&mut line).unwrap();
+        assert!(line.contains("built-in rules"), "{line}");
+        line.clear();
+        log.read_line(&mut line).unwrap();
         let at = line.trim().strip_prefix("tm-mcp: serving http://");
         let at = at.and_then(|at| at.strip_suffix("/mcp")).expect(&line);
         Self {
@@ -83,9 +86,8 @@ impl Server {
 
     /// The status and the rest of the answer.
     fn ask(&self, head: &[&str], body: &str) -> (u16, String) {
-        let head = [head, &["Connection: close"]].concat();
         let mut answer = String::new();
-        self.send(&head, body).read_to_string(&mut answer).unwrap();
+        self.send(head, body).read_to_string(&mut answer).unwrap();
         (answer[9..12].parse().unwrap(), answer)
     }
 
@@ -132,6 +134,8 @@ fn only_a_request_with_the_token_and_from_no_web_page_is_answered() {
         (403, &[POST, HOST, KEY, page]),
         (403, &[POST, HOST, KEY, "Origin: null"]),
         (403, &[POST, "Host: evil.example", KEY]),
+        (400, &[POST, HOST, "Host: evil.example", KEY]),
+        (400, &["POST http://evil.example/mcp HTTP/1.1", HOST, KEY]),
         (404, &["POST / HTTP/1.1", HOST, KEY]),
         (405, &["GET /mcp HTTP/1.1", HOST, KEY]),
     ] {
@@ -139,7 +143,7 @@ fn only_a_request_with_the_token_and_from_no_web_page_is_answered() {
         assert_eq!(status, expected, "{head:?}: {answer}");
         assert!(!answer.contains("hang"), "{head:?}: {answer}");
     }
-    let (status, _) = server.ask(&[POST, HOST, KEY], &" ".repeat(300_000));
+    let (status, _) = server.ask(&[POST, HOST, KEY], &" ".repeat(20_000));
     assert_eq!(status, 413);
     // An old client begins with this, and is given no session to keep.
     let hello = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"a","version":"1"}}}"#;
@@ -185,7 +189,10 @@ fn calls_are_logged_and_end_when_the_client_leaves() {
 
     server.ask(&[POST, HOST], &hosts);
     let line = server.said();
-    assert!(line.contains("refused 1 since last said"), "{line}");
+    assert!(
+        line.contains("refused a request without the token"),
+        "{line}"
+    );
 }
 
 #[test]
@@ -201,6 +208,10 @@ fn nothing_is_served_without_a_token_of_ones_own() {
     assert!(refused().contains("nothing is served over HTTP without a token"));
     write(&path, TOKEN, 0o644);
     assert!(refused().contains("chmod 600"));
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+    assert!(refused().contains("not a file"));
+    std::fs::remove_file(&path).unwrap();
     write(&path, "short", 0o600);
     assert!(refused().contains("32 to 4096 characters"));
 }

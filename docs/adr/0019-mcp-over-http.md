@@ -25,20 +25,25 @@ is in [T7](../spikes/T7-mcp-http.md).
 5. **No web page is a client**: a request with an `Origin` is refused, with
    the token or without.
 6. **No sessions.** Each request stands alone, in the protocol's newest
-   revision and in the older ones that it is served in, and is answered
-   with one JSON object. A client that hangs up cancels its call.
-7. **Limits**: 64 connections, 15 seconds to send a request, 256 KiB of it,
-   60 requests at once and 2 a second after that, for all clients together,
-   on top of the limits on calls that ADR 0017 has, which all share.
+   revision and in the older ones that it is served in, on a connection of
+   its own, and is answered with one JSON object. A client that hangs up
+   cancels its call. The notice that the older revisions cancel with is
+   passed over: it names a request by a number that other clients use too.
+   Such a call ends after its minute.
+7. **Limits**: 64 connections, for two minutes each at most; 15 seconds to
+   send the headers, and 15 more for the body, of 16 KiB; and of requests
+   with the token, 60 at once and 2 a second after that. They are for all
+   clients together, and so are the limits on calls that ADR 0017 has.
 8. **Each call is said on standard error**, for the journal: the tool, what
    was asked (escaped, 300 characters at most), how it ended and how long
-   it took. What was refused is counted and said once a minute at most, so
-   that it cannot fill the log.
+   it took. The first request refused for each reason is said too, and the
+   number of others once a minute, so that they cannot fill the log.
 9. **`output mcp-http`** in the masking file is for this mode alone;
    `output mcp plain` does not reach it. If it is `plain`, that is said at
    each start.
-10. **`hyper` alone serves it**, which `rmcp`'s HTTP part is made to work
-    with. No web framework comes with it.
+10. **`hyper` serves it**, which `rmcp`'s HTTP part is made to work with,
+    and no web framework. That part and `hyper` bring 16 more packages into
+    `tm-mcp`, and into nothing else.
 
 ## Threat model
 
@@ -46,8 +51,8 @@ Who could do what, reviewed for PLAN.md's T7:
 
 | Who | Could | What stands against it | What is left |
 |---|---|---|---|
-| Anyone on the internet, through the proxy | try tokens, flood | 128 bits or more; answered before the body is read; connection and time limits | can use up the 64 connections: no service for the user meanwhile. An allow-list in the proxy helps |
-| Another user of this machine | reach the port | the same token | the same; and take the port first, while `tm-mcp` is not running, and be sent the token by a client |
+| Anyone on the internet, through the proxy | try tokens, flood | 128 bits, if made as the README says (32 characters are required); answered before the body is read; connection and time limits. Guesses are not slowed down | can use up the 64 connections: no service for the user meanwhile. An allow-list in the proxy helps |
+| Another user of this machine | reach the port | the same token | the same; and take the port first, while `tm-mcp` is not running, or the same port of `::1` at any time, and be sent the token by a client that is told `localhost`: give it `127.0.0.1` |
 | A web page in the user's browser | send requests to 127.0.0.1, or by DNS rebinding | no token; Host and Origin are checked | nothing known |
 | Who runs the proxy or tunnel | read and change all that passes, the token included | nothing: it ends the TLS | trust in it is the user's choice |
 | Who gets the token | ask what the user can ask: processes, command lines, history of every host in tm's list, and nothing else | read-only; hosts only from the list or `--host`; masking; the log | until the token is changed (a new file, and a restart) |
