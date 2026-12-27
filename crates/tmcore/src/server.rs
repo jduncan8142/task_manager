@@ -555,8 +555,8 @@ fn write_message(output: &Output<impl Write>, message: &impl Serialize) -> io::R
             "an answer was cut short; nothing more is written",
         ));
     }
+    let mut buffered = io::BufWriter::with_capacity(64 << 10, &mut output.writer);
     let written = (|| {
-        let mut buffered = io::BufWriter::with_capacity(64 << 10, &mut output.writer);
         serde_json::to_writer(&mut buffered, message).map_err(|error| {
             match error.io_error_kind() {
                 Some(kind) => io::Error::new(kind, error),
@@ -564,10 +564,11 @@ fn write_message(output: &Output<impl Write>, message: &impl Serialize) -> io::R
             }
         })?;
         buffered.write_all(b"\n")?;
-        buffered.flush()?;
-        drop(buffered);
-        output.writer.flush()
+        buffered.flush()
     })();
+    // Not dropped, for the reason that `stream_into` has.
+    let _ = buffered.into_parts();
+    let written = written.and_then(|()| output.writer.flush());
     // Part of the message may have gone: whatever came after it would
     // not be read as it was meant.
     if written.is_err() {
@@ -791,8 +792,23 @@ fn stream_into(
     first: usize,
 ) -> io::Result<()> {
     let mut out = io::BufWriter::with_capacity(64 << 10, &mut *writer);
+    let streamed = pass_on(&mut out, id, input, buffer, first);
+    // Taken apart, not dropped, which would write what is left: a client
+    // that does not read would be waited for once more.
+    let _ = out.into_parts();
+    streamed?;
+    writer.flush()
+}
+
+fn pass_on(
+    out: &mut impl Write,
+    id: &Value,
+    input: &mut impl Read,
+    buffer: &mut [u8],
+    first: usize,
+) -> io::Result<()> {
     out.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":")?;
-    serde_json::to_writer(&mut out, id).map_err(io::Error::other)?;
+    serde_json::to_writer(&mut *out, id).map_err(io::Error::other)?;
     out.write_all(b",\"result\":")?;
     let mut shape = JsonEnd::default();
     let mut length = first;
@@ -824,9 +840,7 @@ fn stream_into(
         ));
     }
     out.write_all(b"}\n")?;
-    out.flush()?;
-    drop(out);
-    writer.flush()
+    out.flush()
 }
 
 fn trim_end_newline(piece: &[u8]) -> &[u8] {

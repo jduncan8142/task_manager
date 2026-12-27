@@ -586,3 +586,57 @@ fn stdio_masking_command_lines_is_not_passed_to_a_recorder_that_does_not() {
     unmasked.end();
     recorder.stop();
 }
+
+/// Two readers at once for all clients, and a client that asks and does
+/// not read its answer keeps one only until writing to it times out.
+#[test]
+fn clients_that_do_not_read_hold_up_the_readers_for_so_long_only() {
+    let (runtime, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    // An answer of more than what a socket and two pipes hold.
+    let mut recorded = snapshot();
+    let at_ms = recorded.taken_at_ms - 3_600_000;
+    recorded.taken_at_ms = at_ms;
+    recorded.processes.truncate(1);
+    recorded.processes[0].cmdline = vec!["x".repeat(500); 8];
+    recorded.processes = vec![recorded.processes[0].clone(); 2000];
+    {
+        let mut store = Store::open(Config::new(state.path().join("history"))).unwrap();
+        store.record(&mut recorded).unwrap();
+        store.flush().unwrap();
+    }
+    let recorder = Recorder::start(&runtime, Some(&state), &[]);
+    let mut third = Session::socket(&recorder.socket);
+    third.hello();
+    let mut idle = [0, 1].map(|_| {
+        let mut session = Session::socket(&recorder.socket);
+        session.hello();
+        let ask = json!({"jsonrpc": "2.0", "id": 9, "method": "history.at",
+                         "params": {"at_ms": at_ms + 1000}});
+        session.send(&ask.to_string());
+        // Its reader has begun, so it is not the one to be refused.
+        assert!(!session.output.fill_buf().unwrap().is_empty());
+        session
+    });
+    let events = json!({"since_ms": 0});
+    assert_eq!(third.error_code("history.events", events.clone()), -32004);
+    let started = Instant::now();
+    loop {
+        let (answer, _) = third.call("history.events", events.clone());
+        if answer["error"].is_null() {
+            break;
+        }
+        assert_eq!(answer["error"]["code"], -32004, "{answer}");
+        // One wait of ten seconds, or two if part of a piece was taken.
+        assert!(started.elapsed() < Duration::from_secs(25), "{answer}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // What is left of the first one's answer is in its socket, and has no
+    // end. The other may still be going on, and end well if it is read.
+    let cut = idle.iter_mut().any(|session| {
+        let mut left = Vec::new();
+        let _ = session.output.read_to_end(&mut left);
+        !left.is_empty() && !left.ends_with(b"\n")
+    });
+    assert!(cut);
+    recorder.stop();
+}
