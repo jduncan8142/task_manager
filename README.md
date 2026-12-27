@@ -72,8 +72,8 @@ the most makes something the likely cause, not the proven one
 In the live view, `←` and `→` (or `[` and `]` for more at a time) move
 through recorded history and `l` goes back to now, `t` takes a time, `+`
 and `-` change the length of the graph from five minutes to seven days,
-`i` opens the diagnosis, `n`, `p` and `h` change hosts, and `?` lists the other keys. A host that
-is lost is reached again by itself.
+`i` opens the diagnosis, `n`, `p` and `h` change hosts, and `?` lists the
+other keys. A host that is lost is reached again by itself.
 
 CPU% is of the whole machine, with the CPUs' worth beside it where that
 is more than one, and `!` for a process that uses all of one CPU.

@@ -8,6 +8,7 @@
 //! of it, and the cgroups that waited. That something used the most of
 //! what was short makes it the likely cause, and no more than that.
 
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
@@ -15,7 +16,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use tm_schema::{HostSample, ProcState, Series};
 
-use crate::figures::{MAXED, MORE_THAN_ONE, percent, share};
+use crate::figures::{MAXED, MORE_THAN_ONE, number, percent, share};
 use crate::moment::{Group, Moment, Proc, Waiting};
 use crate::status::{CPU_BUSY, Status, WAITING, of_memory};
 
@@ -23,6 +24,11 @@ use crate::status::{CPU_BUSY, Status, WAITING, of_memory};
 const MOST: usize = 3;
 /// What a cgroup has to have of all that was used to be named.
 const NAMED: f64 = 0.10;
+/// The least that is named, however little was used in all: when a load has
+/// just stopped, what is left is a tenth of nothing. In CPUs' worth, and
+/// bytes a second.
+const LEAST_CPUS: f64 = 0.1;
+const LEAST_RATE: f64 = 100.0 * 1024.0;
 /// Cgroups looked at in earnest: those with the largest figures. Few can
 /// have a tenth of the whole, whatever a host says.
 const CONSIDERED: usize = 64;
@@ -83,7 +89,7 @@ pub struct Finding {
     pub follows: Option<Kind>,
     /// What used the most of what was short, most first: the likely causes.
     pub causes: Vec<Suspect>,
-    /// What waited the most for it.
+    /// What waited the most for it; of a kill, where it was.
     pub waiting: Vec<Suspect>,
 }
 
@@ -148,7 +154,9 @@ pub enum Unit {
     Count,
 }
 
-/// From when to when something held without a break.
+/// From when to when something held in every reading there is. A reading
+/// of the past is the worst of a minute, so it need not have held all the
+/// time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Lasted {
     pub from_ms: u64,
@@ -178,7 +186,7 @@ pub struct SuspectProcess {
     pub pid: u32,
     pub name: String,
     pub uid: u32,
-    /// The command line, masked as everywhere.
+    /// The command line, masked as the session was asked to.
     pub cmdline: Vec<String>,
     /// In the unit of its cgroup's value; absent for one that waited.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -327,18 +335,20 @@ impl Around {
         }
     }
 
-    /// The reading nearest to `at_ms` in which something was wrong: when
-    /// it begins and ends. Of two as near, the earlier.
-    pub fn nearest_trouble(&self, at_ms: u64, memory_total: Option<u64>) -> Option<(u64, u64)> {
-        self.readings
-            .iter()
+    /// The readings in which something was wrong, the nearest to `at_ms`
+    /// first: when each begins and ends. Of two as near, the earlier.
+    pub fn troubles(&self, at_ms: u64, memory_total: Option<u64>) -> Vec<(u64, u64)> {
+        let mut found: Vec<&Reading> = (self.readings.iter())
             .filter(|reading| {
                 [Kind::Memory, Kind::Io, Kind::Cpu]
                     .iter()
                     .any(|kind| reading.figures.hold(*kind, memory_total))
             })
-            .min_by_key(|reading| reading.distance(at_ms))
+            .collect();
+        found.sort_by_key(|reading| reading.distance(at_ms));
+        (found.iter())
             .map(|reading| (reading.from_ms, reading.to_ms))
+            .collect()
     }
 
     fn lasted(&self, kind: Kind, at_ms: u64, total: Option<u64>) -> Option<Lasted> {
@@ -390,13 +400,14 @@ pub fn diagnose(moment: &Moment, around: &Around) -> Diagnosis {
     let figures = Figures::of(moment);
     let total = moment.machine.as_ref().map(|machine| machine.memory_total);
     let mut findings = Vec::new();
-    findings.extend(oom_kills(moment));
-    findings.extend(memory(moment, &figures, total));
+    let places = OnceCell::new();
+    findings.extend(oom_kills(moment, &places));
+    findings.extend(memory(moment, &places, &figures, total));
     let short_of_memory = findings
         .iter()
         .any(|finding: &Finding| finding.kind == Kind::Memory)
         && waited(figures.pressure.memory);
-    findings.extend(io(moment, &figures, short_of_memory));
+    findings.extend(io(moment, &places, &figures, short_of_memory));
     findings.extend(cpu(moment, &figures));
     findings.extend(at_limit(moment));
     findings.extend(one_cpu(moment));
@@ -481,7 +492,7 @@ fn finite(value: f64) -> f64 {
     value.clamp(f64::MIN, f64::MAX)
 }
 
-fn oom_kills(moment: &Moment) -> Option<Finding> {
+fn oom_kills<'a>(moment: &'a Moment, places: &OnceCell<Places<'a>>) -> Option<Finding> {
     let count = moment.killed.len();
     let what = match count {
         0 => return None,
@@ -489,34 +500,47 @@ fn oom_kills(moment: &Moment) -> Option<Finding> {
         _ => format!("The kernel killed for lack of memory in {count} cgroups"),
     };
     let mut finding = Finding::new(Kind::OomKill, Status::Degraded, what);
-    finding.evidence.push(evidence(
-        Measure::OomKills,
-        count as f64,
-        Unit::Count,
-        Some(1.0),
-    ));
-    // The root stands for the whole machine running out: whatever held
-    // the most is behind that.
-    let of_machine = moment.killed.iter().any(|path| path == "/");
-    let limited = moment.killed.iter().filter(|path| *path != "/");
-    let limited = limited.take(MOST).map(|path| Suspect {
+    let kills = evidence(Measure::OomKills, count as f64, Unit::Count, Some(1.0));
+    finding.evidence.push(kills);
+    let suspect = |path: &str| Suspect {
         value: (moment.cgroups.iter())
-            .find(|group| group.path == *path)
+            .find(|group| group.path == path)
             .and_then(|group| group.memory)
             .map(|memory| memory as f64),
         unit: Unit::Bytes,
         processes: processes_in(moment, path, |process| Some(process.memory as f64)),
-        cgroup: Some(path.clone()),
-    });
-    finding.causes = limited.collect();
-    if of_machine {
-        finding.causes.extend(memory_holders(moment));
-        finding.causes.truncate(MOST);
+        cgroup: Some(path.to_owned()),
+    };
+    // The kernel counts a kill where the process was, also when it was the
+    // machine that ran out. Then whatever held the most is behind it, and
+    // not who was killed. Only a cgroup with a limit, its own or of one
+    // above it, can have run out by itself.
+    let limited = |path: &str| {
+        (moment.cgroups.iter()).any(|group| {
+            group.limit.is_some() && (group.path == path || is_below(path, &group.path))
+        })
+    };
+    // Few are looked at, as each is looked for among all cgroups.
+    let killed = &moment.killed[..count.min(CONSIDERED)];
+    let (of_cgroup, of_machine): (Vec<&String>, Vec<&String>) =
+        killed.iter().partition(|path| limited(path));
+    if !of_machine.is_empty() {
+        finding.causes = memory_holders(moment, places);
     }
+    let room = MOST - finding.causes.len();
+    let own = of_cgroup.iter().take(room).map(|path| suspect(path));
+    finding.causes.extend(own);
+    let places = of_machine.iter().chain(&of_cgroup).take(MOST);
+    finding.waiting = places.map(|path| suspect(path)).collect();
     Some(finding)
 }
 
-fn memory(moment: &Moment, figures: &Figures, total: Option<u64>) -> Option<Finding> {
+fn memory<'a>(
+    moment: &'a Moment,
+    places: &OnceCell<Places<'a>>,
+    figures: &Figures,
+    total: Option<u64>,
+) -> Option<Finding> {
     let left = figures.memory(total);
     let pressed = figures.pressure.memory.filter(|share| waited(Some(*share)));
     let status = match (pressed, left) {
@@ -543,7 +567,7 @@ fn memory(moment: &Moment, figures: &Figures, total: Option<u64>) -> Option<Find
             .evidence
             .push(evidence(Measure::SwapUsed, used, Unit::Bytes, None));
     }
-    finding.causes = memory_holders(moment);
+    finding.causes = memory_holders(moment, places);
     finding.waiting = waiters(moment, |waiting| waiting.memory, |_| false);
     Some(finding)
 }
@@ -552,20 +576,22 @@ fn memory(moment: &Moment, figures: &Figures, total: Option<u64>) -> Option<Find
 /// too, which the kernel drops when memory is wanted, so its processes'
 /// own memory counts, up to what it is charged with: what they share is
 /// in the figure of each.
-fn memory_holders(moment: &Moment) -> Vec<Suspect> {
-    let charged: HashMap<&str, u64> = (moment.cgroups.iter())
-        .filter_map(|group| Some((group.path.as_str(), group.memory?)))
-        .collect();
-    let most = |path: &str| charged.get(path).map(|memory| *memory as f64);
+fn memory_holders<'a>(moment: &'a Moment, places: &OnceCell<Places<'a>>) -> Vec<Suspect> {
     let used = moment.machine.as_ref().map(|machine| {
         let used = machine.memory_total.saturating_sub(moment.memory_available);
         used as f64
     });
     let of = |process: &Proc| Some(process.memory as f64);
-    by_own_cgroup(moment, of, most, used, Unit::Bytes)
+    let places = places.get_or_init(|| Places::of(moment));
+    places.leading(of, true, used, 0.0, Unit::Bytes)
 }
 
-fn io(moment: &Moment, figures: &Figures, short_of_memory: bool) -> Option<Finding> {
+fn io<'a>(
+    moment: &'a Moment,
+    places: &OnceCell<Places<'a>>,
+    figures: &Figures,
+    short_of_memory: bool,
+) -> Option<Finding> {
     let share = figures.pressure.io.filter(|share| waited(Some(*share)))?;
     let what = waited_for("storage", share, moment);
     let mut finding = Finding::new(Kind::Io, Status::Busy, what);
@@ -583,7 +609,8 @@ fn io(moment: &Moment, figures: &Figures, short_of_memory: bool) -> Option<Findi
     }
     // Memory that is short is read back from storage again and again.
     finding.follows = short_of_memory.then_some(Kind::Memory);
-    finding.causes = by_own_cgroup(moment, rate, |_| None, None, Unit::BytesPerSecond);
+    let places = places.get_or_init(|| Places::of(moment));
+    finding.causes = places.leading(rate, false, None, LEAST_RATE, Unit::BytesPerSecond);
     finding.waiting = waiters(moment, |waiting| waiting.io, sleeps);
     Some(finding)
 }
@@ -599,15 +626,31 @@ fn rate(process: &Proc) -> Option<f64> {
 fn cpu(moment: &Moment, figures: &Figures) -> Option<Finding> {
     let used = figures.cpu;
     let share = figures.pressure.cpu.filter(|share| waited(Some(*share)));
-    let busy = format!("the CPUs were {} busy", percent(used));
+    let worth = (moment.cpus())
+        .map(|cpus| used * f64::from(cpus))
+        .filter(|worth| *worth > 1.0)
+        .map_or_else(String::new, |worth| format!(" ({} CPUs)", number(worth, 1)));
+    let busy = format!("{} busy{worth}", percent(used));
+    let free = used < CPUS_FREE;
     let (kind, what) = match share.map(|share| waited_for("a CPU", share, moment)) {
-        Some(waited) if used < CPUS_FREE && held_back(moment) => (
-            Kind::CpuHeldBack,
-            format!("{waited}, though {busy}: a CPU quota, or tasks bound to few CPUs"),
+        // A summary does not say who waited.
+        Some(waited) if free && moment.summary => (
+            Kind::Cpu,
+            format!("{waited}, though the CPUs were at most {busy}"),
         ),
-        Some(waited) if used < CPUS_FREE => (Kind::Cpu, format!("{waited}; at their end {busy}")),
+        Some(waited) if free && held_back(moment) => (
+            Kind::CpuHeldBack,
+            format!(
+                "{waited}, though the CPUs were {busy}: likely a CPU quota, \
+                 or tasks bound to few CPUs"
+            ),
+        ),
+        Some(waited) if free => (
+            Kind::Cpu,
+            format!("{waited}; at their end the CPUs were {busy}"),
+        ),
         Some(waited) => (Kind::Cpu, waited),
-        None if used >= CPU_BUSY => (Kind::Cpu, format!("The CPUs were {} busy", percent(used))),
+        None if used >= CPU_BUSY => (Kind::Cpu, format!("The CPUs were {busy}")),
         None => return None,
     };
     let mut finding = Finding::new(kind, Status::Busy, what);
@@ -618,7 +661,7 @@ fn cpu(moment: &Moment, figures: &Figures) -> Option<Finding> {
         .evidence
         .push(evidence(Measure::CpuUse, used, Unit::Share, limit));
     finding.waiting = waiters(moment, |waiting| waiting.cpu, |_| false);
-    if kind == Kind::Cpu {
+    if kind == Kind::Cpu && !(free && moment.summary) {
         finding.causes = cpu_users(moment);
     }
     Some(finding)
@@ -644,21 +687,38 @@ fn cpu_users(moment: &Moment) -> Vec<Suspect> {
     let of = |process: &Proc| process.cpu;
     let used = (moment.cpus()).map(|cpus| moment.cpu * f64::from(cpus));
     if moment.cgroups.is_empty() {
-        return by_own_cgroup(moment, of, |_| None, used, Unit::Cpus);
+        return Places::of(moment).leading(of, false, used, LEAST_CPUS, Unit::Cpus);
     }
     // Without the size of the machine: of what its largest cgroup used.
     let used = used.unwrap_or_else(|| {
         let of_groups = moment.cgroups.iter().filter_map(|group| group.cpu);
         of_groups.fold(0.0, f64::max)
     });
-    let named = leading(&moment.cgroups, |group| group.cpu, used * NAMED);
+    let least = (used * NAMED).max(LEAST_CPUS);
+    let named = leading(&moment.cgroups, |group| group.cpu, least);
     let suspects = named.into_iter().map(|(group, value)| Suspect {
         cgroup: Some(group.path.clone()),
         value: Some(value),
         unit: Unit::Cpus,
         processes: processes_in(moment, &group.path, of),
     });
-    suspects.collect()
+    let mut suspects: Vec<Suspect> = suspects.collect();
+    // The root is not among the cgroups. What is in it itself is mostly
+    // the kernel's own threads.
+    let in_root = |process: &&Proc| process.cgroup.as_deref().is_none_or(|path| path == "/");
+    let of_root = moment.processes.iter().filter(in_root);
+    let value: f64 = of_root.clone().filter_map(of).sum();
+    if value >= least {
+        suspects.push(Suspect {
+            cgroup: Some("/".into()),
+            value: Some(finite(value)),
+            unit: Unit::Cpus,
+            processes: top(of_root, &of),
+        });
+        suspects.sort_by(|a, b| most_first(a.value, b.value));
+        suspects.truncate(MOST);
+    }
+    suspects
 }
 
 /// Cgroups that are at their own limit, which the host's figures do not
@@ -711,7 +771,7 @@ fn one_cpu(moment: &Moment) -> Option<Finding> {
     let mut finding = Finding::new(Kind::OneCpu, Status::Ok, what);
     let causes = maxed.into_iter().take(MOST).map(|process| Suspect {
         cgroup: process.cgroup.clone(),
-        value: process.cpu,
+        value: None,
         unit: Unit::Cpus,
         processes: vec![suspect(process, process.cpu)],
     });
@@ -799,51 +859,84 @@ fn waiters(
     suspects.collect()
 }
 
-/// Sums `of` over the processes of each cgroup, not counting those of the
-/// cgroups below it, up to what `most` says the cgroup can have; a process
-/// in none stands for itself. Names those with a tenth of `all`, or of the
-/// sum if that is not known.
-fn by_own_cgroup(
-    moment: &Moment,
-    of: impl Fn(&Proc) -> Option<f64>,
-    most: impl Fn(&str) -> Option<f64>,
-    all: Option<f64>,
-    unit: Unit,
-) -> Vec<Suspect> {
-    let mut sums: HashMap<Result<&str, usize>, f64> = HashMap::new();
-    for (at, process) in moment.processes.iter().enumerate() {
-        let Some(value) = of(process) else { continue };
-        let place = process.cgroup.as_deref().ok_or(at);
-        *sums.entry(place).or_default() += value;
-    }
-    for (place, sum) in &mut sums {
-        if let Ok(path) = place
-            && let Some(most) = most(path)
-        {
-            *sum = sum.min(most);
+/// The processes by the cgroup each is in itself, not counting those of
+/// the cgroups below it; one in none has a place of its own. Worked out
+/// once, as the paths may be long and many.
+struct Places<'a> {
+    processes: &'a [Proc],
+    /// The place of each process.
+    of: Vec<usize>,
+    /// Of each place, its path and the memory it is charged with.
+    places: Vec<(Option<&'a str>, Option<u64>)>,
+}
+
+impl<'a> Places<'a> {
+    fn of(moment: &'a Moment) -> Self {
+        let mut places = Vec::new();
+        let mut known: HashMap<&str, usize> = HashMap::new();
+        let mut of = Vec::with_capacity(moment.processes.len());
+        for process in &moment.processes {
+            let path = process.cgroup.as_deref();
+            let next = places.len();
+            let place = path.map_or(next, |path| *known.entry(path).or_insert(next));
+            if place == next {
+                places.push((path, None));
+            }
+            of.push(place);
+        }
+        for group in &moment.cgroups {
+            if let Some(place) = known.get(group.path.as_str()) {
+                places[*place].1 = group.memory;
+            }
+        }
+        let processes = &moment.processes;
+        Self {
+            processes,
+            of,
+            places,
         }
     }
-    let all = all.unwrap_or_else(|| sums.values().sum());
-    let mut named: Vec<(Result<&str, usize>, f64)> = sums
-        .into_iter()
-        .filter(|(_, sum)| *sum > 0.0 && *sum >= all * NAMED)
-        .collect();
-    // By place where they are the same, so that the answer is too.
-    named.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    named.truncate(MOST);
-    let suspects = named.into_iter().map(|(place, sum)| Suspect {
-        cgroup: place.ok().map(str::to_owned),
-        value: Some(finite(sum)),
-        unit,
-        processes: match place {
-            Ok(path) => top(
-                (moment.processes.iter()).filter(|process| process.cgroup.as_deref() == Some(path)),
-                &of,
-            ),
-            Err(at) => top(moment.processes.get(at), &of),
-        },
-    });
-    suspects.collect()
+
+    /// Names the places whose processes have the most of `of` together: a
+    /// tenth of `all`, or of the sum if that is not known, and `least`.
+    /// With `charged`, a cgroup has no more than the memory it is charged
+    /// with.
+    fn leading(
+        &self,
+        of: impl Fn(&Proc) -> Option<f64>,
+        charged: bool,
+        all: Option<f64>,
+        least: f64,
+        unit: Unit,
+    ) -> Vec<Suspect> {
+        let mut sums = vec![0.0; self.places.len()];
+        for (process, place) in self.processes.iter().zip(&self.of) {
+            sums[*place] += of(process).unwrap_or(0.0);
+        }
+        if charged {
+            for (sum, (_, memory)) in sums.iter_mut().zip(&self.places) {
+                *sum = memory.map_or(*sum, |memory| sum.min(memory as f64));
+            }
+        }
+        let least = (all.unwrap_or_else(|| sums.iter().sum()) * NAMED).max(least);
+        let mut named: Vec<(usize, f64)> = (sums.into_iter().enumerate())
+            .filter(|(_, sum)| *sum > 0.0 && *sum >= least)
+            .collect();
+        // Stable: of two with as much, the one met first.
+        named.sort_by(|a, b| b.1.total_cmp(&a.1));
+        named.truncate(MOST);
+        let suspects = named.into_iter().map(|(place, sum)| {
+            let inside = self.processes.iter().zip(&self.of);
+            let inside = inside.filter(|(_, of)| **of == place);
+            Suspect {
+                cgroup: self.places[place].0.map(str::to_owned),
+                value: Some(finite(sum)),
+                unit,
+                processes: top(inside.map(|(process, _)| process), &of),
+            }
+        });
+        suspects.collect()
+    }
 }
 
 fn is_in(process: &Proc, path: &str) -> bool {
@@ -1057,19 +1150,56 @@ mod tests {
     }
 
     #[test]
-    fn a_kill_by_the_whole_machine_is_blamed_on_what_held_the_most() {
+    fn a_kill_is_blamed_on_what_held_the_most_unless_its_cgroup_has_a_limit() {
         let mut moment = moment();
-        moment.killed = vec!["/".into()];
         moment.processes = vec![Proc {
             memory: 5 << 30,
             ..proc(1, "leak", "/app")
         }];
+        // Killed there, but the machine ran out.
+        moment.killed = vec!["/victim".into()];
+        let finding = &alone(&moment).findings[0];
+        assert_eq!(named(&finding.causes), [("/app", (5u64 << 30) as f64)]);
+        assert_eq!(named(&finding.waiting), [("/victim", -1.0)]);
+        // Kills elsewhere do not hide that.
+        moment.cgroups = vec![group("/u", 0.0)];
+        moment.cgroups[0].limit = Some(100);
+        moment.killed = ["/u/1", "/u/2", "/u/3", "/victim"].map(String::from).into();
         let causes = &alone(&moment).findings[0].causes;
-        assert_eq!(named(causes), [("/app", (5u64 << 30) as f64)]);
-        // One with a limit of its own is where it was.
-        moment.killed = vec!["/small".into()];
+        assert_eq!(causes[0].cgroup.as_deref(), Some("/app"));
+        // One with a limit, here of the cgroup above it, is where it was.
+        moment.killed = vec!["/u/1".into()];
         let causes = &alone(&moment).findings[0].causes;
-        assert_eq!(named(causes), [("/small", -1.0)]);
+        assert_eq!(named(causes), [("/u/1", -1.0)]);
+    }
+
+    #[test]
+    fn nobody_is_blamed_for_the_little_that_is_used_once_a_load_has_stopped() {
+        let mut moment = moment();
+        moment.cpu = 0.005;
+        moment.pressure.cpu = Some(0.5);
+        moment.pressure.io = Some(0.5);
+        moment.cgroups = vec![group("/sshd", 0.015)];
+        let mut journal = proc(2, "journald", "/journal");
+        journal.write = Some(4096);
+        moment.processes = vec![journal];
+        for finding in alone(&moment).findings {
+            assert!(finding.causes.is_empty(), "{finding:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_kernels_own_threads_use_is_named_too() {
+        let mut moment = moment();
+        moment.cpu = 0.9;
+        moment.cgroups = vec![group("/a", 0.2)];
+        let mut swapper = proc(50, "kswapd0", "/");
+        swapper.cpu = Some(3.0);
+        moment.processes = vec![swapper];
+        let finding = &alone(&moment).findings[0];
+        assert_eq!(finding.what, "The CPUs were 90.0% busy (3.6 CPUs)");
+        assert_eq!(named(&finding.causes), [("/", 3.0)]);
+        assert_eq!(finding.causes[0].processes[0].name, "kswapd0");
     }
 
     #[test]
@@ -1137,11 +1267,17 @@ mod tests {
     #[test]
     fn the_nearest_trouble_is_found_and_the_earlier_of_two() {
         let around = minutes(10, &[1, 7]);
-        let near = |minute: u64| around.nearest_trouble(minute * 60_000 + 30_000, None);
+        let near = |minute: u64| {
+            around
+                .troubles(minute * 60_000 + 30_000, None)
+                .first()
+                .copied()
+        };
         assert_eq!(near(2), Some((60_000, 120_000)));
         assert_eq!(near(6), Some((420_000, 480_000)));
         assert_eq!(near(4), Some((60_000, 120_000)));
-        assert_eq!(minutes(3, &[]).nearest_trouble(0, None), None);
+        assert_eq!(around.troubles(0, None).len(), 2);
+        assert!(minutes(3, &[]).troubles(0, None).is_empty());
     }
 
     #[test]

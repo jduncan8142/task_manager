@@ -18,6 +18,8 @@ const MINUTE_MS: u64 = 60_000;
 const NEAR_MS: u64 = 5 * MINUTE_MS;
 /// How far to each side it is looked at how long something lasted.
 const AROUND_MS: u64 = 30 * MINUTE_MS;
+/// Most minutes looked into for what was wrong in them.
+const MINUTES: usize = 3;
 /// Enough for each of those minutes to be a step of its own.
 const POINTS: u32 = 64;
 
@@ -42,9 +44,8 @@ impl Session {
     }
 
     /// Why the host is as it is now, or as it was at `at_ms`. If nothing
-    /// was wrong then, or not much of it can be seen, but was within five
-    /// minutes of it, that is explained, and [`Diagnosis::asked_ms`] says
-    /// so.
+    /// was wrong or recorded then, but was within five minutes of it, that
+    /// is explained, and [`Diagnosis::asked_ms`] says so.
     pub fn why(&mut self, at_ms: Option<u64>) -> Result<Diagnosis, Error> {
         let Some(at_ms) = at_ms else {
             let moment = Moment::of_snapshot(self.snapshot()?);
@@ -54,74 +55,89 @@ impl Session {
                 Around::of_samples(samples.map(|sample| (sample.taken_at_ms, sample.into())));
             return Ok(diagnose(&moment, &around));
         };
-        let moment = self.moment_at(at_ms, None)?;
+        // Nothing may have been recorded just then, after a crash say.
+        let moment = refused(self.moment_at(at_ms, None))?;
         let (since, until) = around(at_ms, AROUND_MS);
         // How long it lasted is worth less than what it was.
-        let around = match optional(self.series(since, until, POINTS))? {
-            Some(series) => Around::of_series(&series),
-            None => Around::default(),
+        let around = match refused(self.series(since, until, POINTS))? {
+            Ok(series) => Around::of_series(&series),
+            Err(_) => Around::default(),
         };
-        let found = diagnose(&moment, &around);
-        if found.explains() {
-            return Ok(found);
+        let machine = (moment.as_ref().ok()).and_then(|moment| moment.machine.clone());
+        let found = moment.map(|moment| diagnose(&moment, &around));
+        // What was wrong then is the answer, even if who did it is not
+        // known; only another look at the same trouble can be better.
+        let mut wanted = None;
+        if let Ok(found) = &found
+            && found.status != Status::Ok
+        {
+            if found.explains() || found.summary {
+                return Ok(found.clone());
+            }
+            wanted = found.findings.first().map(|finding| finding.kind);
         }
-        for near_ms in self.trouble_near(at_ms, &around, &moment)? {
+        for near_ms in self.trouble_near(at_ms, &around, &machine)? {
             // The machine has not changed since.
-            let Some(moment) = optional(self.moment_at(near_ms, moment.machine.clone()))? else {
+            let Ok(moment) = refused(self.moment_at(near_ms, machine.clone()))? else {
                 continue;
             };
             let mut near = diagnose(&moment, &around);
-            if near.explains() || (found.status == Status::Ok && near.status != Status::Ok) {
+            let better = match wanted {
+                None => near.status != Status::Ok,
+                Some(kind) => {
+                    near.explains() && near.findings.iter().any(|finding| finding.kind == kind)
+                }
+            };
+            if better {
                 near.asked_ms = Some(at_ms);
                 return Ok(near);
             }
         }
-        Ok(found)
+        found
     }
 
     /// Times near `at_ms` at which something may have been wrong, the
-    /// likeliest and nearest first.
+    /// nearest first.
     fn trouble_near(
         &mut self,
         at_ms: u64,
         around: &Around,
-        moment: &Moment,
+        machine: &Option<Machine>,
     ) -> Result<Vec<u64>, Error> {
         let (since, until) = self::around(at_ms, NEAR_MS);
         let near = |found_ms: u64| found_ms.abs_diff(at_ms) <= NEAR_MS;
-        let events = optional(self.events(since, until))?.unwrap_or_default();
+        let events = refused(self.events(since, until))?.unwrap_or_default();
         let nearest = |wanted: &dyn Fn(&Event) -> bool| {
             (events.iter())
                 .filter(|event| near(event.at_ms) && wanted(event))
                 .map(|event| event.at_ms)
                 .min_by_key(|event_ms| event_ms.abs_diff(at_ms))
         };
-        let total = moment.machine.as_ref().map(|machine| machine.memory_total);
-        let minute = around
-            .nearest_trouble(at_ms, total)
-            .filter(|(from_ms, to_ms)| near(*from_ms) || near(*to_ms));
-        let mut times = Vec::new();
-        if let Some((from_ms, to_ms)) = minute {
+        let total = machine.as_ref().map(|machine| machine.memory_total);
+        // Each with how far off it is.
+        let mut times: Vec<(u64, u64)> = Vec::new();
+        let minutes = around.troubles(at_ms, total).into_iter();
+        let minutes = minutes.filter(|(from_ms, to_ms)| near(*from_ms) || near(*to_ms));
+        for (from_ms, to_ms) in minutes.take(MINUTES) {
+            let far = (from_ms.saturating_sub(at_ms)).max(at_ms.saturating_sub(to_ms));
             // When it began, if it did in that minute, is known best.
-            times.extend(nearest(&|event| {
+            let began = nearest(&|event| {
                 let of_host = matches!(event.kind, EventKind::PressureHigh { cgroup: None, .. });
                 of_host && (from_ms..=to_ms).contains(&event.at_ms)
-            }));
-            times.extend([from_ms.midpoint(to_ms), to_ms]);
-        }
-        if let Some(kill_ms) = nearest(&|event| matches!(event.kind, EventKind::OomKill { .. })) {
-            let nearer = minute.is_none_or(|(from_ms, to_ms)| {
-                let of_minute = from_ms.abs_diff(at_ms).min(to_ms.abs_diff(at_ms));
-                kill_ms.abs_diff(at_ms) < of_minute
             });
-            let place = if nearer { 0 } else { times.len() };
-            times.insert(place, kill_ms);
+            let tried = began.into_iter().chain([from_ms.midpoint(to_ms), to_ms]);
+            times.extend(tried.map(|time| (far, time)));
         }
+        let kill = nearest(&|event| matches!(event.kind, EventKind::OomKill { .. }));
+        times.extend(kill.map(|kill_ms| (kill_ms.abs_diff(at_ms), kill_ms)));
+        // Stable: in the order above for one minute.
+        times.sort_by_key(|(far, _)| *far);
         // History answers to the second: with the last snapshot before the
         // one an event came with, if it is not asked for the next.
-        for time in &mut times {
-            *time = time.div_ceil(1000).saturating_mul(1000);
-        }
+        let times = times.into_iter();
+        let mut times: Vec<u64> = times
+            .map(|(_, time)| time.div_ceil(1000).saturating_mul(1000))
+            .collect();
         times.dedup();
         Ok(times)
     }
@@ -138,11 +154,11 @@ fn around(at_ms: u64, by_ms: u64) -> (Option<u64>, Option<u64>) {
     (Some(since), Some(at_ms.saturating_add(by_ms)))
 }
 
-/// `None` for what the host refuses or does not know.
-fn optional<T>(answer: Result<T, Error>) -> Result<Option<T>, Error> {
+/// What the host refuses or does not know is an answer; a session that is
+/// of no more use is an error.
+fn refused<T>(answer: Result<T, Error>) -> Result<Result<T, Error>, Error> {
     match answer {
-        Ok(answer) => Ok(Some(answer)),
-        Err(Error::Remote { .. }) => Ok(None),
-        Err(error) => Err(error),
+        Err(error) if !matches!(error, Error::Remote { .. }) => Err(error),
+        answer => Ok(answer),
     }
 }

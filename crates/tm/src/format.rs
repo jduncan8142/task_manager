@@ -69,6 +69,26 @@ pub fn clip(text: &str, most: usize) -> String {
     cut
 }
 
+/// `text` cut to `most` columns in its middle, for a path: its end says
+/// the most.
+pub fn clip_middle(text: &str, most: usize) -> String {
+    if text.width() <= most {
+        return text.to_owned();
+    }
+    let start = clip(text, most / 3);
+    let mut room = most.saturating_sub(start.width());
+    let mut from = text.len();
+    for (at, c) in text.char_indices().rev() {
+        let wide = c.width().unwrap_or(0);
+        if wide > room {
+            break;
+        }
+        room -= wide;
+        from = at;
+    }
+    start + &text[from..]
+}
+
 /// A process's or cgroup's CPU use, given as a fraction of one CPU, for a
 /// machine of `cpus`: the share of the whole machine, and beside it the
 /// CPUs' worth where that is more than one, or `!` where one CPU is all
@@ -133,6 +153,9 @@ mod tests {
         // Each of these takes two columns.
         assert_eq!(clip("名名名", 4), "名…");
         assert_eq!(clip("abc", 0), "");
+        assert_eq!(clip_middle("/a/long/path/leaf", 9), "/a…h/leaf");
+        assert_eq!(clip_middle("名名名名名名", 7), "…名名名");
+        assert_eq!(clip_middle("abc", 0), "");
     }
 
     #[test]

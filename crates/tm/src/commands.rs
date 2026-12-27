@@ -487,6 +487,7 @@ impl Page<'_> {
                 writeln!(self.out)?;
             }
             let clock = self.setup.clock.clone();
+            let width = self.terminal.width;
             let name = match many {
                 true => format!("{}  ", host.name()),
                 false => String::new(),
@@ -507,7 +508,7 @@ impl Page<'_> {
                 let asked = clock.show(asked_ms);
                 self.text(&format!("The nearest to {asked} that shows what was wrong"))?;
             }
-            for said in diagnosis::lines(&diagnosis, &clock, live, usize::MAX) {
+            for said in diagnosis::lines(&diagnosis, &clock, live, usize::MAX, width) {
                 self.text(&said.text)?;
             }
         }

@@ -35,16 +35,20 @@ mockups; the rest is the author's). Builds on
 6. **Waiting for a CPU while CPUs are free is told apart**, if a cgroup
    that waits is using some: a quota, or tasks bound to few CPUs. If none
    is, the load has just stopped, and the ten-second mean has not
-   forgotten it.
+   forgotten it, and nobody is named for the little that is still used.
 7. **A time asked about that does not show anything wrong is not the end
    of it.** "At 14:05" is what a person remembers. The nearest trouble
    within five minutes is explained in its place, and the answer says so.
+   What was wrong at the time itself is never replaced by something else.
 8. **Of a one-minute summary, the worst figures of the host count**, not
    the means the overview shows: a mean hides ten bad seconds. The
    overview of such a minute can say OK where `tm why` says Busy.
 9. **What does not make the host slow is told without a status**: a
    cgroup at its own memory limit, a process that uses all of one CPU.
-10. **The diagnosis keeps the host's text apart from its own words**, for
+10. **A kill is put down to what held the most memory**, unless the cgroup
+    it was in, or one above, has a limit: the kernel counts a kill where
+    the victim was, also when the whole machine ran out.
+11. **The diagnosis keeps the host's text apart from its own words**, for
     a front end to escape and for a language model not to take for more
     than data.
 
@@ -56,8 +60,13 @@ mockups; the rest is the author's). Builds on
   in several: it is not blamed on anything, or up to the cgroup's charge.
 - A summary has no I/O of processes and no pressure of cgroups. Pressure
   a day back is told with when and how long, and not with who.
+- A user of the machine can mislead it: I/O spread evenly over more than
+  ten cgroups names none of them; many nested cgroups that wait crowd
+  others out of the list of those; and a kill in a small cgroup of their
+  own is told as Degraded, before what is Busy.
 - For how long something lasted, the half hours before and after are
-  looked at, as minutes. The newest minute is not written yet.
+  looked at, as the worst of each minute: one bad second in each looks
+  like all of the time. The newest minute is not written yet.
 - `tm why` at a time of the past asks two questions of the history, and
   up to a dozen where trouble nearby is looked for. Each is a reader
   process there, one after the other.

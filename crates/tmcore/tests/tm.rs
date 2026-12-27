@@ -539,6 +539,10 @@ fn record_trouble(dir: &Path) -> u64 {
             ..Default::default()
         });
         snapshot.events.clear();
+        // One bad moment in a minute before: not what is looked for, nor
+        // to be found when its minute is looked into.
+        let blip = at_ms == began_ms - 105_000;
+        snapshot.cpu.usage = if blip { 0.9 } else { 0.1 };
         if trouble {
             snapshot.processes.push(reader.clone());
         }
@@ -571,7 +575,8 @@ fn why_a_host_was_slow_is_answered_with_what_did_it_and_for_how_long() {
     };
 
     // In the middle of it, and two minutes before.
-    for (ms, asked) in [(began_ms + 60_000, false), (began_ms - 120_000, true)] {
+    let times = [(began_ms + 60_000, false), (began_ms - 120_000, true)];
+    for (ms, asked) in times {
         let answer = why(&at(ms));
         assert_eq!(answer["status"], "busy", "{answer}");
         assert_eq!(
@@ -590,6 +595,14 @@ fn why_a_host_was_slow_is_answered_with_what_did_it_and_for_how_long() {
         // `web` does not mask.
         assert_eq!(cause["processes"][0]["cmdline"][1], "--password=***");
     }
+
+    // Before anything was recorded, but near.
+    let answer = why(&at(began_ms - 280_000));
+    assert_eq!(answer["findings"][0]["kind"], "io", "{answer}");
+    // Too far from anything.
+    let far = at(began_ms - 3_600_000);
+    let (_, err, status) = tm(&setup, &["why", "--host", "web", "--at", &far]);
+    assert_eq!(status, 1, "{err}");
 
     let typed = at(began_ms - 120_000);
     let (out, _, status) = tm(&setup, &["why", "--host", "web", "--at", &typed]);

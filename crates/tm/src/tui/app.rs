@@ -277,6 +277,9 @@ pub struct App {
     /// The places in the moment of what the list shows, in its order: kept
     /// from one drawing to the next, as a moment may have many.
     order: Option<Vec<usize>>,
+    /// Of the moment shown, while its panel is open: kept from one drawing
+    /// to the next for the same reason.
+    pub diagnosis: Option<Diagnosis>,
     /// What was wrong with tm's own list of hosts.
     pub list_error: Option<String>,
     pub over: Over,
@@ -321,6 +324,7 @@ impl App {
             top: 0,
             room: 10,
             order: None,
+            diagnosis: None,
             list_error: None,
             over: Over::Nothing,
             quit: false,
@@ -402,14 +406,17 @@ impl App {
     }
 
     /// What is behind the status of the moment shown.
-    pub fn diagnosis(&self) -> Option<Diagnosis> {
+    fn diagnosed(&self) -> Option<Diagnosis> {
         let moment = self.moment().ok()??;
         let around = match (self.at_ms, &self.seat().past) {
             (None, _) => {
                 let samples = self.seat().samples.iter();
                 Around::of_samples(samples.map(|sample| (sample.at_ms, sample.into())))
             }
-            (Some(_), Some((_, Ok(past)))) => Around::of_series(&past.series),
+            // The worst of a longer step says little of how long it was.
+            (Some(_), Some((_, Ok(past)))) if past.series.step_ms <= MINUTE_MS => {
+                Around::of_series(&past.series)
+            }
             _ => Around::default(),
         };
         Some(diagnose(moment, &around))
@@ -548,6 +555,9 @@ impl App {
         let Some(seat) = self.seats.get_mut(index) else {
             return;
         };
+        if index == self.current && !matches!(news, News::Samples(_) | News::Same) {
+            self.diagnosis = None;
+        }
         if index == self.current
             && !matches!(news, News::Samples(_) | News::Same | News::Past { .. })
         {
@@ -811,6 +821,11 @@ impl App {
 
     /// Before each drawing: `room` is how many lines of the list fit.
     pub fn fit(&mut self, room: usize) {
+        if self.over != Over::Reasons {
+            self.diagnosis = None;
+        } else if self.diagnosis.is_none() {
+            self.diagnosis = self.diagnosed();
+        }
         self.room = room;
         if self.list == List::Events {
             self.top = self.top.min(self.events().len().saturating_sub(room));
