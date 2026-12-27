@@ -63,7 +63,12 @@ impl Session {
             Ok(series) => Around::of_series(&series),
             Err(_) => Around::default(),
         };
-        let machine = (moment.as_ref().ok()).and_then(|moment| moment.machine.clone());
+        let machine = match &moment {
+            Ok(moment) => moment.machine.clone(),
+            Err(_) => {
+                refused(self.snapshot())?.map_or(None, |now| Moment::of_snapshot(now).machine)
+            }
+        };
         let found = moment.map(|moment| diagnose(&moment, &around));
         // What was wrong then is the answer, even if who did it is not
         // known; only another look at the same trouble can be better.
@@ -74,7 +79,7 @@ impl Session {
             if found.explains() || found.summary {
                 return Ok(found.clone());
             }
-            wanted = found.findings.first().map(|finding| finding.kind);
+            wanted = found.findings.first().cloned();
         }
         for near_ms in self.trouble_near(at_ms, &around, &machine)? {
             // The machine has not changed since.
@@ -82,10 +87,13 @@ impl Session {
                 continue;
             };
             let mut near = diagnose(&moment, &around);
-            let better = match wanted {
+            let better = match &wanted {
                 None => near.status != Status::Ok,
-                Some(kind) => {
-                    near.explains() && near.findings.iter().any(|finding| finding.kind == kind)
+                Some(wanted) => {
+                    let lasted = wanted.lasted.as_ref();
+                    lasted.is_some_and(|it| (it.from_ms..=it.to_ms).contains(&moment.at_ms))
+                        && (near.findings.iter())
+                            .any(|finding| finding.kind == wanted.kind && finding.explained())
                 }
             };
             if better {

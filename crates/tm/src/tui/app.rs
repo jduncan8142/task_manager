@@ -683,6 +683,7 @@ impl App {
     fn watch(&mut self) {
         let index = self.current;
         self.order = None;
+        self.diagnosis = None;
         let at_ms = self.at_ms;
         let seat = &mut self.seats[index];
         seat.open = true;

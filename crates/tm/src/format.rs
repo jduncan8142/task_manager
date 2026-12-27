@@ -4,7 +4,7 @@
 use tm_analyze::figures::{MAXED, MORE_THAN_ONE};
 pub use tm_analyze::figures::{bytes, number, percent, share};
 use tm_schema::text::printable;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 /// `5 s`, `1.5 s`, `3 min`, `2 h 5 min`, `6 d 4 h`.
 pub fn duration(ms: u64) -> String {
@@ -42,14 +42,15 @@ pub fn clean(text: &str) -> String {
     clean
 }
 
-/// Columns `text` takes.
+/// Columns `text` takes at most: its characters one by one, as a terminal
+/// need not draw those that belong together in fewer.
 pub fn width(text: &str) -> usize {
-    text.width()
+    text.chars().map(|c| c.width().unwrap_or(0)).sum()
 }
 
 /// `text` cut to `most` columns, with an ellipsis if it was longer.
 pub fn clip(text: &str, most: usize) -> String {
-    if text.width() <= most {
+    if width(text) <= most {
         return text.to_owned();
     }
     let mut cut = String::new();
@@ -72,11 +73,11 @@ pub fn clip(text: &str, most: usize) -> String {
 /// `text` cut to `most` columns in its middle, for a path: its end says
 /// the most.
 pub fn clip_middle(text: &str, most: usize) -> String {
-    if text.width() <= most {
+    if width(text) <= most {
         return text.to_owned();
     }
     let start = clip(text, most / 3);
-    let mut room = most.saturating_sub(start.width());
+    let mut room = most.saturating_sub(width(&start));
     let mut from = text.len();
     for (at, c) in text.char_indices().rev() {
         let wide = c.width().unwrap_or(0);
@@ -153,6 +154,8 @@ mod tests {
         // Each of these takes two columns.
         assert_eq!(clip("名名名", 4), "名…");
         assert_eq!(clip("abc", 0), "");
+        // Lam and alef, which may be drawn as one.
+        assert_eq!(width("\u{644}\u{627}"), 2);
         assert_eq!(clip_middle("/a/long/path/leaf", 9), "/a…h/leaf");
         assert_eq!(clip_middle("名名名名名名", 7), "…名名名");
         assert_eq!(clip_middle("abc", 0), "");

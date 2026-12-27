@@ -401,7 +401,7 @@ pub fn diagnose(moment: &Moment, around: &Around) -> Diagnosis {
     let total = moment.machine.as_ref().map(|machine| machine.memory_total);
     let mut findings = Vec::new();
     let places = OnceCell::new();
-    findings.extend(oom_kills(moment, &places));
+    findings.extend(oom_kills(moment, &places, &figures, total));
     findings.extend(memory(moment, &places, &figures, total));
     let short_of_memory = findings
         .iter()
@@ -451,14 +451,16 @@ impl Diagnosis {
     /// Whether something was wrong, and who used what was short, or waited
     /// for it, is known.
     pub fn explains(&self) -> bool {
-        (self.findings.iter()).any(|finding| {
-            finding.status != Status::Ok
-                && !(finding.causes.is_empty() && finding.waiting.is_empty())
-        })
+        (self.findings.iter()).any(|finding| finding.status != Status::Ok && finding.explained())
     }
 }
 
 impl Finding {
+    /// Whether it names anyone.
+    pub fn explained(&self) -> bool {
+        !(self.causes.is_empty() && self.waiting.is_empty())
+    }
+
     fn new(kind: Kind, status: Status, what: String) -> Self {
         Self {
             kind,
@@ -492,7 +494,12 @@ fn finite(value: f64) -> f64 {
     value.clamp(f64::MIN, f64::MAX)
 }
 
-fn oom_kills<'a>(moment: &'a Moment, places: &OnceCell<Places<'a>>) -> Option<Finding> {
+fn oom_kills<'a>(
+    moment: &'a Moment,
+    places: &OnceCell<Places<'a>>,
+    figures: &Figures,
+    total: Option<u64>,
+) -> Option<Finding> {
     let count = moment.killed.len();
     let what = match count {
         0 => return None,
@@ -513,8 +520,11 @@ fn oom_kills<'a>(moment: &'a Moment, places: &OnceCell<Places<'a>>) -> Option<Fi
     };
     // The kernel counts a kill where the process was, also when it was the
     // machine that ran out. Then whatever held the most is behind it, and
-    // not who was killed. Only a cgroup with a limit, its own or of one
-    // above it, can have run out by itself.
+    // not who was killed. A cgroup with a limit, its own or of one above
+    // it, can have run out by itself. Without one it need not have been the
+    // machine: a summary does not hold limits, and a kill in a cgroup that
+    // is gone is told of the one above it. So the machine has to have been
+    // short too.
     let limited = |path: &str| {
         (moment.cgroups.iter()).any(|group| {
             group.limit.is_some() && (group.path == path || is_below(path, &group.path))
@@ -524,7 +534,8 @@ fn oom_kills<'a>(moment: &'a Moment, places: &OnceCell<Places<'a>>) -> Option<Fi
     let killed = &moment.killed[..count.min(CONSIDERED)];
     let (of_cgroup, of_machine): (Vec<&String>, Vec<&String>) =
         killed.iter().partition(|path| limited(path));
-    if !of_machine.is_empty() {
+    let short = waited(figures.pressure.memory) || figures.memory(total).is_some();
+    if short && !of_machine.is_empty() {
         finding.causes = memory_holders(moment, places);
     }
     let room = MOST - finding.causes.len();
@@ -705,7 +716,7 @@ fn cpu_users(moment: &Moment) -> Vec<Suspect> {
     let mut suspects: Vec<Suspect> = suspects.collect();
     // The root is not among the cgroups. What is in it itself is mostly
     // the kernel's own threads.
-    let in_root = |process: &&Proc| process.cgroup.as_deref().is_none_or(|path| path == "/");
+    let in_root = |process: &&Proc| process.cgroup.as_deref() == Some("/");
     let of_root = moment.processes.iter().filter(in_root);
     let value: f64 = of_root.clone().filter_map(of).sum();
     if value >= least {
@@ -1156,8 +1167,13 @@ mod tests {
             memory: 5 << 30,
             ..proc(1, "leak", "/app")
         }];
-        // Killed there, but the machine ran out.
+        // The machine had enough: it is not known what ran out.
         moment.killed = vec!["/victim".into()];
+        let finding = &alone(&moment).findings[0];
+        assert!(finding.causes.is_empty());
+        assert_eq!(named(&finding.waiting), [("/victim", -1.0)]);
+        // It had not.
+        moment.memory_available = 1 << 28;
         let finding = &alone(&moment).findings[0];
         assert_eq!(named(&finding.causes), [("/app", (5u64 << 30) as f64)]);
         assert_eq!(named(&finding.waiting), [("/victim", -1.0)]);

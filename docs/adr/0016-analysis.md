@@ -45,9 +45,10 @@ mockups; the rest is the author's). Builds on
    overview of such a minute can say OK where `tm why` says Busy.
 9. **What does not make the host slow is told without a status**: a
    cgroup at its own memory limit, a process that uses all of one CPU.
-10. **A kill is put down to what held the most memory**, unless the cgroup
-    it was in, or one above, has a limit: the kernel counts a kill where
-    the victim was, also when the whole machine ran out.
+10. **A kill is put down to what held the most memory**, if the
+    machine was short of it and neither the cgroup it was in nor one above
+    has a limit: the kernel counts a kill where the victim was, also when
+    the whole machine ran out. Otherwise only where it was is told.
 11. **The diagnosis keeps the host's text apart from its own words**, for
     a front end to escape and for a language model not to take for more
     than data.
@@ -68,7 +69,7 @@ mockups; the rest is the author's). Builds on
   looked at, as the worst of each minute: one bad second in each looks
   like all of the time. The newest minute is not written yet.
 - `tm why` at a time of the past asks two questions of the history, and
-  up to a dozen where trouble nearby is looked for. Each is a reader
+  up to two dozen where trouble nearby is looked for among summaries. Each is a reader
   process there, one after the other.
 - The panel of the live view goes by what the view already has, and asks
   nothing more of the host; so it does not look for trouble nearby.

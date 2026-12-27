@@ -1124,7 +1124,13 @@ mod tests {
         app.news(0, News::Now(Box::new(busy())));
         assert!(!screen(&mut app, 100, 30).concat().contains("Tasks waited"));
 
-        press(&mut app, &[KeyCode::Esc, KeyCode::Left]);
+        // Keys that come together leave no drawing between them.
+        assert!(app.diagnosis.is_some());
+        for key in [KeyCode::Esc, KeyCode::Left, KeyCode::Char('i')] {
+            app.key(key.into());
+        }
+        assert!(app.diagnosis.is_none());
+        press(&mut app, &[KeyCode::Esc]);
         let at_ms = app.at_ms.unwrap();
         let mut then = busy();
         (then.at_ms, then.summary, then.window_ms) = (at_ms, true, 60_000);
