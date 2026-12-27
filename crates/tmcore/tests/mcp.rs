@@ -221,25 +221,47 @@ async fn a_time_that_was_given_leads_back_to_the_same_snapshot() {
     let config = tm_store::Config::new(dir.path().join("none/tm/history"));
     let mut store = tm_store::Store::open(config).unwrap();
     // Not on whole seconds, as they never are.
-    let first_ms = snapshot.taken_at_ms / 1000 * 1000 - 3_600_000 + 700;
+    let first_ms = snapshot.taken_at_ms / 60_000 * 60_000 - 3_600_000 + 700;
     snapshot.interval_ms = 5000;
-    for step in 0..4_u32 {
+    snapshot.events = vec![tm_schema::Event {
+        at_ms: first_ms + 5000,
+        kind: tm_schema::EventKind::OomKill {
+            cgroup: "/a".into(),
+        },
+    }];
+    for step in 0..48_u32 {
         snapshot.taken_at_ms = first_ms + u64::from(step) * 5000;
-        snapshot.cpu.usage = f64::from(step) / 10.0;
+        snapshot.cpu.usage = f64::from(step / 12) / 10.0 + f64::from(step % 12) / 1000.0;
         store.record(&mut snapshot).unwrap();
+        snapshot.events.clear();
     }
     store.flush().unwrap();
     let client = Client::start(dir.path(), None).await;
-    let asked = Clock::local().stamp(first_ms + 12_000);
-    let one = client
-        .call("overview", json!({"host": "web", "at": asked}))
-        .await;
-    let one = one.unwrap();
-    assert_eq!(one["cpu_share"], 0.2, "{one}");
-    assert_eq!(one["taken"]["asked"], asked);
-    let again = json!({"host": "web", "at": one["taken"]["at"]});
-    let again = client.call("overview", again).await.unwrap();
-    assert_eq!(again["cpu_share"], 0.2, "{again}");
+    let clock = Clock::local();
+    let ask = async |at: Value| {
+        let asked = json!({"host": "web", "at": at});
+        client.call("overview", asked).await.unwrap()
+    };
+    let one = ask(clock.stamp(first_ms + 187_000).into()).await;
+    assert_eq!(one["taken"]["asked"], clock.stamp(first_ms + 187_000));
+    assert_eq!(one["taken"]["at"], clock.stamp(first_ms + 185_000));
+    let again = ask(one["taken"]["at"].clone()).await;
+    assert_eq!(again["cpu_share"], one["cpu_share"], "{again}");
+    // So does an event's.
+    let since = clock.stamp(first_ms + 5000);
+    let events = json!({"host": "web", "since": since});
+    let events = client.call("events", events).await.unwrap();
+    assert_eq!(events["found"], 1, "{events}");
+    assert_eq!(events["events"][0]["at"], since);
+    // And a summary's, once only summaries are left.
+    let full = dir.path().join("none/tm/history/full");
+    for segment in std::fs::read_dir(full).unwrap() {
+        std::fs::remove_file(segment.unwrap().path()).unwrap();
+    }
+    let one = ask(clock.stamp(first_ms + 90_000).into()).await;
+    assert_eq!(one["taken"]["summary"], true, "{one}");
+    let again = ask(one["taken"]["at"].clone()).await;
+    assert_eq!(again["taken"]["at"], one["taken"]["at"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

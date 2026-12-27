@@ -351,7 +351,7 @@ fn answer(context: &Context, name: &str, params: Value) -> Answer {
             Ok(AtParams { at_ms }) => Answer::Reader(vec![
                 "query".into(),
                 "--at".into(),
-                format!("@{}", at_ms / 1000),
+                format!("@{}.{:03}", at_ms / 1000, at_ms % 1000),
             ]),
             Err(answer) => answer,
         },

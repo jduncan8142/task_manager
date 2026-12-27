@@ -23,7 +23,7 @@ use tm_client::leash::Leash;
 use tm_client::session::Session;
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
 use crate::answer::{Cgroups, Events, History, Hosts, Overview, ProcessDetail, Processes, WhySlow};
 use crate::text::{self, HostText};
@@ -440,29 +440,29 @@ impl Server {
             Arc::clone(turns.or_insert_with(|| Arc::new(Semaphore::new(AT_ONCE_EACH))))
         };
         let (ways, asked) = (self.setup.ways.clone(), host.clone());
-        let answer = timeout(CALL_TIME, async {
-            // They are never closed. The host's first: waiting for that
-            // takes none of the others' turns.
-            let turn = turns.acquire_owned().await;
-            let turn = (turn, Arc::clone(&self.turns).acquire_owned().await);
-            let held = EndOnDrop(Leash::default());
-            let leash = held.0.clone();
-            // The turn is over when the thread is.
-            spawn_blocking(move || {
-                let _turn = turn;
-                ask(&mut Session::open(&asked, &ways, true, &leash)?)
-            })
-            .await
+        let until = Instant::now() + CALL_TIME;
+        // They are never closed. The host's first: waiting for that takes
+        // none of the others' turns.
+        let turn = timeout_at(until, async {
+            let of_host = turns.acquire_owned().await;
+            (of_host, Arc::clone(&self.turns).acquire_owned().await)
         });
-        match answer.await {
+        let turn = turn.await.map_err(|_| {
+            let name = host.name();
+            format!("{name} was not asked: other calls did not end in time. Try again")
+        })?;
+        let held = EndOnDrop(Leash::default());
+        let leash = held.0.clone();
+        // The turn is over when the thread is.
+        let answer = spawn_blocking(move || {
+            let _turn = turn;
+            ask(&mut Session::open(&asked, &ways, true, &leash)?)
+        });
+        match timeout_at(until, answer).await {
             Ok(Ok(Ok(answer))) => Ok((host, answer)),
             Ok(Ok(Err(error))) => Err(text::failed(host.name(), &error.to_string())),
             Ok(Err(error)) => Err(text::failed(host.name(), &error.to_string())),
-            Err(_) => Err(format!(
-                "{} did not answer within {} s",
-                host.name(),
-                CALL_TIME.as_secs()
-            )),
+            Err(_) => Err(format!("{} did not answer in time", host.name())),
         }
     }
 }

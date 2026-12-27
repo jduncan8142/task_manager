@@ -116,6 +116,8 @@ pub fn record_trouble(dir: &Path) -> u64 {
     let mut calm = snapshot.processes[0].clone();
     calm.cgroup = Some("/app".into());
     calm.cpu = Some(0.0);
+    // Long before: one that started just then is told with its start.
+    calm.start_time_ms = began_ms - 86_400_000;
     let mut reader = calm.clone();
     (reader.pid, reader.name) = (4242, "rsync".into());
     reader.cmdline = vec!["rsync".into(), "--password=hunter2".into()];

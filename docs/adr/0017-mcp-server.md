@@ -33,9 +33,10 @@ PLAN.md A3 and section 8; the rest is the author's). Builds on
    every character: a whole snapshot is megabytes. Names of fields carry
    their unit, CPU is a share of the machine with the CPUs' worth beside
    it, as everywhere, and times are written out with their offset, since
-   a model that has to work out 1,798,376,700,000 gets it wrong. They are
-   rounded up to the second, so that asking for one again finds the same
-   snapshot. What a summary does not know is left out.
+   a model that has to work out 1,798,376,700,000 gets it wrong. They
+   have their milliseconds, and history is now asked for the exact time:
+   cut to the second, a time led to the snapshot before. What a summary
+   does not know is left out.
 6. **Every list has an end**: 50 processes or cgroups, 121 points, 100
    events. How many matched is said beside those listed.
 7. **Times are read as `tm` reads them**: "14:05" is the last time it was
@@ -43,8 +44,9 @@ PLAN.md A3 and section 8; the rest is the author's). Builds on
 8. **Secrets are always masked**; there is no `--no-redact`. What masking
    can be set to, for each way out, comes with the configurable patterns.
 9. **A session for each call**, as `tm` has for each command. Four are
-   open at once at most, two of them with one host, so that a host that
-   hangs does not hold up the others; 32 calls may wait. Each has a
+   open at once at most, two of them with one host, so that one host
+   that hangs does not hold up the others (two can, for that minute). At
+   most 32 calls run or wait. Each has a
    minute, waiting included, and ends if the client cancels it.
 10. **An error is an answer in words**, not one of the protocol, so that
     the model can read what was wrong and ask again. Why a host could not

@@ -50,7 +50,9 @@ Builds on [0005](0005-hardening.md), item 4, and
   is serialized once and shared.)
 - A failed reader that had begun its answer ends the session.
   `history.events` cannot say that its answer was cut short.
-- `history.at` is answered to the second, as `query --at @<seconds>` is.
+- `history.at` is answered to the millisecond, as `query --at
+  @<seconds>.<fraction>` is (to the second until
+  [0017](0017-mcp-server.md)).
 - No test yet of a reader killed for its time or its memory.
 - A failed answer marks the connection broken: nothing more is written
   to it, not even notices.
