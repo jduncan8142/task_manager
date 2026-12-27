@@ -107,7 +107,7 @@ Then:
 - [x] RAM ring buffer for live queries and subscribers (ADR 0006): 300 host samples and 3 snapshots, numbered, bounded by count and size; nothing reads it until the socket server
 - [x] Sampling tiers (host faster than processes), with a window per tier in the schema (ADR 0006): `HostSample` every `--host-interval` (default 1 s) with its own `interval_ms`; snapshots every `--interval`; the slow tier (identities, host names) about once a minute, or at every snapshot above a minute
 - [x] Self-footprint budget and back-off (ADR 0007): `--cpu-budget` (default 1% of a core, to a tenth, checked about once a minute); over it the snapshot interval doubles, up to eight times and at most a minute; under half, one doubling undone. Host samples are not stretched
-  - [ ] Back-off on system pressure: not built; asked the maintainer 2026-12-21, recommended not
+  - [x] Back-off on system pressure: not built, by the maintainer's decision on 2026-12-27 (only the recorder's own CPU budget stretches the interval)
   - [ ] Another user can hold the recorder at eight times `--interval` (ADR 0007): work out pressure crossings from host samples, and say in history that the interval was stretched
 - [ ] Bring CPU at the 5s default under 0.5% of one core (carried from phase 1, which closed at 0.6 to 0.8%; 0.85 to 0.87% over the day of T1's run; options in the T2 write-up, tiers among them)
 - [ ] Footprint of `below` for comparison (carried from phase 1; not installed on the dev machine)
@@ -150,7 +150,7 @@ Closed 2026-12-27: the exit criterion was met on 2026-12-26 (docs/spikes/phase4-
 
 ## Phase 5 — Analysis + MCP
 
-Carried from phase 3 through phase 4 (open boxes under phase 3's heading): the rest of the hardening step, back-off on system pressure and the stretched interval, CPU under 0.5% of a core, `below`'s footprint, socket tests (another user, write timeout, reader cap), what a summary keeps for each app, control characters and events read through a map, redaction in every sink, the flaky size-limit test, fuzz targets. Per-caller filtering, tier 2 of the probe, aarch64 hardware and static-pie, and signed builds wait for the phases they name.
+Carried from phase 3 through phase 4 (open boxes under phase 3's heading): the rest of the hardening step, the stretched interval, CPU under 0.5% of a core, `below`'s footprint, socket tests (another user, write timeout, reader cap), what a summary keeps for each app, control characters and events read through a map, redaction in every sink, the flaky size-limit test, fuzz targets. Per-caller filtering, tier 2 of the probe, aarch64 hardware and static-pie, and signed builds wait for the phases they name.
 
 - [x] `tm-analyze`: PSI-first triage with evidence (ADR 0016)
 - [x] `tm why` in the CLI, and the Diagnosis panel (`i`) of the live view
