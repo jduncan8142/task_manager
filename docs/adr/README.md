@@ -24,3 +24,4 @@ Each record states the context, the decision, and what follows from it.
 | [0014](0014-history-series.md) | The host's figures over a period | Accepted (2026-12-26) |
 | [0015](0015-live-view.md) | `tm live`, the view of the terminal | Accepted (2026-12-26) |
 | [0016](0016-analysis.md) | Why a host is slow | Accepted (2026-12-27) |
+| [0017](0017-mcp-server.md) | `tm-mcp`, for AI clients | Accepted (2026-12-27) |

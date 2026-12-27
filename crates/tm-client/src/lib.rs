@@ -14,6 +14,7 @@
 //! escapes them when it shows them.
 
 pub mod check;
+pub mod clock;
 pub mod hosts;
 pub mod leash;
 pub mod probe;

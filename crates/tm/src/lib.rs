@@ -9,7 +9,6 @@
 //! either.
 
 pub mod args;
-pub mod clock;
 mod commands;
 mod diagnosis;
 pub mod format;
@@ -22,6 +21,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
+pub use tm_client::clock;
 use tm_client::session::Ways;
 use tm_schema::text::printable;
 

@@ -10,6 +10,7 @@
 pub mod diagnose;
 pub mod figures;
 pub mod moment;
+pub mod order;
 pub mod status;
 
 pub use diagnose::{Around, Diagnosis, Finding, diagnose};

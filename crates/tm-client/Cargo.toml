@@ -12,6 +12,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# Local times. Without the defaults: the system's time zone files only,
+# none bundled.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 tm-analyze = { path = "../tm-analyze" }
 tm-schema = { path = "../tm-schema" }
 tm-collect = { path = "../tm-collect" }
