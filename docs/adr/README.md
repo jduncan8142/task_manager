@@ -24,5 +24,6 @@ Each record states the context, the decision, and what follows from it.
 | [0014](0014-history-series.md) | The host's figures over a period | Accepted (2026-12-26) |
 | [0015](0015-live-view.md) | `tm live`, the view of the terminal | Accepted (2026-12-26) |
 | [0016](0016-analysis.md) | Why a host is slow | Accepted (2026-12-27) |
-| [0017](0017-mcp-server.md) | `tm-mcp`, for AI clients | Accepted (2026-12-27); masking is set by 0018 |
+| [0017](0017-mcp-server.md) | `tm-mcp`, for AI clients | Accepted (2026-12-27); masking is set by 0018, HTTP added by 0019 |
 | [0018](0018-masking.md) | Masking as the user says | Accepted (2026-12-27) |
+| [0019](0019-mcp-over-http.md) | `tm-mcp` over HTTP | Accepted (2026-12-27); not yet tried with a cloud client |

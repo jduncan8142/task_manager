@@ -15,6 +15,7 @@
 //! output history hidden  # of a command line, only the program
 //! output terminal plain  # as `tm --no-redact`
 //! output mcp masked      # as it is without a line for it
+//! output mcp-http hidden # the same over HTTP, which `mcp` does not set
 //! ```
 //!
 //! A line that is not understood is an error, and not passed over: a
@@ -330,6 +331,7 @@ pub struct Settings {
     history: Option<Level>,
     terminal: Level,
     mcp: Level,
+    mcp_http: Level,
 }
 
 impl Settings {
@@ -428,7 +430,10 @@ impl Settings {
                         "history" => found.history = Some(level),
                         "terminal" => found.terminal = level,
                         "mcp" => found.mcp = level,
-                        _ => return Err(bad("the outputs are history, terminal and mcp")),
+                        "mcp-http" => found.mcp_http = level,
+                        _ => {
+                            return Err(bad("the outputs are history, terminal, mcp and mcp-http"));
+                        }
                     }
                 }
                 _ => {
@@ -463,6 +468,11 @@ impl Settings {
     /// For what an MCP client on this machine is given.
     pub fn mcp(&self) -> Masking {
         self.at(self.mcp)
+    }
+
+    /// For what one is given over HTTP, from wherever it may be.
+    pub fn mcp_http(&self) -> Masking {
+        self.at(self.mcp_http)
     }
 
     fn at(&self, level: Level) -> Masking {
@@ -681,9 +691,19 @@ mod tests {
 
         let settings = Settings::parse("output mcp hidden").unwrap();
         assert_eq!(settings.mcp().level, Level::Hidden);
+        assert_eq!(settings.mcp_http().level, Level::Masked);
         assert_eq!(settings.terminal().level, Level::Masked);
         assert_eq!(settings.collected().level, Level::Masked);
         assert_eq!(settings.history(), None);
+    }
+
+    /// What a program on this machine may see is no word on what leaves it.
+    #[test]
+    fn plain_over_http_has_to_be_said_for_http() {
+        let settings = Settings::parse("output mcp plain").unwrap();
+        assert!(settings.mcp().is_plain() && !settings.mcp_http().is_plain());
+        let settings = Settings::parse("output mcp-http plain").unwrap();
+        assert!(!settings.mcp().is_plain() && settings.mcp_http().is_plain());
     }
 
     #[test]

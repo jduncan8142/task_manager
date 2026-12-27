@@ -107,6 +107,44 @@ elsewhere. Any user of a host can name a process so that it reads like an
 instruction. `tm-mcp` cuts and escapes such text and marks it as data, but
 keep in mind what else your client is allowed to do ([ADR 0017](docs/adr/0017-mcp-server.md)).
 
+#### Over HTTP
+
+For a client that cannot start a program here, such as Claude on the web.
+It is off unless you start it, serves 127.0.0.1 only, and needs a token:
+
+```sh
+mkdir -p ~/.config/tm
+(umask 077; openssl rand -hex 32 > ~/.config/tm/mcp-token)
+tm-mcp --http 7433
+```
+
+Claude Code on this machine then connects with the token from its
+environment, where other users do not see it:
+
+```sh
+claude mcp add --transport http tm http://127.0.0.1:7433/mcp \
+    --header 'Authorization: Bearer ${TM_MCP_TOKEN}'
+TM_MCP_TOKEN=$(cat ~/.config/tm/mcp-token) claude
+```
+
+To let a cloud client in, put a proxy or a tunnel with TLS in front, which
+passes requests on to `127.0.0.1` (not `localhost`), and tell `tm-mcp` its
+name (`--public-name tm.example.com`). In Claude, add a custom connector for
+`https://tm.example.com/mcp` with the token as its API key, or as a request
+header `Authorization` with the value `Bearer` and the token. That is by
+Claude's documentation: it has not been tried with a cloud client yet.
+ChatGPT takes no token, so it needs a proxy that does OAuth. Before you do:
+
+- Whoever has the token, and whoever runs the tunnel, can see the processes
+  and history of every host it reaches. Narrow that with `--host`.
+- What it shows is masked as `output mcp-http` says in the
+  [masking file](#masking), which `output mcp` does not change.
+- If the proxy can, let in only your client's addresses.
+
+Each call is logged on standard error. `dist/systemd/user/tm-mcp.service`
+runs it as a service; [ADR 0019](docs/adr/0019-mcp-over-http.md) has the
+threat model.
+
 ### The core: `tmcore`
 
 The core samples the machine it runs on and records its history. After
@@ -162,6 +200,7 @@ hide vault             # everything after this program's name
 output history hidden  # keep only the program's name in the history
 output terminal plain  # tm shows all, as with --no-redact
 output mcp masked      # what an output does without a line for it
+output mcp-http hidden # the same over HTTP, which `mcp` does not set
 ```
 
 `tm` and `tm-mcp` apply the file on this machine to what every host

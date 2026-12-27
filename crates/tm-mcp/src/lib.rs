@@ -10,9 +10,11 @@
 
 pub mod answer;
 pub mod args;
+pub mod http;
 pub mod text;
 pub mod tools;
 
+use std::io::Write;
 use std::path::PathBuf;
 
 use rmcp::ServiceExt;
@@ -21,6 +23,7 @@ use tm_client::clock::Clock;
 use tm_client::hosts::Host;
 use tm_client::rules::Masking;
 use tm_client::session::Ways;
+use tm_schema::text::printable;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Longest message read from the client. A call is a few hundred bytes. (What
@@ -45,6 +48,12 @@ pub enum Reachable {
     /// This machine, and those of tm's list, whether or not the file is
     /// there.
     Listed(Option<PathBuf>),
+}
+
+/// Writes a line for whoever runs this: stdout may be the client's.
+pub fn say(line: &str) {
+    // There is nobody to tell if this fails.
+    let _ = writeln!(std::io::stderr(), "tm-mcp: {}", printable(line));
 }
 
 /// Serves one client until it goes away.

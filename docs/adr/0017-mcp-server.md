@@ -9,7 +9,7 @@ PLAN.md A3 and section 8; the rest is the author's). Builds on
 ## Decisions
 
 1. **The official Rust SDK, `rmcp` 3**, without its default features: no
-   HTTP and no `chrono`. It follows the protocol's revisions, which still
+   HTTP and no `chrono` (since [0019](0019-mcp-over-http.md) with its HTTP). It follows the protocol's revisions, which still
    come every few months, and serves clients of older ones. It brings
    tokio, which only `tm-mcp` is built with.
 2. **It reaches only the hosts that the user named**: this machine and

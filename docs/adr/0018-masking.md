@@ -33,8 +33,8 @@ how is the author's). Builds on [0013](0013-tm-command-line.md) and
    said otherwise. The user's file can set `mcp plain`: it is a local
    program that the user starts, and what is asked for is written down
    where they look. The model cannot ask for it. MCP over HTTP does not
-   take its level from here; it is to have an output of its own, as
-   PLAN.md asks.
+   take its level from here; it has an output of its own, `mcp-http`
+   ([0019](0019-mcp-over-http.md)), as PLAN.md asks.
 7. **`history` can only take away**. The recorder masks as it collects, so
    what it serves live is masked by the rules too; `tmcore run
    --no-redact` with `output history masked` is how to have plain live

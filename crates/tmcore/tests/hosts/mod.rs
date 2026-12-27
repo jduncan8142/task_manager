@@ -5,7 +5,6 @@
 // Not every test file uses all of it.
 #![allow(dead_code)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -45,14 +44,24 @@ impl Drop for Recorder {
     }
 }
 
+/// Makes a program of `text`. It is written by another process: a file that
+/// this one has open for writing may be open in a child of another test's
+/// too, for a moment, and cannot be run then.
+pub fn program(path: &std::path::Path, text: &str) {
+    let write = r#"printf %s "$2" > "$1" && chmod 700 "$1""#;
+    let mut sh = std::process::Command::new("sh");
+    sh.args(["-c", write, "sh"]).arg(path).arg(text);
+    assert!(sh.status().unwrap().success());
+}
+
 /// Stands in for ssh to four hosts: `web` has tmcore, `nas` has nothing,
 /// `hang` never answers (and `hung` has a line for each try), and `down`
 /// is down.
 pub fn ways(dir: &Path) -> Ways {
     let ssh = dir.join("ssh");
-    std::fs::write(
+    program(
         &ssh,
-        format!(
+        &format!(
             "#!/bin/sh\n\
              case \"$*\" in\n\
              *' -- web tmcore stdio'*) exec env -u XDG_RUNTIME_DIR -u RUNTIME_DIRECTORY XDG_STATE_HOME='{}' '{TMCORE}' stdio --interval 1 --no-redact ;;\n\
@@ -65,9 +74,7 @@ pub fn ways(dir: &Path) -> Ways {
             dir.join("none").display(),
             dir.join("hung").display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     Ways {
         socket: Some(dir.join("tm/tmcore.sock")),
         tmcore: Some(TMCORE.into()),

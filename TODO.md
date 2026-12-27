@@ -154,11 +154,12 @@ Carried from phase 3 through phase 4 (open boxes under phase 3's heading): the r
 
 - [x] `tm-analyze`: PSI-first triage with evidence (ADR 0016)
 - [x] `tm why` in the CLI, and the Diagnosis panel (`i`) of the live view
-- [x] Configurable redaction patterns and per-sink overrides: `~/.config/tm/redact` (ADR 0018); MCP over HTTP and export get an output of their own when they come
+- [x] Configurable redaction patterns and per-sink overrides: `~/.config/tm/redact` (ADR 0018); MCP over HTTP has an output of its own (ADR 0019), and export gets one when it comes
 - [x] `tm-mcp` read-only tools over stdio; text capping (ADR 0017)
 - [x] Test with an MCP client end to end (`crates/tmcore/tests/mcp.rs`)
-- [ ] MCP HTTP auth spike (T7) and threat-model review
-- [ ] `tm-mcp` HTTP service mode: loopback bind, mandatory auth, Host/Origin checks, call log
+- [x] MCP HTTP auth spike (T7, docs/spikes/T7-mcp-http.md) and threat-model review (ADR 0019)
+  - [ ] Try it with a cloud client, through a proxy or tunnel of the maintainer's
+- [x] `tm-mcp` HTTP service mode: loopback bind, mandatory auth, Host/Origin checks, rate limit, call log (ADR 0019)
 
 ## Phase 6 — Depth
 - [ ] Collectors: `disk`, `net`, `systemd`, `gpu`, `hwmon`, `containers`, `journal`, `detail`
