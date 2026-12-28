@@ -152,7 +152,7 @@ Closed 2026-12-27: the exit criterion was met on 2026-12-26 (docs/spikes/phase4-
 
 ## Phase 5 — Analysis + MCP
 
-Carried from phase 3 through phase 4 (open boxes under phase 3's heading): the rest of the hardening step, the stretched interval, CPU under 0.5% of a core, `below`'s footprint, a socket test with another user, what a summary keeps for each app, redaction in every sink, fuzz targets. Per-caller filtering, tier 2 of the probe, aarch64 hardware and static-pie, and signed builds wait for the phases they name.
+Closed 2026-12-28: the exit criterion was met on 2026-12-27 (docs/spikes/phase5-exit.md), and the maintainer chose to close the phase and carry its open items to phase 6.
 
 - [x] `tm-analyze`: PSI-first triage with evidence (ADR 0016)
 - [x] `tm why` in the CLI, and the Diagnosis panel (`i`) of the live view
@@ -165,6 +165,11 @@ Carried from phase 3 through phase 4 (open boxes under phase 3's heading): the r
 - [x] Exit check: the question answered from `tm why` and from an MCP client with the same evidence (docs/spikes/phase5-exit.md)
 
 ## Phase 6 — Depth
+
+Carried from phase 3 through phases 4 and 5 (open boxes under phase 3's heading): the rest of the hardening step, the stretched interval, CPU under 0.5% of a core, `below`'s footprint, a socket test with another user, what a summary keeps for each app, redaction in every sink, fuzz targets. Per-caller filtering, tier 2 of the probe, aarch64 hardware and static-pie, and signed builds wait for the phases they name.
+
+Carried from phase 5 (open box under its heading): trying `tm-mcp` over HTTP with a cloud client, which needs a proxy or tunnel of the maintainer's.
+
 - [ ] Collectors: `disk`, `net`, `systemd`, `gpu`, `hwmon`, `containers`, `journal`, `detail`
 - [ ] A cargo feature per collector, so a build carries only what a system needs
 - [ ] GPU reuse-vs-rewrite spike (T4)
